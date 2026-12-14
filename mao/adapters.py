@@ -56,6 +56,7 @@ class LaunchSpec:
     skip_permissions: bool
     prompt: str
     receipt_file: str
+    prompt_prefix: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +71,7 @@ class LaunchSpec:
             "disallowed_tools": list(self.disallowed_tools),
             "skip_permissions": self.skip_permissions,
             "prompt": self.prompt,
+            "prompt_prefix": self.prompt_prefix,
             "receipt_file": self.receipt_file,
         }
 
@@ -153,6 +155,19 @@ def _format_remote_path(env_path: str) -> str:
     return f'"{escaped}${{PATH:+:$PATH}}"'
 
 
+def _normalize_prompt_prefix(prompt_prefix: str | None) -> str | None:
+    if prompt_prefix is None:
+        return None
+    if not isinstance(prompt_prefix, str):
+        raise ValidationError("prompt_prefix must be a string")
+    if "\x00" in prompt_prefix:
+        raise ValidationError("prompt_prefix must not contain NUL bytes")
+    cleaned = prompt_prefix.strip()
+    if not cleaned:
+        raise ValidationError("prompt_prefix must be a non-empty string when provided")
+    return cleaned
+
+
 def build_worker_prompt(
     brief_path: str,
     dispatch_id: str,
@@ -164,12 +179,14 @@ def build_worker_prompt(
     change_summary: str = "",
     receipt_file: str | None = None,
     open_gates: Sequence[dict[str, Any]] | None = None,
+    prompt_prefix: str | None = None,
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
     brief_str = _require_non_empty(brief_path, "brief_path")
     dispatch_str = _require_non_empty(dispatch_id, "dispatch_id")
     task_str = _require_non_empty(task_id, "task_id")
     task_dir_str = _require_non_empty(task_dir, "task_dir")
+    prefix_clean = _normalize_prompt_prefix(prompt_prefix)
 
     effective_receipt = receipt_file or str(Path(task_dir_str) / f"{dispatch_str}.receipt.json")
 
@@ -241,7 +258,12 @@ def build_worker_prompt(
         ]
     )
 
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    if prefix_clean is not None:
+        if "\n" in prefix_clean:
+            return f"{prefix_clean}\n\n{body}"
+        return f"{prefix_clean} {body}"
+    return body
 
 
 def wrap_ssh_command(
@@ -528,6 +550,7 @@ def render_launch_spec(
     env_path: str | None = None,
     validate_brief_exists: bool = True,
     open_gates: Sequence[dict[str, Any]] | None = None,
+    prompt_prefix: str | None = None,
 ) -> LaunchSpec:
     """Validate safety rules and render a complete local or SSH LaunchSpec."""
     if adapter not in ADAPTER_NAMES:
@@ -561,6 +584,7 @@ def render_launch_spec(
     else:
         receipt_file = str(PurePosixPath(task_dir_str) / f"{dispatch_str}.receipt.json")
 
+    normalized_prefix = _normalize_prompt_prefix(prompt_prefix)
     prompt = build_worker_prompt(
         brief_path=brief_str,
         dispatch_id=dispatch_str,
@@ -571,6 +595,7 @@ def render_launch_spec(
         change_summary=change_summary,
         receipt_file=receipt_file,
         open_gates=open_gates,
+        prompt_prefix=normalized_prefix,
     )
 
     if adapter == "claude":
@@ -670,4 +695,5 @@ def render_launch_spec(
         skip_permissions=skip_perms,
         prompt=prompt,
         receipt_file=receipt_file,
+        prompt_prefix=normalized_prefix,
     )

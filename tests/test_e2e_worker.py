@@ -693,6 +693,58 @@ printf '{"dispatch_id":"%s","outcome":"succeeded","summary":"Succeeded with redu
         assert task_after is not None
         self.assertEqual(task_after["status"], "ready")
 
+    def test_e2e_worker_start_prompt_prefix_dry_run_and_validation(self) -> None:
+        _, run, _, _ = self._run_mao("run", "create", "--name", "Prefix Run")
+        assert run is not None
+        task_dir, brief, _ = self._write_brief("prefixed", "# Prefixed task\n")
+        _, task, _, _ = self._run_mao(
+            "task",
+            "create",
+            "--run",
+            run["run_id"],
+            "--slug",
+            "prefixed",
+            "--brief",
+            str(brief),
+            "--task-dir",
+            str(task_dir),
+        )
+        assert task is not None
+
+        _, dry_agy, _, _ = self._run_mao(
+            "worker",
+            "start",
+            "--task",
+            task["task_id"],
+            "--agent",
+            "agy",
+            "--prompt-prefix",
+            "/boost",
+            "--dry-run",
+        )
+        assert dry_agy is not None
+        spec = dry_agy["launch_spec"]
+        self.assertEqual(spec["prompt_prefix"], "/boost")
+        self.assertTrue(spec["prompt"].startswith("/boost Read the task brief at "))
+        self.assertEqual(spec["exec_command"][-1], spec["prompt"])
+
+        # Blank --prompt-prefix rejected cleanly with exit code 2 (validation_error)
+        rc_bad, err_bad, _, _ = self._run_mao(
+            "worker",
+            "start",
+            "--task",
+            task["task_id"],
+            "--agent",
+            "agy",
+            "--prompt-prefix",
+            "   ",
+            "--dry-run",
+            expect_ok=False,
+        )
+        self.assertEqual(rc_bad, 2)
+        assert err_bad is not None
+        self.assertEqual(err_bad["error"]["code"], "validation_error")
+
 
 if __name__ == "__main__":
     unittest.main()

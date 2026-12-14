@@ -289,6 +289,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--binary", default=None, help="Explicit binary path for claude/agy.")
     p_wrk_start.add_argument("--env-path", default=None, help="Explicit PATH exported on remote SSH hosts.")
     p_wrk_start.add_argument(
+        "--prompt-prefix",
+        default=None,
+        help="Optional prefix prepended to the worker prompt (e.g. '/boost' or '/spawn' as the first token).",
+    )
+    p_wrk_start.add_argument(
         "--cmd",
         action="append",
         default=None,
@@ -690,6 +695,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 binary=args.binary,
                 command_template=cmd_tokens if cmd_tokens else None,
                 env_path=args.env_path,
+                prompt_prefix=args.prompt_prefix,
                 wait=args.wait,
                 dry_run=args.dry_run,
             )

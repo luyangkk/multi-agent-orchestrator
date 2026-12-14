@@ -309,6 +309,62 @@ class TestAdaptersAndSSH(unittest.TestCase):
         self.assertIn("mao receipt record --dispatch 2026-12-14-demo-02", prompt)
         self.assertIn(str(self.task_dir / "2026-12-14-demo-02.receipt.json"), prompt)
 
+    def test_prompt_prefix_across_adapters_and_validation(self) -> None:
+        # Single-line slash command becomes the literal first token on line 1 for agy
+        agy_spec = render_launch_spec(
+            adapter="agy",
+            prompt_prefix="  /boost  ",
+            **self._base_kwargs(),
+        )
+        self.assertEqual(agy_spec.prompt_prefix, "/boost")
+        self.assertTrue(agy_spec.prompt.startswith("/boost Read the task brief at "))
+        self.assertEqual(agy_spec.exec_command[-2], "-p")
+        self.assertEqual(agy_spec.exec_command[-1], agy_spec.prompt)
+        self.assertEqual(agy_spec.to_dict()["prompt_prefix"], "/boost")
+        # Safety defaults stay intact
+        self.assertIn("--sandbox", agy_spec.exec_command)
+        self.assertNotIn("--dangerously-skip-permissions", agy_spec.exec_command)
+
+        # Single-line slash command works identically for claude
+        claude_spec = render_launch_spec(
+            adapter="claude",
+            prompt_prefix="/spawn",
+            **self._base_kwargs(),
+        )
+        self.assertTrue(claude_spec.prompt.startswith("/spawn Read the task brief at "))
+        self.assertEqual(claude_spec.exec_command[-1], claude_spec.prompt)
+        self.assertEqual(_flag_value(claude_spec.exec_command, "--permission-mode"), "dontAsk")
+
+        # Generic adapter receives prefixed prompt via {prompt} placeholder
+        generic_spec = render_launch_spec(
+            adapter="generic",
+            prompt_prefix="/boost",
+            command_template=["my-agent", "-p", "{prompt}"],
+            **self._base_kwargs(),
+        )
+        self.assertEqual(generic_spec.exec_command[0], "my-agent")
+        self.assertTrue(generic_spec.exec_command[2].startswith("/boost Read the task brief at "))
+
+        # Multi-line prefix separates cleanly with blank line
+        multi_spec = render_launch_spec(
+            adapter="agy",
+            prompt_prefix="Mode: deep\nBudget: strict",
+            **self._base_kwargs(),
+        )
+        self.assertTrue(
+            multi_spec.prompt.startswith("Mode: deep\nBudget: strict\n\nRead the task brief at ")
+        )
+
+        # Empty, whitespace-only, or NUL prefixes are rejected
+        for bad_prefix in ("", "   ", "\t\n", "/boost\x00evil"):
+            with self.subTest(prefix=bad_prefix):
+                with self.assertRaises(ValidationError):
+                    render_launch_spec(
+                        adapter="agy",
+                        prompt_prefix=bad_prefix,
+                        **self._base_kwargs(),
+                    )
+
     # ------------------------------------------------------------------
     # SSH wrapper
     # ------------------------------------------------------------------

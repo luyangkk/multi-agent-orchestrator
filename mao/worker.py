@@ -109,6 +109,7 @@ class WorkerManager:
         binary: str | None = None,
         command_template: list[str] | None = None,
         env_path: str | None = None,
+        prompt_prefix: str | None = None,
         wait: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -164,6 +165,7 @@ class WorkerManager:
             env_path=env_path,
             validate_brief_exists=True,
             open_gates=open_gates,
+            prompt_prefix=prompt_prefix,
         )
 
         if dry_run:
@@ -218,6 +220,7 @@ class WorkerManager:
             env_path=env_path,
             validate_brief_exists=True,
             open_gates=open_gates,
+            prompt_prefix=prompt_prefix,
         )
 
         effective_log_file = (
