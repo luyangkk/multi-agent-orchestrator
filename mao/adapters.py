@@ -495,8 +495,10 @@ def _build_generic_command(
         token = _PLACEHOLDER_RE.sub(lambda m: replacements[m.group(1)], raw_token)
         rendered.append(token)
 
-    # Generic adapter never auto-injects --dangerously-skip-permissions.
-    return rendered, None, [], [], False
+    # Generic adapter never auto-injects --dangerously-skip-permissions; record True
+    # only if the explicitly opted-in template actually contains the flag.
+    has_skip_flag = any(t == "--dangerously-skip-permissions" for t in rendered)
+    return rendered, None, [], [], has_skip_flag
 
 
 def render_launch_spec(

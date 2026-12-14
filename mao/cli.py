@@ -956,7 +956,11 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             if not isinstance(raw, dict):
                 raise ValidationError("Receipt JSON must be an object")
             file_dispatch = raw.get("dispatch_id")
-            if file_dispatch and file_dispatch != args.dispatch_id:
+            if not isinstance(file_dispatch, str) or not file_dispatch.strip():
+                raise ValidationError(
+                    f"Receipt JSON must include a non-empty 'dispatch_id' matching {args.dispatch_id}"
+                )
+            if file_dispatch.strip() != args.dispatch_id:
                 raise ValidationError(
                     f"Receipt dispatch_id mismatch: expected {args.dispatch_id}, found {file_dispatch}"
                 )
