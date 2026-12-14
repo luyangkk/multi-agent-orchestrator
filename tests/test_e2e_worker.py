@@ -746,5 +746,40 @@ printf '{"dispatch_id":"%s","outcome":"succeeded","summary":"Succeeded with redu
         self.assertEqual(err_bad["error"]["code"], "validation_error")
 
 
+    def test_e2e_timeout_after_receipt_ingests_receipt(self) -> None:
+        # Worker writes its receipt, then lingers past the hard timeout
+        # (e.g. a coordinator session waiting on subagents). The receipt
+        # must be ingested, not fenced out by a failed settlement.
+        _, run, _, _ = self._run_mao("run", "create", "--name", "Timeout Receipt Run")
+        assert run is not None
+        run_id = run["run_id"]
+        task_dir, brief, _ = self._write_brief("linger", "# Finish then linger\n")
+        _, task, _, _ = self._run_mao(
+            "task", "create", "--run", run_id, "--slug", "linger",
+            "--brief", str(brief), "--task-dir", str(task_dir),
+        )
+        assert task is not None
+        script = self._write_script(
+            "receipt_then_sleep.sh",
+            "#!/bin/sh\n"
+            "printf '{\"dispatch_id\":\"%s\",\"outcome\":\"succeeded\","
+            "\"summary\":\"done\",\"files_changed\":[],\"remaining_work\":\"\"}\\n' "
+            "\"$MAO_DISPATCH_ID\" > \"$MAO_RECEIPT_FILE\"\n"
+            "exec sleep 30\n",
+        )
+        _, st, _, _ = self._run_mao(
+            "worker", "start", "--task", task["task_id"], "--agent", "generic",
+            "--timeout", "2", "--stall-timeout", "30", "--wait",
+            "--", "/bin/sh", str(script),
+        )
+        assert st is not None
+        self.assertEqual(st["worker"]["status"], "timed_out")
+        self.assertEqual(st["dispatch"]["status"], "completed")
+        _, rcpt, _, _ = self._run_mao("receipt", "show", st["dispatch"]["dispatch_id"])
+        assert rcpt is not None
+        self.assertEqual(rcpt["outcome"], "succeeded")
+
+
+
 if __name__ == "__main__":
     unittest.main()

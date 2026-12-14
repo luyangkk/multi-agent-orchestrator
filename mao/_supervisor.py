@@ -430,6 +430,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
 
         deadline = time.monotonic() + max(1, timeout_sec)
         timed_out = False
+        timeout_receipt_ingested = False
         claimed_timeout = False
         stopped_by_signal = False
 
@@ -451,6 +452,19 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # A worker may have finished and written its receipt, then
+                # lingered (e.g. a coordinator session waiting on subagents)
+                # until the hard timeout. Ingest that receipt BEFORE claiming
+                # 'timed_out', since receipt recording is fenced for
+                # timed_out workers.
+                timeout_receipt_ingested = ingest_receipt_file_if_present(
+                    store,
+                    worker_id=worker_id,
+                    dispatch_id=dispatch_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    receipt_file=receipt_file if host == "local" else None,
+                )
                 # Atomically claim 'timed_out' before killing the child so a concurrent
                 # refresh_worker cannot race it into 'exited', and a prior 'stopped'/'abandoned' wins cleanly.
                 claimed_timeout, current_on_timeout = store.claim_worker_terminal(
@@ -490,6 +504,29 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 last_log_size=final_log_size,
                 last_result_size=final_result_size,
             )
+            if timeout_receipt_ingested or store.has_receipt(dispatch_id):
+                store.send_message(
+                    run_id,
+                    "escalation",
+                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                    sender=worker_id,
+                    task_id=task_id,
+                    dispatch_id=dispatch_id,
+                    subject="Worker timed out after recording receipt",
+                    body=(
+                        f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
+                        f"{timeout_sec}s (exit_code={rc}) but had already recorded a "
+                        f"completion receipt, which was ingested. Log: {log_file}"
+                    ),
+                    payload={
+                        "worker_id": worker_id,
+                        "dispatch_id": dispatch_id,
+                        "timeout_sec": timeout_sec,
+                        "exit_code": rc,
+                        "log_file": log_file,
+                    },
+                )
+                return 0
             _, disp_after = store.claim_dispatch_terminal(
                 dispatch_id,
                 "failed",
