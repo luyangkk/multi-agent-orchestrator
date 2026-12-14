@@ -381,13 +381,19 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 allowed_from=("starting",),
             )
             if claimed:
-                store.claim_dispatch_terminal(
+                _, disp_after = store.claim_dispatch_terminal(
                     dispatch_id,
                     "failed",
                     ended_at=now,
                     last_failure=f"Worker failed to spawn: {exc}",
+                    increment_failure=True,
                 )
                 mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
+                cb_note = (
+                    f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                    if disp_after["status"] == "circuit_broken"
+                    else ""
+                )
                 store.send_message(
                     run_id,
                     "escalation",
@@ -397,7 +403,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     dispatch_id=dispatch_id,
                     subject="Worker failed to start",
                     body=(
-                        f"Worker {worker_id} (dispatch {dispatch_id}) failed to spawn: {exc}. "
+                        f"Worker {worker_id} (dispatch {dispatch_id}) failed to spawn: {exc}.{cb_note} "
                         f"Log: {log_file}"
                     ),
                     payload={
@@ -405,6 +411,8 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                         "dispatch_id": dispatch_id,
                         "error": str(exc),
                         "log_file": log_file,
+                        "failure_count": disp_after["failure_count"],
+                        "circuit_broken": disp_after["status"] == "circuit_broken",
                     },
                 )
             return 1
@@ -421,7 +429,14 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             last_result_size=_local_result_size(),
         )
         if not claimed_run:
-            # Worker was stopped or abandoned concurrently while spawning; terminate child immediately.
+            # Worker was stopped or abandoned concurrently while spawning.
+            current_before = store.get_worker(worker_id)
+            if current_before["status"] == "abandoned":
+                _write_log_line(
+                    log_fh,
+                    "[mao supervisor] worker was abandoned before start completed; detaching without terminating child.\n",
+                )
+                return 0
             _write_log_line(
                 log_fh,
                 "[mao supervisor] worker was stopped/settled before start completed; terminating child.\n",
@@ -462,19 +477,25 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                timed_out = True
-                _write_log_line(
-                    log_fh,
-                    f"[mao supervisor] hard timeout ({timeout_sec}s) exceeded; terminating worker.\n",
-                )
                 # Atomically claim 'timed_out' before killing the child so a concurrent
-                # refresh_worker cannot race it into 'exited', and a prior 'stopped' wins cleanly.
-                claimed_timeout, _ = store.claim_worker_terminal(
+                # refresh_worker cannot race it into 'exited', and a prior 'stopped'/'abandoned' wins cleanly.
+                claimed_timeout, current_on_timeout = store.claim_worker_terminal(
                     worker_id,
                     "timed_out",
                     ended_at=utc_now_iso(),
                     termination_reason="timeout",
                     allowed_from=("running", "stalled"),
+                )
+                if not claimed_timeout and current_on_timeout["status"] == "abandoned":
+                    _write_log_line(
+                        log_fh,
+                        "[mao supervisor] worker was abandoned; detaching on timeout without terminating child.\n",
+                    )
+                    return 0
+                timed_out = True
+                _write_log_line(
+                    log_fh,
+                    f"[mao supervisor] hard timeout ({timeout_sec}s) exceeded; terminating worker.\n",
                 )
                 rc = terminate_process_group(
                     child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
@@ -495,13 +516,19 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 last_log_size=final_log_size,
                 last_result_size=final_result_size,
             )
-            store.claim_dispatch_terminal(
+            _, disp_after = store.claim_dispatch_terminal(
                 dispatch_id,
                 "failed",
                 ended_at=end_now,
                 last_failure=f"Worker exceeded timeout of {timeout_sec}s",
+                increment_failure=True,
             )
             mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
+            cb_note = (
+                f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                if disp_after["status"] == "circuit_broken"
+                else ""
+            )
             store.send_message(
                 run_id,
                 "escalation",
@@ -512,7 +539,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 subject="Worker timed out",
                 body=(
                     f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
-                    f"{timeout_sec}s (exit_code={rc}). Log: {log_file}"
+                    f"{timeout_sec}s (exit_code={rc}).{cb_note} Log: {log_file}"
                 ),
                 payload={
                     "worker_id": worker_id,
@@ -520,6 +547,8 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     "timeout_sec": timeout_sec,
                     "exit_code": rc,
                     "log_file": log_file,
+                    "failure_count": disp_after["failure_count"],
+                    "circuit_broken": disp_after["status"] == "circuit_broken",
                 },
             )
         else:
@@ -591,13 +620,19 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     )
 
     if claimed_exit and not has_rcpt:
-        store.claim_dispatch_terminal(
+        _, disp_after = store.claim_dispatch_terminal(
             dispatch_id,
             "unverified",
             ended_at=end_now,
             last_failure=f"Exited (code {rc}) without completion receipt",
+            increment_failure=True,
         )
         mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
+        cb_note = (
+            f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+            if disp_after["status"] == "circuit_broken"
+            else ""
+        )
         store.send_message(
             run_id,
             "escalation",
@@ -608,8 +643,8 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             subject="Worker exited without completion receipt (unverified)",
             body=(
                 f"Worker {worker_id} (dispatch {dispatch_id}) exited with code {rc} "
-                f"without recording a completion receipt. Dispatch marked unverified "
-                f"and task marked failed. Log: {log_file}"
+                f"without recording a completion receipt. Dispatch marked {disp_after['status']} "
+                f"and task marked failed.{cb_note} Log: {log_file}"
             ),
             payload={
                 "worker_id": worker_id,
@@ -617,6 +652,8 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 "exit_code": rc,
                 "log_file": log_file,
                 "receipt_file": receipt_file,
+                "failure_count": disp_after["failure_count"],
+                "circuit_broken": disp_after["status"] == "circuit_broken",
             },
         )
 

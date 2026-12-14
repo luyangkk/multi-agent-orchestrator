@@ -21,13 +21,19 @@ from mao.models import (
     GATE_CATEGORIES,
     GATE_STATUSES,
     MESSAGE_KINDS,
+    QUESTION_STATUSES,
     RECEIPT_OUTCOMES,
     RUN_STATUSES,
     TASK_STATUSES,
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
 )
-from mao.worker import WorkerManager
+from mao._supervisor import is_pid_alive
+from mao.worker import (
+    WorkerManager,
+    compute_worker_liveness,
+    compute_worker_next_action,
+)
 
 
 def _resolve_state_dir(cli_value: str | None) -> Path:
@@ -64,6 +70,51 @@ def _parse_options_arg(raw: str | None) -> list[str]:
             raise ValidationError("--options JSON must be a list of strings")
         return [x.strip() for x in parsed if x.strip()]
     return [part.strip() for part in stripped.split(",") if part.strip()]
+
+
+def _read_text_or_file(
+    text: str | None,
+    file_path: str | None,
+    *,
+    text_flag: str,
+    file_flag: str,
+    required: bool = True,
+    default: str = "",
+) -> str:
+    if text is not None and file_path is not None:
+        raise ValidationError(f"Specify at most one of {text_flag} or {file_flag}")
+    if file_path is not None:
+        p = Path(file_path)
+        if not p.is_file():
+            raise ValidationError(f"File not found for {file_flag}: {p}")
+        try:
+            value = p.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValidationError(f"Could not read {file_flag} ({p}): {exc}") from exc
+    elif text is not None:
+        value = text
+    else:
+        value = default
+    if required and not value.strip():
+        raise ValidationError(f"Provide non-empty input via {text_flag} or {file_flag}")
+    return value
+
+
+def _resolve_env_arg(
+    cli_val: str | None,
+    env_var: str,
+    flag_name: str,
+    *,
+    required: bool = True,
+) -> str | None:
+    if cli_val is not None and str(cli_val).strip():
+        return str(cli_val).strip()
+    env_val = os.environ.get(env_var)
+    if env_val is not None and env_val.strip():
+        return env_val.strip()
+    if required:
+        raise ValidationError(f"Missing required {flag_name} (pass {flag_name} or set ${env_var})")
+    return None
 
 
 def _write_receipt_file(path: Path, receipt: dict[str, Any]) -> None:
@@ -130,6 +181,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override state directory (default: $MAO_STATE_DIR or ./.mao).",
     )
 
+    idempotent = argparse.ArgumentParser(add_help=False)
+    idempotent.add_argument(
+        "--request-id",
+        default=None,
+        help="Optional idempotency key; replaying the same key and input returns the stored result.",
+    )
+
     parser = argparse.ArgumentParser(
         prog="mao",
         description="Orca-aligned headless SSH-first orchestration CLI for local agents.",
@@ -148,7 +206,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", parents=[common], help="Manage orchestration runs.")
     run_sub = p_run.add_subparsers(dest="action", required=True)
 
-    p_run_create = run_sub.add_parser("create", parents=[common], help="Create a new orchestration run.")
+    p_run_create = run_sub.add_parser(
+        "create", parents=[common, idempotent], help="Create a new orchestration run."
+    )
     p_run_create.add_argument("--name", required=True, help="Human-readable run name.")
     p_run_create.add_argument("--objective", default="", help="High-level objective for the run.")
     p_run_create.add_argument("--id", dest="run_id", default=None, help="Explicit run ID.")
@@ -183,7 +243,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_task = sub.add_parser("task", parents=[common], help="Manage tasks and DAG dependencies.")
     task_sub = p_task.add_subparsers(dest="action", required=True)
 
-    p_task_create = task_sub.add_parser("create", parents=[common], help="Create a task in a run.")
+    p_task_create = task_sub.add_parser(
+        "create", parents=[common, idempotent], help="Create a task in a run."
+    )
     p_task_create.add_argument("--run", dest="run_id", required=True, help="Parent run ID.")
     p_task_create.add_argument("--slug", required=True, help="Short slug (used in dispatch IDs).")
     p_task_create.add_argument("--brief", required=True, help="Path to the written task brief file.")
@@ -226,11 +288,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_task_verify.add_argument("--notes", default="", help="Verification notes / primary-source check summary.")
 
+    p_task_reopen = task_sub.add_parser(
+        "reopen",
+        parents=[common],
+        help="Explicitly reopen a failed/circuit-broken/completed task for a fresh retry series.",
+    )
+    p_task_reopen.add_argument("task_id", help="Task ID.")
+    p_task_reopen.add_argument("--notes", default="", help="Reason for reopening.")
+    p_task_reopen.add_argument("--by", dest="reopened_by", default="coordinator", help="Actor reopening task.")
+
+    p_task_note = task_sub.add_parser(
+        "note",
+        parents=[common],
+        help="Record a passive, non-mailed progress note on a task's active dispatch.",
+    )
+    p_task_note.add_argument("task_id", nargs="?", default=None, help="Task ID (defaults to $MAO_TASK_ID).")
+    p_task_note.add_argument("--note", default=None, help="Concise live progress note.")
+    p_task_note.add_argument("--note-file", default=None, help="Read progress note from a UTF-8 file.")
+
     # ---- dispatch ----
     p_disp = sub.add_parser("dispatch", parents=[common], help="Inspect or create task dispatches.")
     disp_sub = p_disp.add_subparsers(dest="action", required=True)
 
-    p_disp_create = disp_sub.add_parser("create", parents=[common], help="Create a dispatch attempt for a ready task.")
+    p_disp_create = disp_sub.add_parser(
+        "create", parents=[common, idempotent], help="Create a dispatch attempt for a ready task."
+    )
     p_disp_create.add_argument("--task", dest="task_id", required=True, help="Task ID.")
     p_disp_create.add_argument("--retry-of", default=None, help="Previous dispatch ID being retried.")
     p_disp_create.add_argument("--changes", default="", help="Summary of what changed since prior attempt.")
@@ -243,11 +325,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_show = disp_sub.add_parser("show", parents=[common], help="Show dispatch details and retry chain.")
     p_disp_show.add_argument("dispatch_id", help="Dispatch ID.")
 
+    p_disp_note = disp_sub.add_parser(
+        "note",
+        parents=[common],
+        help="Record a passive, non-mailed progress note on an active dispatch.",
+    )
+    p_disp_note.add_argument(
+        "dispatch_id", nargs="?", default=None, help="Dispatch ID (defaults to $MAO_DISPATCH_ID)."
+    )
+    p_disp_note.add_argument("--note", default=None, help="Concise live progress note.")
+    p_disp_note.add_argument("--note-file", default=None, help="Read progress note from a UTF-8 file.")
+
     # ---- worker ----
     p_wrk = sub.add_parser("worker", parents=[common], help="Launch and supervise headless agent workers.")
     wrk_sub = p_wrk.add_subparsers(dest="action", required=True)
 
-    p_wrk_start = wrk_sub.add_parser("start", parents=[common], help="Dispatch and launch a headless worker.")
+    p_wrk_start = wrk_sub.add_parser(
+        "start", parents=[common, idempotent], help="Dispatch and launch a headless worker."
+    )
     p_wrk_start.add_argument("--task", dest="task_id", required=True, help="Task ID to execute.")
     p_wrk_start.add_argument("--agent", choices=ADAPTER_NAMES, required=True, help="Agent adapter.")
     p_wrk_start.add_argument("--host", default="local", help="Execution host: 'local' or SSH host alias.")
@@ -331,23 +426,35 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_status = wrk_sub.add_parser("status", parents=[common], help="Inspect live worker status and heartbeat.")
     p_wrk_status.add_argument("target", help="Worker ID or dispatch ID.")
 
-    p_wrk_read = wrk_sub.add_parser("read", parents=[common], help="Read worker log tail and result file stats.")
+    p_wrk_read = wrk_sub.add_parser("read", parents=[common], help="Read worker log tail or cursor page and result file stats.")
     p_wrk_read.add_argument("target", help="Worker ID or dispatch ID.")
     p_wrk_read.add_argument("--tail", type=int, default=80, help="Number of trailing log lines (default: 80).")
+    p_wrk_read.add_argument("--cursor", type=int, default=None, help="Byte offset to read incrementally from.")
+    p_wrk_read.add_argument("--max-bytes", type=int, default=65536, help="Maximum bytes to read in cursor mode (default: 65536).")
 
     p_wrk_stop = wrk_sub.add_parser("stop", parents=[common], help="Stop an active worker process.")
     p_wrk_stop.add_argument("target", help="Worker ID or dispatch ID.")
     p_wrk_stop.add_argument("--reason", default="Stopped by coordinator", help="Reason for stopping.")
 
+    p_wrk_abandon = wrk_sub.add_parser(
+        "abandon",
+        parents=[common],
+        help="Fence and settle an active worker without killing its underlying process.",
+    )
+    p_wrk_abandon.add_argument("target", help="Worker ID or dispatch ID.")
+    p_wrk_abandon.add_argument("--reason", default="Abandoned by coordinator", help="Reason for abandoning.")
+
     p_wrk_release = wrk_sub.add_parser("release", parents=[common], help="Release a finished/stopped worker handle.")
     p_wrk_release.add_argument("target", help="Worker ID or dispatch ID.")
 
     # ---- msg ----
-    p_msg = sub.add_parser("msg", parents=[common], help="Send, list, and acknowledge typed inbox messages.")
+    p_msg = sub.add_parser("msg", parents=[common], help="Send, ask, reply, list, and acknowledge typed inbox messages.")
     msg_sub = p_msg.add_subparsers(dest="action", required=True)
 
-    p_msg_send = msg_sub.add_parser("send", parents=[common], help="Send a typed message to an inbox.")
-    p_msg_send.add_argument("--run", dest="run_id", required=True, help="Run ID.")
+    p_msg_send = msg_sub.add_parser(
+        "send", parents=[common, idempotent], help="Send a typed message to an inbox."
+    )
+    p_msg_send.add_argument("--run", dest="run_id", default=None, help="Run ID (defaults to $MAO_RUN_ID).")
     p_msg_send.add_argument("--kind", choices=MESSAGE_KINDS, required=True, help="Message kind.")
     p_msg_send.add_argument(
         "--to",
@@ -355,22 +462,55 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_COORDINATOR_RECIPIENT,
         help="Recipient (default: coordinator).",
     )
-    p_msg_send.add_argument("--from", dest="sender", default="coordinator", help="Sender handle.")
+    p_msg_send.add_argument("--from", dest="sender", default=None, help="Sender handle (defaults to $MAO_DISPATCH_ID or coordinator).")
     p_msg_send.add_argument("--task", dest="task_id", default=None, help="Associated task ID.")
     p_msg_send.add_argument("--dispatch", dest="dispatch_id", default=None, help="Associated dispatch ID.")
     p_msg_send.add_argument("--subject", default="", help="Short message subject.")
-    p_msg_send.add_argument("--body", default="", help="Message body.")
+    p_msg_send.add_argument("--body", default=None, help="Message body.")
+    p_msg_send.add_argument("--body-file", default=None, help="Read message body from a UTF-8 file.")
     p_msg_send.add_argument("--payload", default=None, help="Optional JSON object payload.")
+    p_msg_send.add_argument("--thread-id", default=None, help="Optional conversation thread ID.")
+    p_msg_send.add_argument("--reply-to", default=None, help="Optional parent message ID.")
 
     p_msg_list = msg_sub.add_parser("list", parents=[common], help="List inbox messages.")
     p_msg_list.add_argument("--run", dest="run_id", default=None, help="Filter by run ID.")
     p_msg_list.add_argument("--to", dest="recipient", default=None, help="Filter by recipient.")
     p_msg_list.add_argument("--kind", action="append", default=None, help="Filter by kind (repeatable/CSV).")
     p_msg_list.add_argument("--unacked-only", action="store_true", default=False, help="Show only unacked messages.")
+    p_msg_list.add_argument("--limit", type=int, default=None, help="Maximum messages to return.")
 
     p_msg_ack = msg_sub.add_parser("ack", parents=[common], help="Acknowledge one or more message IDs.")
     p_msg_ack.add_argument("message_ids", nargs="+", help="Message ID(s) to acknowledge.")
     p_msg_ack.add_argument("--by", dest="acked_by", default="coordinator", help="Actor acknowledging messages.")
+
+    p_msg_ask = msg_sub.add_parser(
+        "ask",
+        parents=[common, idempotent],
+        help="Ask a tracked question (or resume waiting for an existing question).",
+    )
+    p_msg_ask.add_argument("--run", dest="run_id", default=None, help="Run ID (defaults to $MAO_RUN_ID).")
+    p_msg_ask.add_argument("--task", dest="task_id", default=None, help="Task ID (defaults to $MAO_TASK_ID).")
+    p_msg_ask.add_argument("--dispatch", dest="dispatch_id", default=None, help="Dispatch ID (defaults to $MAO_DISPATCH_ID).")
+    p_msg_ask.add_argument("--from", dest="asker", default=None, help="Asker handle (defaults to dispatch ID or 'worker').")
+    p_msg_ask.add_argument("--to", dest="recipient", default=DEFAULT_COORDINATOR_RECIPIENT, help="Recipient (default: coordinator).")
+    p_msg_ask.add_argument("--question", default=None, help="Question text.")
+    p_msg_ask.add_argument("--question-file", default=None, help="Read question text from a UTF-8 file.")
+    p_msg_ask.add_argument("--options", default=None, help="Optional suggested answers (CSV or JSON array).")
+    p_msg_ask.add_argument("--resume", default=None, help="Resume waiting on an existing question or message ID.")
+    p_msg_ask.add_argument("--wait", action="store_true", default=False, help="Wait until the question is answered or closed.")
+    p_msg_ask.add_argument("--timeout", type=float, default=60.0, help="Wait timeout in seconds (default: 60).")
+    p_msg_ask.add_argument("--poll-interval", type=float, default=0.25, help="Polling interval in seconds (default: 0.25).")
+
+    p_msg_reply = msg_sub.add_parser("reply", parents=[common], help="Reply to a tracked question.")
+    p_msg_reply.add_argument("question_id", help="Question ID or original question message ID.")
+    p_msg_reply.add_argument("--body", default=None, help="Answer text.")
+    p_msg_reply.add_argument("--body-file", default=None, help="Read answer text from a UTF-8 file.")
+    p_msg_reply.add_argument("--by", dest="answered_by", default="coordinator", help="Actor answering question.")
+
+    p_msg_questions = msg_sub.add_parser("questions", parents=[common], help="List tracked questions.")
+    p_msg_questions.add_argument("--run", dest="run_id", default=None, help="Filter by run ID.")
+    p_msg_questions.add_argument("--dispatch", dest="dispatch_id", default=None, help="Filter by dispatch ID.")
+    p_msg_questions.add_argument("--status", choices=QUESTION_STATUSES, default=None, help="Filter by question status.")
 
     # ---- check ----
     p_check = sub.add_parser("check", parents=[common], help="Check and acknowledge inbox events (with optional wait).")
@@ -413,12 +553,20 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0.25,
         help="Polling interval in seconds when waiting (default: 0.25).",
     )
+    p_check.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of unacked messages to return.",
+    )
 
     # ---- gate ----
     p_gate = sub.add_parser("gate", parents=[common], help="Manage decision gates that block tasks.")
     gate_sub = p_gate.add_subparsers(dest="action", required=True)
 
-    p_gate_create = gate_sub.add_parser("create", parents=[common], help="Create an open gate blocking a task.")
+    p_gate_create = gate_sub.add_parser(
+        "create", parents=[common, idempotent], help="Create an open gate blocking a task."
+    )
     p_gate_create.add_argument("--task", dest="task_id", required=True, help="Task ID to block.")
     p_gate_create.add_argument("--question", required=True, help="Decision prompt for coordinator/user.")
     p_gate_create.add_argument(
@@ -458,10 +606,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rcpt = sub.add_parser("receipt", parents=[common], help="Record, ingest, inspect, and verify completion receipts.")
     rcpt_sub = p_rcpt.add_subparsers(dest="action", required=True)
 
-    p_rcpt_record = rcpt_sub.add_parser("record", parents=[common], help="Record a standardized worker_done receipt.")
-    p_rcpt_record.add_argument("--dispatch", dest="dispatch_id", required=True, help="Dispatch ID.")
+    p_rcpt_record = rcpt_sub.add_parser(
+        "record", parents=[common, idempotent], help="Record a standardized worker_done receipt."
+    )
+    p_rcpt_record.add_argument("--dispatch", dest="dispatch_id", default=None, help="Dispatch ID (defaults to $MAO_DISPATCH_ID).")
     p_rcpt_record.add_argument("--outcome", choices=RECEIPT_OUTCOMES, required=True, help="Dispatch outcome.")
-    p_rcpt_record.add_argument("--summary", required=True, help="Short summary of work done.")
+    p_rcpt_record.add_argument("--summary", default=None, help="Short summary of work done.")
+    p_rcpt_record.add_argument("--summary-file", default=None, help="Read summary text from a UTF-8 file.")
     p_rcpt_record.add_argument(
         "--files-changed",
         action="append",
@@ -496,6 +647,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_rcpt_verify.add_argument("--notes", default="", help="Verification notes.")
 
+    # ---- request ----
+    p_req = sub.add_parser("request", parents=[common], help="Inspect stored idempotent mutation receipts.")
+    req_sub = p_req.add_subparsers(dest="action", required=True)
+
+    p_req_show = req_sub.add_parser("show", parents=[common], help="Show a stored mutation receipt by request ID.")
+    p_req_show.add_argument("request_id", help="Mutation request ID.")
+
+    p_req_list = req_sub.add_parser("list", parents=[common], help="List recent mutation receipts.")
+    p_req_list.add_argument("--limit", type=int, default=50, help="Maximum receipts to list (default: 50).")
+
     return parser
 
 
@@ -505,8 +666,21 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
 
     if group == "run":
         if action == "create":
-            run = store.create_run(name=args.name, objective=args.objective, run_id=args.run_id)
-            _print_output(run, as_json=as_json, human_text=f"Created run {run['run_id']} ({run['name']})")
+            payload = {"name": args.name, "objective": args.objective, "run_id": args.run_id}
+            run, replayed = store.execute_idempotent(
+                args.request_id,
+                "run.create",
+                payload,
+                lambda: store.create_run(
+                    name=args.name, objective=args.objective, run_id=args.run_id
+                ),
+            )
+            out_run = dict(run, replayed=True) if replayed else run
+            _print_output(
+                out_run,
+                as_json=as_json,
+                human_text=f"{'Replayed' if replayed else 'Created'} run {run['run_id']} ({run['name']})",
+            )
             return 0
         if action == "list":
             runs = store.list_runs(status=args.status)
@@ -554,20 +728,39 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
     if group == "task":
         if action == "create":
             deps = _parse_csv_list(args.depends_on)
-            task = store.create_task(
-                run_id=args.run_id,
-                slug=args.slug,
-                brief_path=args.brief,
-                title=args.title,
-                task_dir=args.task_dir,
-                result_file=args.result_file,
-                depends_on=deps,
-                task_id=args.task_id,
+            payload = {
+                "run_id": args.run_id,
+                "slug": args.slug,
+                "brief_path": args.brief,
+                "title": args.title,
+                "task_dir": args.task_dir,
+                "result_file": args.result_file,
+                "depends_on": deps,
+                "task_id": args.task_id,
+            }
+            task, replayed = store.execute_idempotent(
+                args.request_id,
+                "task.create",
+                payload,
+                lambda: store.create_task(
+                    run_id=args.run_id,
+                    slug=args.slug,
+                    brief_path=args.brief,
+                    title=args.title,
+                    task_dir=args.task_dir,
+                    result_file=args.result_file,
+                    depends_on=deps,
+                    task_id=args.task_id,
+                ),
             )
+            out_task = dict(task, replayed=True) if replayed else task
             _print_output(
-                task,
+                out_task,
                 as_json=as_json,
-                human_text=f"Created task {task['task_id']} [{task['status']}] (deps={task['depends_on']})",
+                human_text=(
+                    f"{'Replayed' if replayed else 'Created'} task {task['task_id']} "
+                    f"[{task['status']}] (deps={task['depends_on']})"
+                ),
             )
             return 0
         if action == "add-dep":
@@ -598,13 +791,14 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
         if action == "show":
             task = store.get_task(args.task_id)
+            note_line = f"\nProgress Note: {task['progress_note']} ({task['progress_updated_at']})" if task.get("progress_note") else ""
             text = (
                 f"Task {task['task_id']} [{task['status']}] ({task['verification_status']})\n"
                 f"Run: {task['run_id']} | Slug: {task['slug']} | Title: {task['title']}\n"
                 f"Brief: {task['brief_path']}\n"
                 f"Task Dir: {task['task_dir']} | Result File: {task['result_file'] or '-'}\n"
                 f"Depends On: {task['depends_on']} | Dependents: {task['dependents']}\n"
-                f"Open Gates: {task['open_gate_ids']} | Current Dispatch: {task['current_dispatch_id'] or '-'}"
+                f"Open Gates: {task['open_gate_ids']} | Current Dispatch: {task['current_dispatch_id'] or '-'}{note_line}"
             )
             _print_output(task, as_json=as_json, human_text=text)
             return 0
@@ -637,31 +831,74 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 human_text=f"Task {task['task_id']} verification set to {task['verification_status']}",
             )
             return 0
-
-    if group == "dispatch":
-        if action == "create":
-            disp = store.create_dispatch(
-                task_id=args.task_id,
-                retry_of=args.retry_of,
-                change_summary=args.changes,
-                dispatch_id=args.dispatch_id,
+        if action == "reopen":
+            task = store.reopen_task(
+                args.task_id, notes=args.notes, reopened_by=args.reopened_by
             )
+            _print_output(
+                task,
+                as_json=as_json,
+                human_text=f"Reopened task {task['task_id']} [{task['status']}]",
+            )
+            return 0
+        if action == "note":
+            resolved_task_id = _resolve_env_arg(args.task_id, "MAO_TASK_ID", "<task_id>")
+            assert resolved_task_id is not None
+            note_text = _read_text_or_file(
+                args.note,
+                args.note_file,
+                text_flag="--note",
+                file_flag="--note-file",
+                required=True,
+            )
+            disp = store.record_progress_note(task_id=resolved_task_id, note=note_text)
             _print_output(
                 disp,
                 as_json=as_json,
-                human_text=f"Created dispatch {disp['dispatch_id']} (attempt {disp['attempt']}, retry_of={disp['retry_of'] or '-'})",
+                human_text=f"Recorded progress note on {disp['dispatch_id']}: {disp['progress_note']}",
+            )
+            return 0
+
+    if group == "dispatch":
+        if action == "create":
+            payload = {
+                "task_id": args.task_id,
+                "retry_of": args.retry_of,
+                "change_summary": args.changes,
+                "dispatch_id": args.dispatch_id,
+            }
+            disp, replayed = store.execute_idempotent(
+                args.request_id,
+                "dispatch.create",
+                payload,
+                lambda: store.create_dispatch(
+                    task_id=args.task_id,
+                    retry_of=args.retry_of,
+                    change_summary=args.changes,
+                    dispatch_id=args.dispatch_id,
+                ),
+            )
+            out_disp = dict(disp, replayed=True) if replayed else disp
+            _print_output(
+                out_disp,
+                as_json=as_json,
+                human_text=(
+                    f"{'Replayed' if replayed else 'Created'} dispatch {disp['dispatch_id']} "
+                    f"(attempt {disp['attempt']}, retry_of={disp['retry_of'] or '-'})"
+                ),
             )
             return 0
         if action == "list":
             dispatches = store.list_dispatches(run_id=args.run_id, task_id=args.task_id)
             table = _format_table(
-                ["DISPATCH_ID", "TASK_ID", "ATTEMPT", "STATUS", "RETRY_OF"],
+                ["DISPATCH_ID", "TASK_ID", "ATTEMPT", "STATUS", "FAILS", "RETRY_OF"],
                 [
                     [
                         d["dispatch_id"],
                         d["task_id"],
                         str(d["attempt"]),
                         d["status"],
+                        str(d["failure_count"]),
                         d["retry_of"] or "-",
                     ]
                     for d in dispatches
@@ -671,6 +908,16 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
         if action == "show":
             disp = store.get_dispatch(args.dispatch_id)
+            note_line = (
+                f"\nProgress Note: {disp['progress_note']} ({disp['progress_updated_at']})"
+                if disp.get("progress_note")
+                else ""
+            )
+            fail_line = (
+                f"\nFailures: {disp['failure_count']} (last: {disp['last_failure'] or '-'})"
+                if disp.get("failure_count") or disp.get("last_failure")
+                else ""
+            )
             text = (
                 f"Dispatch {disp['dispatch_id']} [{disp['status']}] (attempt {disp['attempt']})\n"
                 f"Task: {disp['task_id']} | Run: {disp['run_id']}\n"
@@ -678,8 +925,28 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 f"Changes: {disp['change_summary'] or '-'}\n"
                 f"Task Dir: {disp['task_dir']}\n"
                 f"Receipt: {disp['receipt']['outcome'] if disp['receipt'] else 'NONE (unverified)'}"
+                f"{fail_line}{note_line}"
             )
             _print_output(disp, as_json=as_json, human_text=text)
+            return 0
+        if action == "note":
+            resolved_dispatch_id = _resolve_env_arg(
+                args.dispatch_id, "MAO_DISPATCH_ID", "<dispatch_id>"
+            )
+            assert resolved_dispatch_id is not None
+            note_text = _read_text_or_file(
+                args.note,
+                args.note_file,
+                text_flag="--note",
+                file_flag="--note-file",
+                required=True,
+            )
+            disp = store.record_progress_note(dispatch_id=resolved_dispatch_id, note=note_text)
+            _print_output(
+                disp,
+                as_json=as_json,
+                human_text=f"Recorded progress note on {disp['dispatch_id']}: {disp['progress_note']}",
+            )
             return 0
 
     if group == "worker":
@@ -694,32 +961,90 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 cmd_tokens.extend(extras)
             allowed = _parse_csv_list(args.allowed_tools) if args.allowed_tools is not None else None
             disallowed = _parse_csv_list(args.disallowed_tools) if args.disallowed_tools is not None else None
-            res = wm.start_worker(
-                task_id=args.task_id,
-                adapter=args.agent,
-                host=args.host,
-                workdir=args.workdir,
-                model=args.model,
-                effort=args.effort,
-                permission_mode=args.permission_mode,
-                allowed_tools=allowed,
-                disallowed_tools=disallowed,
-                allow_interactive_tools=args.allow_interactive_tools,
-                dangerously_skip_permissions=args.dangerously_skip_permissions,
-                timeout_sec=args.timeout_sec,
-                stall_timeout_sec=args.stall_timeout_sec,
-                log_file=args.log_file,
-                result_file=args.result_file,
-                retry_of=args.retry_of,
-                change_summary=args.changes,
-                dispatch_id=args.dispatch_id,
-                binary=args.binary,
-                command_template=cmd_tokens if cmd_tokens else None,
-                env_path=args.env_path,
-                prompt_prefix=args.prompt_prefix,
-                wait=args.wait,
-                dry_run=args.dry_run,
-            )
+            req_payload = {
+                "task_id": args.task_id,
+                "adapter": args.agent,
+                "host": args.host,
+                "workdir": args.workdir,
+                "model": args.model,
+                "effort": args.effort,
+                "permission_mode": args.permission_mode,
+                "allowed_tools": allowed,
+                "disallowed_tools": disallowed,
+                "allow_interactive_tools": args.allow_interactive_tools,
+                "dangerously_skip_permissions": args.dangerously_skip_permissions,
+                "timeout_sec": args.timeout_sec,
+                "stall_timeout_sec": args.stall_timeout_sec,
+                "log_file": args.log_file,
+                "result_file": args.result_file,
+                "retry_of": args.retry_of,
+                "change_summary": args.changes,
+                "dispatch_id": args.dispatch_id,
+                "binary": args.binary,
+                "command_template": cmd_tokens if cmd_tokens else None,
+                "env_path": args.env_path,
+                "prompt_prefix": args.prompt_prefix,
+            }
+            if args.dry_run:
+                res = wm.start_worker(
+                    task_id=args.task_id,
+                    adapter=args.agent,
+                    host=args.host,
+                    workdir=args.workdir,
+                    model=args.model,
+                    effort=args.effort,
+                    permission_mode=args.permission_mode,
+                    allowed_tools=allowed,
+                    disallowed_tools=disallowed,
+                    allow_interactive_tools=args.allow_interactive_tools,
+                    dangerously_skip_permissions=args.dangerously_skip_permissions,
+                    timeout_sec=args.timeout_sec,
+                    stall_timeout_sec=args.stall_timeout_sec,
+                    log_file=args.log_file,
+                    result_file=args.result_file,
+                    retry_of=args.retry_of,
+                    change_summary=args.changes,
+                    dispatch_id=args.dispatch_id,
+                    binary=args.binary,
+                    command_template=cmd_tokens if cmd_tokens else None,
+                    env_path=args.env_path,
+                    prompt_prefix=args.prompt_prefix,
+                    wait=args.wait,
+                    dry_run=True,
+                )
+                replayed = False
+            else:
+                res, replayed = store.execute_idempotent(
+                    args.request_id,
+                    "worker.start",
+                    req_payload,
+                    lambda: wm.start_worker(
+                        task_id=args.task_id,
+                        adapter=args.agent,
+                        host=args.host,
+                        workdir=args.workdir,
+                        model=args.model,
+                        effort=args.effort,
+                        permission_mode=args.permission_mode,
+                        allowed_tools=allowed,
+                        disallowed_tools=disallowed,
+                        allow_interactive_tools=args.allow_interactive_tools,
+                        dangerously_skip_permissions=args.dangerously_skip_permissions,
+                        timeout_sec=args.timeout_sec,
+                        stall_timeout_sec=args.stall_timeout_sec,
+                        log_file=args.log_file,
+                        result_file=args.result_file,
+                        retry_of=args.retry_of,
+                        change_summary=args.changes,
+                        dispatch_id=args.dispatch_id,
+                        binary=args.binary,
+                        command_template=cmd_tokens if cmd_tokens else None,
+                        env_path=args.env_path,
+                        prompt_prefix=args.prompt_prefix,
+                        wait=args.wait,
+                        dry_run=False,
+                    ),
+                )
             if args.dry_run:
                 spec = res["launch_spec"]
                 _print_output(
@@ -728,13 +1053,14 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     human_text=f"Dry-run [{spec['adapter']}@{spec['host']}]: {' '.join(spec['exec_command'])}",
                 )
             else:
+                out_res = dict(res, replayed=True) if replayed else res
                 w = res["worker"]
                 d = res["dispatch"]
                 _print_output(
-                    res,
+                    out_res,
                     as_json=as_json,
                     human_text=(
-                        f"Started worker {w['worker_id']} [{w['status']}] "
+                        f"{'Replayed' if replayed else 'Started'} worker {w['worker_id']} [{w['status']}] "
                         f"(dispatch={d['dispatch_id']}, adapter={w['adapter']}, host={w['host']}, pid={w['pid']})"
                     ),
                 )
@@ -742,8 +1068,18 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
         if action == "list":
             wm.refresh_active_workers(run_id=args.run_id)
             workers = store.list_workers(run_id=args.run_id, status=args.status)
+            enriched: list[dict[str, Any]] = []
+            for w in workers:
+                pid_alive = is_pid_alive(w.get("pid"))
+                sup_alive = is_pid_alive(w.get("supervisor_pid"))
+                liveness = compute_worker_liveness(w, pid_alive=pid_alive, sup_alive=sup_alive)
+                next_action = compute_worker_next_action(w, liveness=liveness, pid_alive=pid_alive)
+                item = dict(w)
+                item["liveness"] = liveness
+                item["next_action"] = next_action
+                enriched.append(item)
             table = _format_table(
-                ["WORKER_ID", "DISPATCH_ID", "ADAPTER", "HOST", "STATUS", "PID"],
+                ["WORKER_ID", "DISPATCH_ID", "ADAPTER", "HOST", "STATUS", "LIVENESS", "PID"],
                 [
                     [
                         w["worker_id"],
@@ -751,29 +1087,42 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                         w["adapter"],
                         w["host"],
                         w["status"],
+                        w["liveness"],
                         str(w["pid"] if w["pid"] is not None else "-"),
                     ]
-                    for w in workers
+                    for w in enriched
                 ],
             )
-            _print_output({"workers": workers}, as_json=as_json, human_text=table)
+            _print_output({"workers": enriched}, as_json=as_json, human_text=table)
             return 0
         if action == "status":
             st = wm.refresh_worker(args.target)
             w = st["worker"]
+            next_str = " ".join(st["next_action"]) if st.get("next_action") else "none"
             text = (
                 f"Worker {w['worker_id']} [{w['status']}] (dispatch={w['dispatch_id']})\n"
-                f"Adapter: {w['adapter']} | Host: {w['host']} | PID: {w['pid']} (alive={st['pid_alive']})\n"
-                f"Stalled: {st['stalled']} | Last Heartbeat: {w['last_heartbeat_at'] or '-'}\n"
+                f"Adapter: {w['adapter']} | Host: {w['host']} | PID: {w['pid']} "
+                f"(alive={st['pid_alive']}, liveness={st['liveness']})\n"
+                f"Stalled: {st['stalled']} | Last Heartbeat: {w['last_heartbeat_at'] or '-'} | Next: {next_str}\n"
                 f"Log: {w['log_file']} ({st['log_size']} bytes) | Receipt: {st['has_receipt']}"
             )
             _print_output(st, as_json=as_json, human_text=text)
             return 0
         if action == "read":
-            data = wm.read_worker(args.target, tail=args.tail)
+            data = wm.read_worker(
+                args.target,
+                tail=args.tail,
+                cursor=args.cursor,
+                max_bytes=args.max_bytes,
+            )
+            cursor_note = (
+                f", cursor={data['cursor']}..{data['next_cursor']}/{data['byte_size']}"
+                if data["cursor"] is not None
+                else f", next_cursor={data['next_cursor']}"
+            )
             header = (
                 f"Worker {data['worker']['worker_id']} [{data['worker']['status']}] "
-                f"— log: {data['log_file']} ({data['log_lines']} lines)"
+                f"— log: {data['log_file']} ({data['log_lines']} lines{cursor_note})"
             )
             body = data["log_tail"] or "(log empty)"
             _print_output(data, as_json=as_json, human_text=f"{header}\n---\n{body}")
@@ -782,6 +1131,15 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             w = wm.stop_worker(args.target, reason=args.reason)
             _print_output(w, as_json=as_json, human_text=f"Stopped worker {w['worker_id']} [{w['status']}]")
             return 0
+        if action == "abandon":
+            res = wm.abandon_worker(args.target, reason=args.reason)
+            w = res["worker"]
+            _print_output(
+                res,
+                as_json=as_json,
+                human_text=f"Worker {w['worker_id']} [{w['status']}]\nWarning: {res['warning']}",
+            )
+            return 0
         if action == "release":
             w = wm.release_worker(args.target)
             _print_output(w, as_json=as_json, human_text=f"Released worker {w['worker_id']} at {w['released_at']}")
@@ -789,6 +1147,21 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
 
     if group == "msg":
         if action == "send":
+            resolved_run = _resolve_env_arg(args.run_id, "MAO_RUN_ID", "--run")
+            assert resolved_run is not None
+            resolved_sender = (
+                args.sender
+                or os.environ.get("MAO_DISPATCH_ID")
+                or DEFAULT_COORDINATOR_RECIPIENT
+            )
+            body_text = _read_text_or_file(
+                args.body,
+                args.body_file,
+                text_flag="--body",
+                file_flag="--body-file",
+                required=False,
+                default="",
+            )
             payload_obj: dict[str, Any] = {}
             if args.payload:
                 try:
@@ -798,21 +1171,42 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 if not isinstance(parsed, dict):
                     raise ValidationError("--payload must be a JSON object")
                 payload_obj = parsed
-            msg = store.send_message(
-                run_id=args.run_id,
-                kind=args.kind,
-                recipient=args.recipient,
-                sender=args.sender,
-                task_id=args.task_id,
-                dispatch_id=args.dispatch_id,
-                subject=args.subject,
-                body=args.body,
-                payload=payload_obj,
+            req_payload = {
+                "run_id": resolved_run,
+                "kind": args.kind,
+                "recipient": args.recipient,
+                "sender": resolved_sender,
+                "task_id": args.task_id,
+                "dispatch_id": args.dispatch_id,
+                "subject": args.subject,
+                "body": body_text,
+                "payload": payload_obj,
+                "thread_id": args.thread_id,
+                "reply_to": args.reply_to,
+            }
+            msg, replayed = store.execute_idempotent(
+                args.request_id,
+                "msg.send",
+                req_payload,
+                lambda: store.send_message(
+                    run_id=resolved_run,
+                    kind=args.kind,
+                    recipient=args.recipient,
+                    sender=resolved_sender,
+                    task_id=args.task_id,
+                    dispatch_id=args.dispatch_id,
+                    subject=args.subject,
+                    body=body_text,
+                    payload=payload_obj,
+                    thread_id=args.thread_id,
+                    reply_to=args.reply_to,
+                ),
             )
+            out_msg = dict(msg, replayed=True) if replayed else msg
             _print_output(
-                msg,
+                out_msg,
                 as_json=as_json,
-                human_text=f"Sent {msg['kind']} message {msg['message_id']} -> {msg['recipient']}",
+                human_text=f"{'Replayed' if replayed else 'Sent'} {msg['kind']} message {msg['message_id']} -> {msg['recipient']}",
             )
             return 0
         if action == "list":
@@ -822,6 +1216,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 recipient=args.recipient,
                 kinds=kinds,
                 unacked_only=args.unacked_only,
+                limit=args.limit,
             )
             table = _format_table(
                 ["MESSAGE_ID", "KIND", "TO", "ACKED", "SUBJECT"],
@@ -846,6 +1241,133 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 human_text=f"Acknowledged {len(acked)} message(s): {', '.join(m['message_id'] for m in acked)}",
             )
             return 0
+        if action == "ask":
+            has_new = args.question is not None or args.question_file is not None
+            has_resume = args.resume is not None
+            if has_new == has_resume:
+                raise ValidationError("Provide either (--question / --question-file) or --resume <id>, not both.")
+            if has_resume and args.options:
+                raise ValidationError("--options cannot be combined with --resume")
+
+            replayed = False
+            if has_resume:
+                q_obj = store.get_question(args.resume)
+                msg_obj = None
+                should_wait = True
+            else:
+                resolved_run = _resolve_env_arg(args.run_id, "MAO_RUN_ID", "--run")
+                assert resolved_run is not None
+                resolved_dispatch = _resolve_env_arg(
+                    args.dispatch_id, "MAO_DISPATCH_ID", "--dispatch", required=False
+                )
+                resolved_task = _resolve_env_arg(
+                    args.task_id, "MAO_TASK_ID", "--task", required=False
+                )
+                resolved_asker = args.asker or resolved_dispatch or "worker"
+                q_text = _read_text_or_file(
+                    args.question,
+                    args.question_file,
+                    text_flag="--question",
+                    file_flag="--question-file",
+                    required=True,
+                )
+                opts = _parse_options_arg(args.options)
+                req_payload = {
+                    "run_id": resolved_run,
+                    "question": q_text,
+                    "asker": resolved_asker,
+                    "recipient": args.recipient,
+                    "task_id": resolved_task,
+                    "dispatch_id": resolved_dispatch,
+                    "options": opts,
+                }
+                res_ask, replayed = store.execute_idempotent(
+                    args.request_id,
+                    "msg.ask",
+                    req_payload,
+                    lambda: store.ask_question(
+                        run_id=resolved_run,
+                        question=q_text,
+                        asker=resolved_asker,
+                        recipient=args.recipient,
+                        task_id=resolved_task,
+                        dispatch_id=resolved_dispatch,
+                        options=opts,
+                    ),
+                )
+                q_obj = res_ask["question"]
+                msg_obj = res_ask["message"]
+                should_wait = bool(args.wait)
+
+            timed_out = False
+            if should_wait and q_obj["status"] == "pending":
+                deadline = time.monotonic() + max(0.0, args.timeout)
+                while True:
+                    q_obj = store.get_question(q_obj["question_id"])
+                    if q_obj["status"] != "pending":
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    time.sleep(min(max(0.05, args.poll_interval), max(0.0, deadline - time.monotonic())))
+
+            out_ask: dict[str, Any] = {
+                "question": q_obj,
+                "answer": q_obj["answer_body"],
+                "timed_out": timed_out,
+            }
+            if msg_obj is not None:
+                out_ask["message"] = msg_obj
+            if replayed:
+                out_ask["replayed"] = True
+
+            if q_obj["status"] == "answered":
+                htext = f"Answered ({q_obj['question_id']}): {q_obj['answer_body']}"
+            elif q_obj["status"] == "closed":
+                htext = f"Question {q_obj['question_id']} closed without answer."
+            elif timed_out:
+                htext = f"Question {q_obj['question_id']} still pending (timed out; resume with --resume {q_obj['question_id']})."
+            else:
+                htext = f"Asked question {q_obj['question_id']} (message={q_obj['message_id']})"
+            _print_output(out_ask, as_json=as_json, human_text=htext)
+            return 0
+        if action == "reply":
+            body_text = _read_text_or_file(
+                args.body,
+                args.body_file,
+                text_flag="--body",
+                file_flag="--body-file",
+                required=True,
+            )
+            res_reply = store.answer_question(
+                args.question_id, body_text, answered_by=args.answered_by
+            )
+            q_ans = res_reply["question"]
+            _print_output(
+                res_reply,
+                as_json=as_json,
+                human_text=f"Replied to {q_ans['question_id']} (message={res_reply['message']['message_id']})",
+            )
+            return 0
+        if action == "questions":
+            qs = store.list_questions(
+                run_id=args.run_id, dispatch_id=args.dispatch_id, status=args.status
+            )
+            table = _format_table(
+                ["QUESTION_ID", "STATUS", "ASKER", "DISPATCH", "QUESTION"],
+                [
+                    [
+                        q["question_id"],
+                        q["status"],
+                        q["asker"],
+                        q["dispatch_id"] or "-",
+                        q["question"][:50],
+                    ]
+                    for q in qs
+                ],
+            )
+            _print_output({"questions": qs}, as_json=as_json, human_text=table)
+            return 0
 
     if group == "check":
         ack_ids = _parse_csv_list(args.ack)
@@ -854,6 +1376,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
         acked_first: list[dict[str, Any]] = []
         first_iter = True
         timed_out = False
+        has_more = False
         while True:
             wm.refresh_active_workers(run_id=args.run_id)
             res = store.check_inbox(
@@ -863,18 +1386,25 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 ack_ids=ack_ids if first_iter else None,
                 include_heartbeats=args.include_heartbeats,
                 auto_ack=args.auto_ack,
+                limit=args.limit,
             )
             if first_iter:
                 acked_first = res["acked"]
                 first_iter = False
             messages = res["messages"]
+            has_more = bool(res.get("has_more", False))
             if messages or not args.wait:
                 break
             if time.monotonic() >= deadline:
                 timed_out = True
                 break
             time.sleep(min(max(0.05, args.poll_interval), max(0.0, deadline - time.monotonic())))
-        out = {"acked": acked_first, "messages": messages, "timed_out": timed_out}
+        out = {
+            "acked": acked_first,
+            "messages": messages,
+            "has_more": has_more,
+            "timed_out": timed_out,
+        }
         table = _format_table(
             ["MESSAGE_ID", "KIND", "TASK", "DISPATCH", "SUBJECT"],
             [
@@ -894,17 +1424,30 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
     if group == "gate":
         if action == "create":
             opts = _parse_options_arg(args.options)
-            gate = store.create_gate(
-                task_id=args.task_id,
-                question=args.question,
-                options=opts,
-                category=args.category,
-                gate_id=args.gate_id,
+            req_payload = {
+                "task_id": args.task_id,
+                "question": args.question,
+                "options": opts,
+                "category": args.category,
+                "gate_id": args.gate_id,
+            }
+            gate, replayed = store.execute_idempotent(
+                args.request_id,
+                "gate.create",
+                req_payload,
+                lambda: store.create_gate(
+                    task_id=args.task_id,
+                    question=args.question,
+                    options=opts,
+                    category=args.category,
+                    gate_id=args.gate_id,
+                ),
             )
+            out_gate = dict(gate, replayed=True) if replayed else gate
             _print_output(
-                gate,
+                out_gate,
                 as_json=as_json,
-                human_text=f"Created gate {gate['gate_id']} blocking task {gate['task_id']} ({gate['category']})",
+                human_text=f"{'Replayed' if replayed else 'Created'} gate {gate['gate_id']} blocking task {gate['task_id']} ({gate['category']})",
             )
             return 0
         if action == "list":
@@ -950,25 +1493,49 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
 
     if group == "receipt":
         if action == "record":
-            files = _parse_csv_list(args.files_changed)
-            res = store.record_receipt(
-                dispatch_id=args.dispatch_id,
-                outcome=args.outcome,
-                summary=args.summary,
-                files_changed=files,
-                remaining_work=args.remaining,
+            resolved_dispatch = _resolve_env_arg(
+                args.dispatch_id, "MAO_DISPATCH_ID", "--dispatch"
             )
+            assert resolved_dispatch is not None
+            summary_text = _read_text_or_file(
+                args.summary,
+                args.summary_file,
+                text_flag="--summary",
+                file_flag="--summary-file",
+                required=True,
+            )
+            files = _parse_csv_list(args.files_changed)
+            req_payload = {
+                "dispatch_id": resolved_dispatch,
+                "outcome": args.outcome,
+                "summary": summary_text,
+                "files_changed": files,
+                "remaining_work": args.remaining,
+            }
+            res, replayed = store.execute_idempotent(
+                args.request_id,
+                "receipt.record",
+                req_payload,
+                lambda: store.record_receipt(
+                    dispatch_id=resolved_dispatch,
+                    outcome=args.outcome,
+                    summary=summary_text,
+                    files_changed=files,
+                    remaining_work=args.remaining,
+                ),
+            )
+            out_res = dict(res, replayed=True) if replayed else dict(res)
             if args.write_file:
-                _write_receipt_file(Path(args.write_file), res["receipt"])
-                res["receipt_file"] = str(Path(args.write_file))
-            rcpt = res["receipt"]
-            unblocked = res["unblocked_tasks"]
+                _write_receipt_file(Path(args.write_file), out_res["receipt"])
+                out_res["receipt_file"] = str(Path(args.write_file))
+            rcpt = out_res["receipt"]
+            unblocked = out_res["unblocked_tasks"]
             _print_output(
-                res,
+                out_res,
                 as_json=as_json,
                 human_text=(
-                    f"Recorded receipt {rcpt['receipt_id']} [{rcpt['outcome']}] "
-                    f"(unblocked tasks: {unblocked or 'none'})"
+                    f"{'Replayed' if replayed else 'Recorded'} receipt {rcpt['receipt_id']} "
+                    f"[{rcpt['outcome']}] (unblocked tasks: {unblocked or 'none'})"
                 ),
             )
             return 0
@@ -1047,6 +1614,25 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 as_json=as_json,
                 human_text=f"Receipt {rcpt['receipt_id']} verification set to {rcpt['verification_status']}",
             )
+            return 0
+
+    if group == "request":
+        if action == "show":
+            req = store.get_mutation_receipt(args.request_id)
+            text = (
+                f"Request {req['request_id']} [{req['state']}] ({req['method']})\n"
+                f"Payload Hash: {req['payload_hash']}\n"
+                f"Created: {req['created_at']} | Updated: {req['updated_at']}"
+            )
+            _print_output(req, as_json=as_json, human_text=text)
+            return 0
+        if action == "list":
+            reqs = store.list_mutation_receipts(limit=args.limit)
+            table = _format_table(
+                ["REQUEST_ID", "METHOD", "STATE", "UPDATED_AT"],
+                [[r["request_id"], r["method"], r["state"], r["updated_at"]] for r in reqs],
+            )
+            _print_output({"requests": reqs}, as_json=as_json, human_text=table)
             return 0
 
     raise ValidationError("No command provided. Run 'mao --help' for usage.")

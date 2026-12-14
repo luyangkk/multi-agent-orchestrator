@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import heapq
 import json
 import os
@@ -10,7 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from mao.errors import (
     BlockedError,
@@ -465,6 +466,39 @@ def _deserialize_receipt(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _deserialize_question(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "question_id": row["question_id"],
+        "message_id": row["message_id"],
+        "run_id": row["run_id"],
+        "task_id": row["task_id"],
+        "dispatch_id": row["dispatch_id"],
+        "asker": row["asker"],
+        "recipient": row["recipient"],
+        "question": row["question"],
+        "options": json.loads(row["options_json"]),
+        "status": row["status"],
+        "answer_message_id": row["answer_message_id"],
+        "answer_body": row["answer_body"],
+        "answered_by": row["answered_by"],
+        "created_at": row["created_at"],
+        "answered_at": row["answered_at"],
+        "closed_at": row["closed_at"],
+    }
+
+
+def _deserialize_mutation_receipt(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "request_id": row["request_id"],
+        "method": row["method"],
+        "payload_hash": row["payload_hash"],
+        "state": row["state"],
+        "response": json.loads(row["response_json"]) if row["response_json"] is not None else None,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
 class MaoStore:
     """SQLite-backed state store and DAG coordinator for mao."""
 
@@ -652,6 +686,34 @@ class MaoStore:
             raise NotFoundError(f"Receipt not found for dispatch: {dispatch_id}")
         return row
 
+    def _get_question_row(
+        self, conn: sqlite3.Connection, question_or_message_id: str
+    ) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT * FROM questions WHERE question_id = ? OR message_id = ?",
+            (question_or_message_id, question_or_message_id),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Question not found: {question_or_message_id}")
+        return row
+
+    def _close_questions_for_dispatch_conn(
+        self, conn: sqlite3.Connection, dispatch_id: str, *, now: str | None = None
+    ) -> list[str]:
+        rows = conn.execute(
+            "SELECT question_id FROM questions WHERE dispatch_id = ? AND status = 'pending'",
+            (dispatch_id,),
+        ).fetchall()
+        if not rows:
+            return []
+        closed_at = now or utc_now_iso()
+        conn.execute(
+            "UPDATE questions SET status = 'closed', closed_at = ? "
+            "WHERE dispatch_id = ? AND status = 'pending'",
+            (closed_at, dispatch_id),
+        )
+        return [str(r["question_id"]) for r in rows]
+
     def _hydrate_task(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         task_id = row["task_id"]
         depends_on = [
@@ -685,6 +747,16 @@ class MaoStore:
             "ORDER BY d.attempt DESC, r.rowid DESC LIMIT 1",
             (task_id,),
         ).fetchone()
+        progress_note = None
+        progress_updated_at = None
+        if row["current_dispatch_id"] is not None:
+            curr_disp = conn.execute(
+                "SELECT progress_note, progress_updated_at FROM dispatches WHERE dispatch_id = ?",
+                (row["current_dispatch_id"],),
+            ).fetchone()
+            if curr_disp is not None:
+                progress_note = curr_disp["progress_note"]
+                progress_updated_at = curr_disp["progress_updated_at"]
         return {
             "task_id": task_id,
             "run_id": row["run_id"],
@@ -696,6 +768,8 @@ class MaoStore:
             "status": row["status"],
             "pre_block_status": row["pre_block_status"],
             "current_dispatch_id": row["current_dispatch_id"],
+            "progress_note": progress_note,
+            "progress_updated_at": progress_updated_at,
             "verification_status": row["verification_status"],
             "verification_notes": row["verification_notes"],
             "created_at": row["created_at"],
@@ -1419,6 +1493,138 @@ class MaoStore:
 
             return self._hydrate_task(conn, self._get_task_row(conn, task_id))
 
+    def reopen_task(
+        self,
+        task_id: str,
+        *,
+        notes: str = "",
+        reopened_by: str = DEFAULT_COORDINATOR_RECIPIENT,
+    ) -> dict[str, Any]:
+        """Explicitly reopen a failed/circuit-broken/completed task to start a fresh retry series."""
+        reopened_by_clean = _require_non_empty_str(reopened_by, "reopened_by")
+        if not isinstance(notes, str):
+            raise ValidationError("notes must be a string")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            task_row = self._get_task_row(conn, task_id)
+            run_row = self._get_run_row(conn, task_row["run_id"])
+            if run_row["status"] != "active":
+                raise ConflictError(
+                    f"Cannot reopen task {task_id!r} in {run_row['status']} run {run_row['run_id']!r}",
+                    details={"run_id": run_row["run_id"], "run_status": run_row["status"]},
+                )
+            active_worker = conn.execute(
+                "SELECT worker_id, status FROM workers "
+                "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if active_worker is not None:
+                raise ConflictError(
+                    f"Cannot reopen task {task_id!r} while worker {active_worker['worker_id']!r} "
+                    f"is active (status={active_worker['status']!r}); stop or settle it first.",
+                    details={"worker_id": active_worker["worker_id"]},
+                )
+            open_gates = self._open_gate_ids(conn, task_id)
+            if open_gates:
+                raise BlockedError(
+                    f"Cannot reopen task {task_id!r} while open gate(s) exist",
+                    details={"open_gate_ids": open_gates},
+                )
+            new_status = "pending" if self._unmet_dependencies(conn, task_id) else "ready"
+            # Retire any unstarted 'created' dispatch on this task so the reopened series starts clean.
+            conn.execute(
+                "UPDATE dispatches SET status = 'stopped', ended_at = COALESCE(ended_at, ?), "
+                "progress_note = NULL, progress_updated_at = NULL "
+                "WHERE task_id = ? AND status = 'created'",
+                (now, task_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = ?, pre_block_status = NULL, current_dispatch_id = NULL, "
+                "verification_status = 'unverified', verification_notes = NULL, updated_at = ? "
+                "WHERE task_id = ?",
+                (new_status, now, task_id),
+            )
+            # If reopening a previously completed task, demote any unstarted 'ready' dependents
+            # back to 'pending' so DAG readiness stays consistent.
+            if task_row["status"] == "completed":
+                conn.execute(
+                    "UPDATE tasks SET status = 'pending', updated_at = ? "
+                    "WHERE status = 'ready' AND task_id IN ("
+                    "  SELECT task_id FROM task_dependencies WHERE depends_on_task_id = ?"
+                    ")",
+                    (now, task_id),
+                )
+            self._send_message_conn(
+                conn,
+                task_row["run_id"],
+                "info",
+                recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                sender=reopened_by_clean,
+                task_id=task_id,
+                subject=f"Task reopened: {task_row['slug']}",
+                body=notes or f"Task {task_id} reopened to {new_status} (fresh failure series).",
+                payload={
+                    "task_id": task_id,
+                    "previous_status": task_row["status"],
+                    "status": new_status,
+                    "notes": notes,
+                },
+            )
+            return self._hydrate_task(conn, self._get_task_row(conn, task_id))
+
+    def record_progress_note(
+        self,
+        *,
+        dispatch_id: str | None = None,
+        task_id: str | None = None,
+        note: str,
+    ) -> dict[str, Any]:
+        """Record a passive, non-mailed progress note on an active dispatch and refresh heartbeat."""
+        note_clean = _require_non_empty_str(note, "note")
+        if dispatch_id is None and task_id is None:
+            raise ValidationError("Provide either dispatch_id or task_id for progress note")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            if dispatch_id is None:
+                assert task_id is not None
+                task_row = self._get_task_row(conn, task_id)
+                resolved_dispatch_id = task_row["current_dispatch_id"]
+                if not resolved_dispatch_id:
+                    raise ConflictError(
+                        f"Task {task_id!r} has no active dispatch for progress note"
+                    )
+            else:
+                resolved_dispatch_id = _require_non_empty_str(dispatch_id, "dispatch_id")
+
+            disp_row = self._get_dispatch_row(conn, resolved_dispatch_id)
+            if task_id is not None and disp_row["task_id"] != task_id:
+                raise ValidationError(
+                    f"Dispatch {resolved_dispatch_id!r} belongs to task {disp_row['task_id']!r}, "
+                    f"not {task_id!r}"
+                )
+            if disp_row["status"] in TERMINAL_DISPATCH_STATUSES:
+                raise ConflictError(
+                    f"Cannot record progress note on settled dispatch {resolved_dispatch_id!r} "
+                    f"(status={disp_row['status']!r})",
+                    details={"dispatch_id": resolved_dispatch_id, "status": disp_row["status"]},
+                )
+
+            conn.execute(
+                "UPDATE dispatches SET progress_note = ?, progress_updated_at = ?, "
+                "status = CASE WHEN status = 'stalled' THEN 'running' ELSE status END "
+                "WHERE dispatch_id = ?",
+                (note_clean, now, resolved_dispatch_id),
+            )
+            conn.execute(
+                "UPDATE workers SET last_heartbeat_at = ?, stalled_alerted = 0, "
+                "status = CASE WHEN status = 'stalled' THEN 'running' ELSE status END "
+                "WHERE dispatch_id = ? AND status IN ('running', 'stalled')",
+                (now, resolved_dispatch_id),
+            )
+            return self._hydrate_dispatch(conn, self._get_dispatch_row(conn, resolved_dispatch_id))
+
     # ------------------------------------------------------------------
     # Dispatches
     # ------------------------------------------------------------------
@@ -1486,24 +1692,61 @@ class MaoStore:
             attempt = int(max_attempt_row["max_attempt"]) + 1
 
             resolved_retry_of: str | None
+            inherited_failures = 0
             if retry_of is not None:
                 retry_clean = _require_non_empty_str(retry_of, "retry_of")
                 retry_row = conn.execute(
-                    "SELECT dispatch_id, task_id FROM dispatches WHERE dispatch_id = ?",
+                    "SELECT dispatch_id, task_id, status, failure_count, last_failure "
+                    "FROM dispatches WHERE dispatch_id = ?",
                     (retry_clean,),
                 ).fetchone()
                 if retry_row is None or retry_row["task_id"] != task_id:
                     raise ValidationError(
                         f"retry_of dispatch {retry_clean!r} does not exist for task {task_id!r}"
                     )
+                if retry_row["status"] == "circuit_broken":
+                    raise BlockedError(
+                        f"Dispatch {retry_clean!r} is circuit-broken after "
+                        f"{retry_row['failure_count']} consecutive failure(s) "
+                        f"(last error: {retry_row['last_failure'] or 'unknown'}); "
+                        f"reopen task {task_id!r} explicitly before starting a fresh attempt.",
+                        details={
+                            "task_id": task_id,
+                            "retry_of": retry_clean,
+                            "failure_count": int(retry_row["failure_count"]),
+                            "last_failure": retry_row["last_failure"],
+                        },
+                    )
                 resolved_retry_of = retry_clean
-            else:
+                inherited_failures = int(retry_row["failure_count"])
+            elif task_row["current_dispatch_id"] is not None:
                 prior = conn.execute(
-                    "SELECT dispatch_id FROM dispatches "
+                    "SELECT dispatch_id, status, failure_count, last_failure FROM dispatches "
                     "WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
                     (task_id,),
                 ).fetchone()
-                resolved_retry_of = prior["dispatch_id"] if prior is not None else None
+                if prior is not None:
+                    if prior["status"] == "circuit_broken":
+                        raise BlockedError(
+                            f"Task {task_id!r} is circuit-broken on dispatch {prior['dispatch_id']!r} "
+                            f"after {prior['failure_count']} consecutive failure(s) "
+                            f"(last error: {prior['last_failure'] or 'unknown'}); "
+                            f"reopen the task explicitly before retrying.",
+                            details={
+                                "task_id": task_id,
+                                "dispatch_id": prior["dispatch_id"],
+                                "failure_count": int(prior["failure_count"]),
+                                "last_failure": prior["last_failure"],
+                            },
+                        )
+                    resolved_retry_of = prior["dispatch_id"]
+                    inherited_failures = int(prior["failure_count"])
+                else:
+                    resolved_retry_of = None
+            else:
+                # First dispatch on task OR fresh series after explicit reopen_task().
+                resolved_retry_of = None
+                inherited_failures = 0
 
             if explicit_id is not None:
                 if conn.execute(
@@ -1541,8 +1784,8 @@ class MaoStore:
                 conn.execute(
                     "INSERT INTO dispatches "
                     "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-                    "task_dir, brief_path, status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)",
+                    "task_dir, brief_path, status, failure_count, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?)",
                     (
                         final_dispatch_id,
                         task_id,
@@ -1552,6 +1795,7 @@ class MaoStore:
                         change_summary,
                         task_row["task_dir"],
                         task_row["brief_path"],
+                        inherited_failures,
                         now,
                     ),
                 )
@@ -1640,6 +1884,7 @@ class MaoStore:
                         current_status,
                     ),
                 )
+                self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             else:
                 conn.execute(
                     "UPDATE dispatches SET status = ?, started_at = ?, ended_at = ?, "
@@ -1686,6 +1931,8 @@ class MaoStore:
                 (target_status, now, failure_count, new_last_failure, dispatch_id),
             )
             claimed = cur.rowcount == 1
+            if claimed:
+                self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             return claimed, self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
 
     # ------------------------------------------------------------------
@@ -2045,6 +2292,8 @@ class MaoStore:
         subject: str = "",
         body: str = "",
         payload: dict[str, Any] | None = None,
+        thread_id: str | None = None,
+        reply_to: str | None = None,
     ) -> dict[str, Any]:
         with self._connect(write=True) as conn:
             return self._send_message_conn(
@@ -2058,6 +2307,8 @@ class MaoStore:
                 subject=subject,
                 body=body,
                 payload=payload,
+                thread_id=thread_id,
+                reply_to=reply_to,
             )
 
     def list_messages(
@@ -2066,7 +2317,10 @@ class MaoStore:
         recipient: str | None = None,
         kinds: list[str] | None = None,
         unacked_only: bool = False,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+            raise ValidationError("limit must be a positive integer", details={"limit": limit})
         validated_kinds: list[str] | None = None
         if kinds is not None:
             validated_kinds = [
@@ -2092,9 +2346,13 @@ class MaoStore:
             clauses.append("acked_at IS NULL")
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT ?"
+            params.append(limit)
         with self._connect(write=False) as conn:
             rows = conn.execute(
-                f"SELECT * FROM messages {where} ORDER BY seq ASC",
+                f"SELECT * FROM messages {where} ORDER BY seq ASC{limit_sql}",
                 tuple(params),
             ).fetchall()
             return [_deserialize_message(r) for r in rows]
@@ -2113,8 +2371,11 @@ class MaoStore:
         ack_ids: list[str] | None = None,
         include_heartbeats: bool = False,
         auto_ack: bool = False,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         recipient_clean = _require_non_empty_str(recipient, "recipient")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+            raise ValidationError("limit must be a positive integer", details={"limit": limit})
         validated_types: list[str] | None = None
         if types is not None:
             validated_types = [
@@ -2131,7 +2392,7 @@ class MaoStore:
                 )
 
             if validated_types is not None and not validated_types:
-                return {"acked": acked_list, "messages": []}
+                return {"acked": acked_list, "messages": [], "has_more": False}
 
             clauses = ["recipient = ?", "acked_at IS NULL"]
             params: list[Any] = [recipient_clean]
@@ -2146,10 +2407,19 @@ class MaoStore:
                 clauses.append("kind != 'heartbeat'")
 
             where = " AND ".join(clauses)
-            rows = conn.execute(
-                f"SELECT * FROM messages WHERE {where} ORDER BY seq ASC",
-                tuple(params),
-            ).fetchall()
+            if limit is not None:
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE {where} ORDER BY seq ASC LIMIT ?",
+                    tuple(params + [limit + 1]),
+                ).fetchall()
+                has_more = len(rows) > limit
+                rows = rows[:limit]
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE {where} ORDER BY seq ASC",
+                    tuple(params),
+                ).fetchall()
+                has_more = False
             messages = [_deserialize_message(r) for r in rows]
 
             if auto_ack and messages:
@@ -2158,7 +2428,202 @@ class MaoStore:
                     conn, msg_ids, acked_by=recipient_clean
                 )
 
-            return {"acked": acked_list, "messages": messages}
+            return {"acked": acked_list, "messages": messages, "has_more": has_more}
+
+    # ------------------------------------------------------------------
+    # First-class Question / Answer Threads
+    # ------------------------------------------------------------------
+
+    def ask_question(
+        self,
+        run_id: str,
+        question: str,
+        *,
+        asker: str = "worker",
+        recipient: str = DEFAULT_COORDINATOR_RECIPIENT,
+        task_id: str | None = None,
+        dispatch_id: str | None = None,
+        options: list[str] | None = None,
+    ) -> dict[str, Any]:
+        question_clean = _require_non_empty_str(question, "question")
+        asker_clean = _require_non_empty_str(asker, "asker")
+        recipient_clean = _require_non_empty_str(recipient, "recipient")
+        options_list = _validate_str_list(options, "options")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            self._get_run_row(conn, run_id)
+            resolved_task_id = task_id
+            if dispatch_id is not None:
+                disp_row = self._get_dispatch_row(conn, dispatch_id)
+                if disp_row["run_id"] != run_id:
+                    raise ValidationError(
+                        f"Dispatch {dispatch_id!r} belongs to run {disp_row['run_id']!r}, not {run_id!r}"
+                    )
+                if resolved_task_id is None:
+                    resolved_task_id = disp_row["task_id"]
+                elif resolved_task_id != disp_row["task_id"]:
+                    raise ValidationError(
+                        f"Dispatch {dispatch_id!r} belongs to task {disp_row['task_id']!r}, not {resolved_task_id!r}"
+                    )
+
+            msg = self._send_message_conn(
+                conn,
+                run_id,
+                "question",
+                recipient=recipient_clean,
+                sender=asker_clean,
+                task_id=resolved_task_id,
+                dispatch_id=dispatch_id,
+                subject="Question",
+                body=question_clean,
+                payload={
+                    "question": question_clean,
+                    "options": options_list,
+                    "task_id": resolved_task_id,
+                    "dispatch_id": dispatch_id,
+                },
+            )
+            msg_id = msg["message_id"]
+            question_id = f"q-{msg_id}"
+            # Self-thread the question message so replies share thread_id == question message_id.
+            conn.execute(
+                "UPDATE messages SET thread_id = ? WHERE message_id = ?",
+                (msg_id, msg_id),
+            )
+            conn.execute(
+                "INSERT INTO questions "
+                "(question_id, message_id, run_id, task_id, dispatch_id, asker, recipient, "
+                "question, options_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (
+                    question_id,
+                    msg_id,
+                    run_id,
+                    resolved_task_id,
+                    dispatch_id,
+                    asker_clean,
+                    recipient_clean,
+                    question_clean,
+                    json.dumps(options_list),
+                    now,
+                ),
+            )
+            updated_msg = _deserialize_message(
+                conn.execute("SELECT * FROM messages WHERE message_id = ?", (msg_id,)).fetchone()
+            )
+            q_dict = _deserialize_question(self._get_question_row(conn, question_id))
+            return {"question": q_dict, "message": updated_msg}
+
+    def get_question(self, question_or_message_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            return _deserialize_question(self._get_question_row(conn, question_or_message_id))
+
+    def list_questions(
+        self,
+        *,
+        run_id: str | None = None,
+        dispatch_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if status is not None:
+            _validate_enum(status, QUESTION_STATUSES, "question status")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if dispatch_id is not None:
+            clauses.append("dispatch_id = ?")
+            params.append(dispatch_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM questions {where} ORDER BY created_at ASC, rowid ASC",
+                tuple(params),
+            ).fetchall()
+            return [_deserialize_question(r) for r in rows]
+
+    def answer_question(
+        self,
+        question_or_message_id: str,
+        body: str,
+        *,
+        answered_by: str = DEFAULT_COORDINATOR_RECIPIENT,
+    ) -> dict[str, Any]:
+        body_clean = _require_non_empty_str(body, "body")
+        answered_by_clean = _require_non_empty_str(answered_by, "answered_by")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            q_row = self._get_question_row(conn, question_or_message_id)
+            if q_row["status"] == "closed":
+                raise ConflictError(
+                    f"Question {q_row['question_id']!r} is closed because its dispatch settled.",
+                    details={"question_id": q_row["question_id"], "status": "closed"},
+                )
+            if q_row["status"] == "answered":
+                if q_row["answer_body"] == body_clean and q_row["answer_message_id"]:
+                    ans_msg = _deserialize_message(
+                        conn.execute(
+                            "SELECT * FROM messages WHERE message_id = ?",
+                            (q_row["answer_message_id"],),
+                        ).fetchone()
+                    )
+                    return {
+                        "question": _deserialize_question(q_row),
+                        "message": ans_msg,
+                        "duplicate": True,
+                    }
+                raise ConflictError(
+                    f"Question {q_row['question_id']!r} already has a different answer.",
+                    details={
+                        "question_id": q_row["question_id"],
+                        "existing_answer": q_row["answer_body"],
+                    },
+                )
+
+            # Mark original question message acked when answered.
+            conn.execute(
+                "UPDATE messages SET acked_at = COALESCE(acked_at, ?), "
+                "acked_by = COALESCE(acked_by, ?) WHERE message_id = ?",
+                (now, answered_by_clean, q_row["message_id"]),
+            )
+            reply_msg = self._send_message_conn(
+                conn,
+                q_row["run_id"],
+                "info",
+                recipient=q_row["asker"],
+                sender=answered_by_clean,
+                task_id=q_row["task_id"],
+                dispatch_id=q_row["dispatch_id"],
+                subject="Re: Question",
+                body=body_clean,
+                payload={
+                    "question_id": q_row["question_id"],
+                    "question_message_id": q_row["message_id"],
+                    "answer": body_clean,
+                },
+                thread_id=q_row["message_id"],
+                reply_to=q_row["message_id"],
+            )
+            conn.execute(
+                "UPDATE questions SET status = 'answered', answer_message_id = ?, "
+                "answer_body = ?, answered_by = ?, answered_at = ? "
+                "WHERE question_id = ? AND status = 'pending'",
+                (
+                    reply_msg["message_id"],
+                    body_clean,
+                    answered_by_clean,
+                    now,
+                    q_row["question_id"],
+                ),
+            )
+            updated_q = _deserialize_question(self._get_question_row(conn, q_row["question_id"]))
+            return {"question": updated_q, "message": reply_msg, "duplicate": False}
 
     # ------------------------------------------------------------------
     # Gates
@@ -2440,6 +2905,7 @@ class MaoStore:
                 "WHERE dispatch_id = ?",
                 (settled_status, now, dispatch_id),
             )
+            self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             conn.execute(
                 "UPDATE tasks SET status = ?, pre_block_status = NULL, "
                 "verification_status = 'unverified', verification_notes = NULL, "
@@ -2570,3 +3036,129 @@ class MaoStore:
                 (now, task_id),
             )
             return True
+
+    # ------------------------------------------------------------------
+    # Mutation Idempotency Receipts (--request-id)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _hash_mutation_payload(payload: dict[str, Any]) -> str:
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(encoded).hexdigest()
+
+    def begin_mutation_receipt(
+        self, request_id: str, method: str, payload: dict[str, Any]
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Claim a mutation idempotency slot.
+
+        Returns ('started', None) if newly claimed, or ('completed', cached_response) if
+        replaying an identical completed request. Raises ConflictError on payload mismatch
+        or concurrent in-flight duplicate.
+        """
+        req_clean = _require_non_empty_str(request_id, "request_id")
+        method_clean = _require_non_empty_str(method, "method")
+        payload_hash = self._hash_mutation_payload(payload)
+        now = utc_now_iso()
+
+        with self._connect(write=True) as conn:
+            existing = conn.execute(
+                "SELECT * FROM mutation_receipts WHERE request_id = ?", (req_clean,)
+            ).fetchone()
+            if existing is not None:
+                if existing["method"] != method_clean or existing["payload_hash"] != payload_hash:
+                    raise ConflictError(
+                        f"Mutation request {req_clean!r} was already used with different method or input.",
+                        details={
+                            "reason": "request_mismatch",
+                            "request_id": req_clean,
+                            "recorded_method": existing["method"],
+                        },
+                    )
+                if existing["state"] == "completed":
+                    cached = (
+                        json.loads(existing["response_json"])
+                        if existing["response_json"] is not None
+                        else {}
+                    )
+                    return "completed", cached
+                raise ConflictError(
+                    f"Mutation request {req_clean!r} is already in progress.",
+                    details={"reason": "request_pending", "request_id": req_clean},
+                )
+            conn.execute(
+                "INSERT INTO mutation_receipts "
+                "(request_id, method, payload_hash, state, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'pending', ?, ?)",
+                (req_clean, method_clean, payload_hash, now, now),
+            )
+            return "started", None
+
+    def complete_mutation_receipt(
+        self, request_id: str, response: dict[str, Any]
+    ) -> dict[str, Any]:
+        req_clean = _require_non_empty_str(request_id, "request_id")
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            conn.execute(
+                "UPDATE mutation_receipts SET state = 'completed', response_json = ?, "
+                "updated_at = ? WHERE request_id = ?",
+                (json.dumps(response, sort_keys=True, default=str), now, req_clean),
+            )
+            row = conn.execute(
+                "SELECT * FROM mutation_receipts WHERE request_id = ?", (req_clean,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"Mutation request not found: {req_clean}")
+            return _deserialize_mutation_receipt(row)
+
+    def discard_mutation_receipt(self, request_id: str) -> None:
+        req_clean = _require_non_empty_str(request_id, "request_id")
+        with self._connect(write=True) as conn:
+            conn.execute(
+                "DELETE FROM mutation_receipts WHERE request_id = ? AND state = 'pending'",
+                (req_clean,),
+            )
+
+    def execute_idempotent(
+        self,
+        request_id: str | None,
+        method: str,
+        payload: dict[str, Any],
+        fn: Callable[[], dict[str, Any]],
+    ) -> tuple[dict[str, Any], bool]:
+        """Run fn() once per (request_id, method, payload); replay stored JSON on repeat."""
+        if request_id is None:
+            return fn(), False
+        state, cached = self.begin_mutation_receipt(request_id, method, payload)
+        if state == "completed":
+            assert cached is not None
+            return cached, True
+        try:
+            result = fn()
+        except BaseException:
+            self.discard_mutation_receipt(request_id)
+            raise
+        self.complete_mutation_receipt(request_id, result)
+        return result, False
+
+    def get_mutation_receipt(self, request_id: str) -> dict[str, Any]:
+        req_clean = _require_non_empty_str(request_id, "request_id")
+        with self._connect(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM mutation_receipts WHERE request_id = ?", (req_clean,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"Mutation request not found: {req_clean}")
+            return _deserialize_mutation_receipt(row)
+
+    def list_mutation_receipts(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            raise ValidationError("limit must be a positive integer", details={"limit": limit})
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM mutation_receipts ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_deserialize_mutation_receipt(r) for r in rows]

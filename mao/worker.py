@@ -40,6 +40,63 @@ _WAIT_POLL_INTERVAL_SEC = 0.1
 _STOP_GRACE_SEC = 2.0
 
 
+_DEFAULT_READ_MAX_BYTES = 65536
+
+
+def compute_worker_liveness(
+    worker: dict[str, Any], *, pid_alive: bool, sup_alive: bool
+) -> str:
+    """Return Orca-aligned 3-state liveness verdict: 'live', 'exited', or 'unverifiable'."""
+    status = worker["status"]
+    host = worker.get("host", "local")
+    pid = worker.get("pid")
+    sup_pid = worker.get("supervisor_pid")
+
+    if status == "abandoned":
+        if host != "local":
+            return "unverifiable"
+        if pid is None:
+            return "unverifiable"
+        return "live" if pid_alive else "exited"
+
+    if status == "starting":
+        if sup_pid is not None:
+            return "live" if sup_alive else "exited"
+        return "unverifiable"
+
+    if pid is not None:
+        return "live" if pid_alive else "exited"
+
+    if status in ("exited", "stopped", "timed_out", "released"):
+        return "exited"
+    return "unverifiable"
+
+
+def compute_worker_next_action(
+    worker: dict[str, Any], *, liveness: str, pid_alive: bool
+) -> list[str] | None:
+    """Compute conditional next CLI command for a worker (or None when no action is owed)."""
+    status = worker["status"]
+    worker_id = worker["worker_id"]
+    if status == "released":
+        return None
+    if status == "stalled":
+        return ["mao", "worker", "read", worker_id]
+    if status in ("exited", "stopped", "timed_out"):
+        if pid_alive:
+            return ["mao", "worker", "status", worker_id]
+        return ["mao", "worker", "release", worker_id]
+    if status == "abandoned":
+        if liveness == "exited" and not pid_alive:
+            return ["mao", "worker", "release", worker_id]
+        return None
+    if status == "running" and liveness == "live":
+        return None
+    if liveness == "unverifiable":
+        return None
+    return ["mao", "worker", "status", worker_id]
+
+
 def _parse_iso_epoch(ts: str | None) -> float | None:
     """Parse an ISO-8601 UTC timestamp string into POSIX epoch seconds (Python 3.9+ safe)."""
     if not ts:
@@ -315,6 +372,7 @@ class WorkerManager:
                     "failed",
                     ended_at=now,
                     last_failure=f"Failed to launch supervisor: {exc}",
+                    increment_failure=True,
                 )
                 mark_task_failed_if_current(
                     self.store, task_id=task["task_id"], dispatch_id=real_dispatch_id
@@ -374,6 +432,7 @@ class WorkerManager:
                     "failed",
                     ended_at=now,
                     last_failure=f"Supervisor exited with code {supervisor_proc.returncode} before starting worker",
+                    increment_failure=True,
                 )
                 mark_task_failed_if_current(
                     self.store, task_id=task["task_id"], dispatch_id=real_dispatch_id
@@ -469,6 +528,7 @@ class WorkerManager:
                         "failed",
                         ended_at=now,
                         last_failure="Worker supervisor crashed before child started",
+                        increment_failure=True,
                     )
                     mark_task_failed_if_current(
                         self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
@@ -548,14 +608,20 @@ class WorkerManager:
                     allowed_from=("running", "stalled"),
                 )
                 if claimed and not has_rcpt:
-                    self.store.claim_dispatch_terminal(
+                    _, disp_after = self.store.claim_dispatch_terminal(
                         dispatch_id,
                         "unverified",
                         ended_at=now,
                         last_failure="Worker process exited without completion receipt",
+                        increment_failure=True,
                     )
                     mark_task_failed_if_current(
                         self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
+                    )
+                    cb_note = (
+                        f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                        if disp_after["status"] == "circuit_broken"
+                        else ""
                     )
                     self.store.send_message(
                         worker["run_id"],
@@ -568,12 +634,14 @@ class WorkerManager:
                         body=(
                             f"Worker {worker_id} (dispatch {dispatch_id}) is no longer alive "
                             f"and exited without recording a completion receipt. Dispatch marked "
-                            f"unverified and task marked failed. Log: {worker['log_file']}"
+                            f"{disp_after['status']} and task marked failed.{cb_note} Log: {worker['log_file']}"
                         ),
                         payload={
                             "worker_id": worker_id,
                             "dispatch_id": dispatch_id,
                             "log_file": worker["log_file"],
+                            "failure_count": disp_after["failure_count"],
+                            "circuit_broken": disp_after["status"] == "circuit_broken",
                         },
                     )
 
@@ -597,21 +665,27 @@ class WorkerManager:
                 last_result_size=result_size_db,
                 allowed_from=("running", "stalled"),
             )
-            terminate_process_group(
-                worker.get("pid"),
-                worker.get("pgid"),
-                grace_sec=_STOP_GRACE_SEC,
-            )
-            pid_alive = is_pid_alive(worker.get("pid"))
             if claimed_to:
-                self.store.claim_dispatch_terminal(
+                terminate_process_group(
+                    worker.get("pid"),
+                    worker.get("pgid"),
+                    grace_sec=_STOP_GRACE_SEC,
+                )
+                pid_alive = is_pid_alive(worker.get("pid"))
+                _, disp_after = self.store.claim_dispatch_terminal(
                     dispatch_id,
                     "failed",
                     ended_at=now,
                     last_failure=f"Worker exceeded timeout of {worker['timeout_sec']}s (recovered after supervisor exit)",
+                    increment_failure=True,
                 )
                 mark_task_failed_if_current(
                     self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
+                )
+                cb_note = (
+                    f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                    if disp_after["status"] == "circuit_broken"
+                    else ""
                 )
                 self.store.send_message(
                     worker["run_id"],
@@ -623,7 +697,7 @@ class WorkerManager:
                     subject="Worker timed out",
                     body=(
                         f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
-                        f"{worker['timeout_sec']}s after its supervisor exited and was terminated. "
+                        f"{worker['timeout_sec']}s after its supervisor exited and was terminated.{cb_note} "
                         f"Log: {worker['log_file']}"
                     ),
                     payload={
@@ -631,6 +705,8 @@ class WorkerManager:
                         "dispatch_id": dispatch_id,
                         "timeout_sec": int(worker["timeout_sec"]),
                         "log_file": worker["log_file"],
+                        "failure_count": disp_after["failure_count"],
+                        "circuit_broken": disp_after["status"] == "circuit_broken",
                     },
                 )
 
@@ -746,9 +822,18 @@ class WorkerManager:
                             worker = self.store.get_worker(worker_id)
 
         has_receipt = self.store.has_receipt(dispatch_id)
+        sup_alive_final = is_pid_alive(worker.get("supervisor_pid"))
+        liveness = compute_worker_liveness(
+            worker, pid_alive=pid_alive, sup_alive=sup_alive_final
+        )
+        next_action = compute_worker_next_action(
+            worker, liveness=liveness, pid_alive=pid_alive
+        )
         return {
             "worker": worker,
             "pid_alive": pid_alive,
+            "liveness": liveness,
+            "next_action": next_action,
             "stalled": stalled,
             "log_size": log_size,
             "result_size": result_size_opt,
@@ -764,22 +849,53 @@ class WorkerManager:
                 results.append(self.refresh_worker(w["worker_id"]))
         return results
 
-    def read_worker(self, worker_or_dispatch_id: str, *, tail: int = 80) -> dict[str, Any]:
-        """Refresh worker state and return trailing log lines and deliverable file stats."""
+    def read_worker(
+        self,
+        worker_or_dispatch_id: str,
+        *,
+        tail: int = 80,
+        cursor: int | None = None,
+        max_bytes: int = _DEFAULT_READ_MAX_BYTES,
+    ) -> dict[str, Any]:
+        """Refresh worker state and return trailing or cursor-paginated log output and result stats."""
         if not isinstance(tail, int) or isinstance(tail, bool) or tail < 0:
             raise ValidationError("tail must be a non-negative integer", details={"tail": tail})
+        if cursor is not None and (not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0):
+            raise ValidationError(
+                "cursor must be a non-negative byte offset", details={"cursor": cursor}
+            )
+        if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
+            raise ValidationError(
+                "max_bytes must be a positive integer", details={"max_bytes": max_bytes}
+            )
 
         status_info = self.refresh_worker(worker_or_dispatch_id)
         worker = status_info["worker"]
         log_file = worker["log_file"]
 
         log_path = Path(log_file)
+        byte_size = 0
+        start_cursor = 0
+        next_cursor = 0
+        truncated = False
         if log_path.is_file():
             try:
-                content = log_path.read_text(encoding="utf-8", errors="replace")
-                lines = content.splitlines()
-                log_lines = len(lines)
-                log_tail = "\n".join(lines[-tail:]) if tail > 0 else ""
+                byte_size = int(log_path.stat().st_size)
+                if cursor is not None:
+                    start_cursor = min(cursor, byte_size)
+                    with open(log_path, "rb") as fh:
+                        fh.seek(start_cursor)
+                        raw = fh.read(max_bytes)
+                    next_cursor = start_cursor + len(raw)
+                    truncated = next_cursor < byte_size
+                    log_tail = raw.decode("utf-8", errors="replace")
+                    log_lines = len(log_tail.splitlines())
+                else:
+                    content = log_path.read_text(encoding="utf-8", errors="replace")
+                    lines = content.splitlines()
+                    log_lines = len(lines)
+                    log_tail = "\n".join(lines[-tail:]) if tail > 0 else ""
+                    next_cursor = byte_size
             except OSError:
                 log_lines = 0
                 log_tail = ""
@@ -795,9 +911,14 @@ class WorkerManager:
 
         return {
             "worker": worker,
+            "liveness": status_info["liveness"],
             "log_file": log_file,
             "log_tail": log_tail,
             "log_lines": log_lines,
+            "byte_size": byte_size,
+            "cursor": start_cursor if cursor is not None else None,
+            "next_cursor": next_cursor,
+            "truncated": truncated,
             "result_file": result_file,
             "result_exists": result_exists,
             "result_size": result_size_opt,
@@ -888,6 +1009,82 @@ class WorkerManager:
         )
 
         return self.store.get_worker(worker_id)
+
+    def abandon_worker(
+        self,
+        worker_or_dispatch_id: str,
+        *,
+        reason: str = "Abandoned by coordinator",
+    ) -> dict[str, Any]:
+        """Fence and settle an active worker without killing its OS process."""
+        worker = self.store.get_worker(worker_or_dispatch_id)
+        worker_id = worker["worker_id"]
+        dispatch_id = worker["dispatch_id"]
+        now = utc_now_iso()
+        warning = (
+            "Dispatch fenced and settled as abandoned without terminating the underlying "
+            "process; the OS or remote process may still be running."
+        )
+
+        if worker["status"] in TERMINAL_WORKER_STATUSES:
+            return {
+                "worker": worker,
+                "dispatch": self.store.get_dispatch(dispatch_id),
+                "already_settled": True,
+                "warning": warning if worker["status"] == "abandoned" else f"Worker already settled ({worker['status']}).",
+            }
+
+        claimed, worker = self.store.claim_worker_terminal(
+            worker_id,
+            "abandoned",
+            ended_at=worker["ended_at"] or now,
+            termination_reason="abandoned",
+            allowed_from=ACTIVE_WORKER_STATUSES,
+        )
+        if not claimed:
+            return {
+                "worker": worker,
+                "dispatch": self.store.get_dispatch(dispatch_id),
+                "already_settled": True,
+                "warning": f"Worker settled concurrently ({worker['status']}).",
+            }
+
+        _, disp = self.store.claim_dispatch_terminal(
+            dispatch_id,
+            "failed",
+            ended_at=now,
+            last_failure=f"Abandoned: {reason}",
+            increment_failure=False,
+        )
+        mark_task_failed_if_current(
+            self.store,
+            task_id=worker["task_id"],
+            dispatch_id=dispatch_id,
+            only_if_statuses=("running", "dispatched"),
+            respect_open_gates=True,
+        )
+        self.store.send_message(
+            worker["run_id"],
+            "info",
+            recipient=DEFAULT_COORDINATOR_RECIPIENT,
+            sender="coordinator",
+            task_id=worker["task_id"],
+            dispatch_id=dispatch_id,
+            subject=f"Worker {worker_id} abandoned",
+            body=f"{reason}\nWarning: {warning}",
+            payload={
+                "worker_id": worker_id,
+                "dispatch_id": dispatch_id,
+                "reason": reason,
+                "warning": warning,
+            },
+        )
+        return {
+            "worker": self.store.get_worker(worker_id),
+            "dispatch": disp,
+            "already_settled": False,
+            "warning": warning,
+        }
 
     def release_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
         """Release a settled worker handle, refusing if still active or stalled."""

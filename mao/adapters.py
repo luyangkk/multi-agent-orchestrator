@@ -255,6 +255,11 @@ def build_worker_prompt(
                 f"dispatch_id (\"{dispatch_str}\"), outcome (\"succeeded\" or \"failed\"), "
                 f"summary (string), files_changed (list of strings), remaining_work (string)."
             ),
+            (
+                f"4. Progress & questions (optional): record passive progress without inbox spam via "
+                f"`mao dispatch note {dispatch_str} --note \"<concise status>\"`, or ask the "
+                f"coordinator a blocking question via `mao msg ask --question \"<question>\"`."
+            ),
         ]
     )
 
