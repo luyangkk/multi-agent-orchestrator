@@ -423,6 +423,10 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     log_fh,
                     f"[mao supervisor] hard timeout ({timeout_sec}s) exceeded; terminating worker.\n",
                 )
+                # Claim the terminal status before killing the child: once the
+                # pid is dead, a concurrent refresh_worker would otherwise race
+                # this worker into "exited" before we record "timed_out".
+                store.update_worker(worker_id, status="timed_out")
                 rc = terminate_process_group(
                     child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
                 )
