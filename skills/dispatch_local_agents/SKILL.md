@@ -27,11 +27,14 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
 
 ## Dispatch identity and receipts (adapted from Orca orchestration, 2026-12-14)
 
-- Give every dispatch a unique ID (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, e.g. `2026-12-14-us-treasury-01`) via `mao dispatch create` (or automatically on `mao worker start`) and record it in the task brief and launch log. A retry keeps the same task directory, increments the attempt number, and names the dispatch it retries (`--retry-of <prev_dispatch_id> --changes "<what changed>"`), so stale runs can never be mistaken for the current one (`mao` treats the active dispatch as lifecycle authority: stale dispatches cannot settle an active task).
+- Give every dispatch a unique ID (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, e.g. `2026-12-14-us-treasury-01`) via `mao dispatch create` (or automatically on `mao worker start`) and record it in the task brief and launch log. Pass `--request-id <unique_id>` on mutating calls (`run create`, `task create`, `dispatch create`, `worker start`, `gate create`, `msg send`, `msg ask`, `receipt record`) whenever retrying over a flaky connection so retries replay idempotently instead of creating duplicates (inspect with `mao request show <id>`). A retry keeps the same task directory, increments the attempt number, and names the dispatch it retries (`--retry-of <prev_dispatch_id> --changes "<what changed>"`), so stale runs can never be mistaken for the current one (`mao` treats the active dispatch as lifecycle authority: stale dispatches cannot settle an active task). After 3 consecutive infrastructure/start/timeout/unverified failures along a retry chain, `mao` trips `circuit_broken` and refuses further automatic retries until you fix the root cause and run `mao task reopen <task_id> --notes "..."` to start a fresh series.
 
-- Require a standardized completion receipt (`worker_done` payload: `dispatch_id`, `outcome` `succeeded` / `failed`, a short `summary` of what was done, `files_changed`, and `remaining_work`). Have the agent write `<task_dir>/<dispatch_id>.receipt.json` (auto-ingested on worker exit, or ingested via `mao receipt ingest --dispatch <dispatch_id> --file <path>`) and/or append the receipt as the last section of the result file (or a `receipt.md` beside it; `mao receipt record --write-file ...` records and writes it). A failed run still owes a receipt when it can write one; absence of a receipt means the run is unverified, never assumed successful (`mao` marks the dispatch `unverified`, marks the task `failed`, emits an `escalation`, and refuses to mark the task `verified` without a receipt).
+- Require a standardized completion receipt (`worker_done` payload: `dispatch_id`, `outcome` `succeeded` / `failed`, a short `summary` of what was done, `files_changed`, and `remaining_work`). Have the agent write `<task_dir>/<dispatch_id>.receipt.json` (auto-ingested on local worker exit, or ingested via `mao receipt ingest --dispatch <dispatch_id> --file <path>`) and/or run `mao receipt record --outcome <succeeded|failed> --summary-file <path>` (reads `$MAO_DISPATCH_ID` automatically; `--write-file` also writes a Markdown or JSON copy). A failed run still owes a receipt when it can write one (explicit `outcome=failed` receipts do **not** advance the crash circuit breaker); absence of a receipt means the run is unverified, never assumed successful (`mao` marks the dispatch `unverified`, marks the task `failed`, emits an `escalation`, and refuses to mark the task `verified` without a receipt).
 
-- Treat progress signals by type (`mao msg send` / `mao check`): `heartbeat` (result file growing, log activity, or worker-emitted heartbeat), `escalation` (blocked on a permission, missing access, or a decision only the user can make — surface it immediately instead of letting the run sit silent), `question` (a choice the brief did not settle — pause that branch, keep other work moving), `worker_done` (completion receipt), and `info`. Silence past the stall threshold (default `300s`) is itself an escalation.
+- Treat progress signals by type (`mao msg send` / `mao check` / `mao msg ask` / `mao task note`):
+  - **Passive progress notes** (`mao task note --note "..."` or `mao dispatch note --note-file <path>`): update live status and reset the stall timer **without** sending inbox messages (cleared automatically on settlement).
+  - **Questions** (`mao msg ask --question "..." [--wait|--resume <id>]`, answered via `mao msg reply <question_id> --body "..."`, listed via `mao msg questions`): tracked in first-class `pending`/`answered`/`closed` threads that auto-close when the dispatch settles. Pause that branch while waiting; keep independent tasks moving.
+  - **Escalations** (`escalation`), **heartbeats** (`heartbeat`), **completion receipts** (`worker_done`), and **info** (`info`). Silence past the stall threshold (default `300s`) is itself an escalation. Prefer `--body-file`, `--question-file`, `--note-file`, and `--summary-file` for multiline payloads instead of shell quoting.
 
 - Make decision gates explicit in the brief and enforce them in `mao`: name the points where the agent must stop and wait for the user's decision rather than guess (`spending`, `sending`, `deleting`, `permissions` [widening permissions], `direction` [choosing between materially different directions], `other`), and what it should do while waiting. Create blocking gates with `mao gate create --task <task_id> --category <cat> --question "<prompt>" [--options "approve,reject"] --json` (which marks the task `blocked` and emits an `escalation`), inspect with `mao gate list` / `mao gate show`, and once the user decides, unblock the task back into DAG readiness with `mao gate resolve <gate_id> --resolution "<choice>" --notes "<rationale>" --json`.
 
@@ -40,9 +43,10 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
 - Launch the agent non-interactively in the background via `mao worker start` with a hard timeout (`--timeout`, default `1800s`), a stall threshold (`--stall-timeout`, default `300s`), a log file in the task directory, and the least tool permissions the task needs (use `--dry-run` first when inspecting a new command):
   ```bash
   mao worker start --task <task_id> --agent <claude|agy|generic> \
-    --host <local|ssh-alias> --timeout 1800 --stall-timeout 300 --json
+    --host <local|ssh-alias> [--prompt-prefix "/boost"] \
+    --timeout 1800 --stall-timeout 300 [--request-id <req_id>] --json
   ```
-  Never enable `--dangerously-skip-permissions` (or any skip-all-permissions mode) unless the user has explicitly approved it for this task (gated via `mao gate create --category permissions`). By default `claude` runs `claude -p --permission-mode dontAsk --allowedTools Read,Glob,Grep,Edit,Write` and `agy` runs `agy -p --mode accept-edits --sandbox`.
+  Use `--prompt-prefix "/boost"` (or `/spawn`, etc.) whenever a slash command must appear as the literal first token on line 1 — this keeps slash-command dispatches on the standard `agy`/`claude` adapters with full safety defaults and receipt instructions instead of falling back to `generic`. Never enable `--dangerously-skip-permissions` (or any skip-all-permissions mode) unless the user has explicitly approved it for this task (gated via `mao gate create --category permissions`). By default `claude` runs `claude -p --permission-mode dontAsk --allowedTools Read,Glob,Grep,Edit,Write` and `agy` runs `agy -p --mode accept-edits --sandbox`.
 
 - Forbid tools that need an interactive permission prompt, such as a shell tool (`Bash`), `AskUserQuestion`, or `NotebookEdit`, unless those permissions were granted up front (`mao`'s `claude` adapter disables them via `--disallowedTools` unless explicitly overridden with `--allowed-tools` / `--allow-interactive-tools`). In headless mode an unanswerable prompt is auto-denied and can abort the whole run before any output exists.
 
@@ -56,20 +60,20 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
 
 - Check progress through `mao check` and the worker's result file and log, not by blindly waiting for the process to exit:
   ```bash
-  mao check --run <run_id> --wait --timeout 60 --json
+  mao check --run <run_id> --wait --timeout 60 --limit 20 --json
   mao worker status <worker_id> --json
-  mao worker read <worker_id> --tail 80
+  mao worker read <worker_id> --cursor 0 --max-bytes 65536 --json
   ```
-  `mao check` automatically refreshes active worker liveness/stalls and filters out noisy `heartbeat` messages unless `--include-heartbeats` or `--types` is passed; acknowledge handled events with `--ack <id>` (or `--auto-ack` / `mao msg ack`). Report the machine, the channel (adapter and host), the dispatch ID, and the current state when the user asks how the work is running.
+  `mao check` automatically refreshes active worker liveness/stalls, paginates with `--limit` (`has_more`), and filters out noisy `heartbeat` messages unless `--include-heartbeats` or `--types` is passed; acknowledge handled events with `--ack <id>` (or `--auto-ack` / `mao msg ack`). `mao worker status` and `worker list` expose explicit 3-state `liveness` (`live` | `exited` | `unverifiable`) and a conditional `next_action` command. Use `--cursor <next_cursor>` on `mao worker read` to poll only newly appended log bytes. Report the machine, the channel (adapter and host), the dispatch ID, and the current state when the user asks how the work is running.
 
-- Treat no result file, or a result file and log that stop growing for several minutes (past `--stall-timeout`, default `300s`), as a stall. Stop the run with `mao worker stop <worker_id> --reason "Stalled"` (and `mao worker release <worker_id>` once inspected), narrow the scope or tighten the budget, and re-dispatch rather than waiting out the hard timeout.
+- Treat no result file, or a result file and log that stop growing for several minutes (past `--stall-timeout`, default `300s`), as a stall. Stop the run with `mao worker stop <worker_id> --reason "Stalled"` (and `mao worker release <worker_id>` once `liveness` is `exited`), narrow the scope or tighten the budget, and re-dispatch rather than waiting out the hard timeout. If a process is unreachable or intentionally left running for manual inspection, fence and settle it without pretending the OS process was terminated via `mao worker abandon <worker_id> --reason "..."` (do **not** release until the underlying process has actually exited).
 
 - When a run aborts early, read the log (`mao worker read <worker_id>`) for the denied tool or missing permission first, then fix that one cause in the brief or the granted tools (opening a `permissions` gate if widening permissions needs user approval) before re-dispatching. A re-dispatch is a retry of the named dispatch:
   ```bash
   mao worker start --task <task_id> --agent <adapter> --host <host> \
     --retry-of <prev_dispatch_id> --changes "<what changed>" --json
   ```
-  Reuse the task directory and its partial result file, and state in the brief what changed and what the previous attempt already established, so the agent does not redo finished work.
+  If the dispatch tripped `circuit_broken` after 3 consecutive infrastructure/start/timeout/unverified failures, inspect the failures, fix the root cause, and run `mao task reopen <task_id> --notes "<what was fixed>" --json` before starting a fresh dispatch without `--retry-of`. Reuse the task directory and its partial result file, and state in the brief what changed and what the previous attempt already established, so the agent does not redo finished work.
 
 ## Verify and report
 
@@ -87,7 +91,7 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
 
 - Give your own independent judgment on the findings when the user wants an assessment, separating what you agree with, what you doubt and why.
 
-- Release finished workers (`mao worker release <worker_id>`) and close the run when done (`mao run stop <run_id> --stop-workers`), and close your report by naming the machine, the execution channel, the dispatch ID, and the task directory, so the user can audit the work without asking.
+- Release finished workers (`mao worker release <worker_id>`) and close the run when done (`mao run complete <run_id>` once all tasks settle, or `mao run stop <run_id> --stop-workers` to halt early; `mao run resume <run_id>` reopens a stopped run). Close your report by naming the machine, the execution channel, the dispatch ID, and the task directory, so the user can audit the work without asking.
 
 ## Available connectors
 

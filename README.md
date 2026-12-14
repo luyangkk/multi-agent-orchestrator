@@ -4,16 +4,17 @@ An Orca-aligned, zero-dependency Python 3 headless orchestration CLI and Muse sk
 
 ## Core Features
 
-- **Zero third-party dependencies**: Pure Python 3.9+ standard library (`sqlite3` in WAL mode with foreign keys enforced and `busy_timeout=5000`).
-- **Orca-aligned orchestration model**: Named **Runs**, DAG **Tasks** (with cycle rejection), immutable **Dispatches** (`<YYYY-MM-DD>-<slug>-<attempt:02d>` + `retry_of` chains), detached headless **Workers**, typed **Messages**, **Decision Gates**, and standardized **Completion Receipts**.
-- **Safe headless adapters**:
+- **Zero third-party dependencies**: Pure Python 3.9–3.12 standard library (`sqlite3` in WAL mode with foreign keys enforced, `PRAGMA user_version` schema migrations, `synchronous=NORMAL`, `busy_timeout=5000`, and `0o600` DB/WAL/SHM file hardening).
+- **Orca-aligned orchestration model**: Named **Runs** (`create`/`complete`/`stop`/`resume` + DAG convergence), DAG **Tasks** (cycle rejection, `task reopen`), immutable **Dispatches** (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `retry_of` chains, 3-strike `circuit_broken` protection, passive `progress_note`), detached headless **Workers** (`start`/`status`/`read`/`stop`/`abandon`/`release` with 3-state `liveness` and `next_action`), typed **Messages** & threaded **Questions** (`ask`/`reply`), **Decision Gates**, **Completion Receipts**, and **`--request-id` mutation idempotency**.
+- **Safe headless adapters + `--prompt-prefix`**:
   - `claude`: `claude -p` with `--permission-mode dontAsk`, conservative `--allowedTools Read,Glob,Grep,Edit,Write`, interactive/shell tools (`Bash`, `AskUserQuestion`, `NotebookEdit`) disallowed by default; `--dangerously-skip-permissions` is never added unless passed deliberately (`bypassPermissions` rejected without it).
   - `agy`: `agy -p` with `--mode accept-edits` and `--sandbox`; optional `--model`, `--effort`, `--print-timeout`, `--add-dir`; `--dangerously-skip-permissions` only when passed deliberately.
-  - `generic`: custom executable/script template with `{brief}`, `{dispatch_id}`, `{task_dir}`, `{result_file}`, `{receipt_file}` substitution and `MAO_*` env vars (ready for Codex CLI or test harnesses).
-- **Non-interactive SSH placement**: `--host <alias>` wraps remote calls with `ssh -o BatchMode=yes -o ConnectTimeout=15`, explicit `PATH` export, `MAO_*` env vars, `cd <workdir>`, and remote + local hard timeouts.
-- **Passive + active stall supervision**: Tracks both file growth (`log_file` / `result_file`) and explicit `heartbeat` messages. `mao check` automatically refreshes active worker liveness and escalates stalls past `stall_timeout_sec` (default `300s`).
-- **No receipt = unverified**: Exiting without a completion receipt marks the dispatch `unverified`, fails the task, and emits an `escalation`. Tasks cannot be marked `verified` without a receipt.
-- **Machine-first CLI**: Every command accepts `--json` (before or after the subcommand) and `--state-dir <path>` (defaults to `$MAO_STATE_DIR` or `./.mao`, gitignored).
+  - `generic`: custom executable/script template with `{brief}`, `{dispatch_id}`, `{task_dir}`, `{result_file}`, `{receipt_file}`, `{prompt}` substitution and `MAO_*` env vars (ready for Codex CLI or test harnesses).
+  - `--prompt-prefix <text>`: prepends a slash command (e.g., `/boost`, `/spawn`) as the literal first token on line 1 (or separated by a blank line for multi-line prefixes) across all adapters so slash-command dispatches stay on standard adapters.
+- **Non-interactive SSH placement**: `--host <alias>` wraps remote calls with `ssh -o BatchMode=yes -o ConnectTimeout=15`, explicit `PATH` export, `MAO_*` env vars, `cd <workdir>`, and remote + local hard timeouts (without erroneously `stat()`-ing remote result paths on the local host).
+- **Atomic supervision, crash recovery & passive progress**: Persists `supervisor_pid` and enforces terminal-state immutability; recovers crashed supervisors and orphaned children past `timeout_sec`; tracks log/result growth, `mao task/dispatch note` passive progress updates (without inbox spam), and explicit `heartbeat` messages; supports cursor-based `mao worker read --cursor <bytes> --max-bytes <N>`.
+- **No receipt = unverified**: Exiting without a completion receipt marks the dispatch `unverified` (counting toward the 3-failure circuit breaker), fails the task, and emits an `escalation`. Tasks cannot be marked `verified` without a receipt.
+- **Machine-first CLI**: Every command accepts `--json` (before or after the subcommand), `--state-dir <path>` (defaults to `$MAO_STATE_DIR` or `./.mao`, gitignored), `--request-id` on key mutations, `--body-file`/`--summary-file`/`--note-file`/`--question-file` multiline file inputs, and `$MAO_RUN_ID`/`$MAO_TASK_ID`/`$MAO_DISPATCH_ID` fallbacks for worker calls.
 
 ## Getting Started
 
@@ -65,19 +66,20 @@ mao gate create \
 
 mao gate resolve <gate_id> --resolution approve --notes "User approved" --json
 
-# 5. Launch a headless worker locally or over SSH (use --dry-run to inspect first)
+# 5. Launch a headless worker locally or over SSH (use --dry-run to inspect; add --prompt-prefix "/boost" for slash-command modes)
 mao worker start \
   --task <task_id> \
   --agent claude \
   --host local \
   --timeout 1800 \
   --stall-timeout 300 \
+  --request-id req-launch-01 \
   --json
 
 # 6. Monitor inbox events and worker progress (refreshes liveness/stalls automatically)
-mao check --run <run_id> --wait --timeout 60 --json
+mao check --run <run_id> --wait --timeout 60 --limit 20 --json
 mao worker status <worker_id> --json
-mao worker read <worker_id> --tail 80
+mao worker read <worker_id> --cursor 0 --max-bytes 65536 --json
 
 # 7. Record or ingest the completion receipt (auto-ingested from <task_dir>/<dispatch_id>.receipt.json on exit)
 mao receipt show <dispatch_id> --json
@@ -89,12 +91,12 @@ mao receipt show <dispatch_id> --json
 mao receipt verify <dispatch_id> --status verified --notes "Primary TIC data checked" --json
 mao task verify <task_id> --status verified --notes "Within word budget; sources confirmed" --json
 
-# 9. Release the worker and stop the run
+# 9. Release the worker and complete (or stop) the run
 mao worker release <worker_id> --json
-mao run stop <run_id> --stop-workers --json
+mao run complete <run_id> --json
 ```
 
-If a worker stalls or aborts early, inspect logs with `mao worker read`, stop it with `mao worker stop <worker_id>`, fix the root cause in `TASK.md` or permissions, and re-dispatch with `--retry-of <prev_dispatch_id> --changes "..."` reusing the same `task_dir`.
+If a worker stalls or aborts early, inspect logs with `mao worker read`, stop it with `mao worker stop <worker_id>` (or fence an unreachable process without killing via `mao worker abandon <worker_id>`), fix the root cause in `TASK.md` or permissions, and re-dispatch with `--retry-of <prev_dispatch_id> --changes "..."` reusing the same `task_dir`. After 3 consecutive infrastructure/start/timeout/unverified failures in a retry chain, the dispatch trips `circuit_broken`; fix the underlying issue and run `mao task reopen <task_id> --notes "..."` before starting a fresh series.
 
 ## CLI Command Reference
 
@@ -102,19 +104,21 @@ Global options (valid before or after any subcommand): `--json`, `--state-dir <p
 
 | Group | Commands | Purpose |
 | :--- | :--- | :--- |
-| **`run`** | `mao run create\|list\|show\|stop` | Manage orchestration runs (`--name`, `--objective`; `stop --stop-workers`). |
-| **`task`** | `mao task create\|add-dep\|list\|show\|ready\|dag\|verify` | Manage brief-backed tasks, DAG dependencies (cycles rejected), readiness queries, and coordinator verification (`verified` \| `internal-only` \| `unverified`). |
-| **`dispatch`** | `mao dispatch create\|list\|show` | Inspect or create dispatches (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `--retry-of`, `--changes`). |
-| **`worker`** | `mao worker start\|list\|status\|read\|stop\|release` | Start headless `claude`/`agy`/`generic` workers locally or over SSH (`--agent`, `--host`, `--model`, `--effort`, `--timeout`, `--stall-timeout`, `--dry-run`, `--wait`), inspect logs/liveness, stop, and release. |
-| **`msg`** | `mao msg send\|list\|ack` | Send, list, and acknowledge typed inbox messages (`worker_done`, `escalation`, `question`, `heartbeat`, `info`). |
-| **`check`** | `mao check` | Refresh active worker liveness/stalls and read unacked messages (heartbeats excluded unless `--include-heartbeats` or `--types`; supports `--ack`, `--auto-ack`, `--wait --timeout`). |
-| **`gate`** | `mao gate create\|list\|show\|resolve` | Create blocking decision gates (`spending`, `sending`, `deleting`, `permissions`, `direction`, `other`) that emit an `escalation`, and resolve them to unblock tasks back into DAG readiness. |
-| **`receipt`** | `mao receipt record\|ingest\|show\|list\|verify` | Record or ingest `<task_dir>/<dispatch_id>.receipt.json` completion receipts, list/show receipts, and verify receipt sign-off. |
+| **`run`** | `mao run create\|list\|show\|stop\|complete\|resume` | Manage orchestration runs (`--name`, `--objective`, `--request-id`; `show` reports DAG convergence; `stop --stop-workers`, `complete [--force]`, `resume`). |
+| **`task`** | `mao task create\|add-dep\|list\|show\|ready\|dag\|verify\|reopen\|note` | Manage brief-backed tasks, DAG dependencies (cycles rejected), readiness queries, coordinator verification (`verified` \| `internal-only` \| `unverified`), explicit `reopen` (resets circuit breaker), and passive progress `note`. |
+| **`dispatch`** | `mao dispatch create\|list\|show\|note` | Create or inspect dispatches (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `--retry-of`, `--changes`, `--request-id`) and record passive non-mailed progress `note`s. |
+| **`worker`** | `mao worker start\|list\|status\|read\|stop\|abandon\|release` | Start headless `claude`/`agy`/`generic` workers locally or over SSH (`--agent`, `--host`, `--prompt-prefix`, `--model`, `--effort`, `--timeout`, `--stall-timeout`, `--request-id`, `--dry-run`, `--wait`), inspect `liveness`/`next_action`, tail/cursor-read logs (`--cursor`, `--max-bytes`), `stop`, `abandon` (fence without killing), and `release`. |
+| **`msg`** | `mao msg send\|list\|ack\|ask\|reply\|questions` | Send/list/ack typed messages (`worker_done`, `escalation`, `question`, `heartbeat`, `info`; `--body-file`, `--thread-id`, `--reply-to`, `--limit`, `--request-id`) and manage threaded Q&A (`ask --wait/--resume`, `reply`, `questions`; auto-closed on dispatch settlement). |
+| **`check`** | `mao check` | Refresh active worker liveness/stalls and read unacked messages (heartbeats excluded unless `--include-heartbeats` or `--types`; supports `--ack`, `--auto-ack`, `--limit` + `has_more`, `--wait --timeout`). |
+| **`gate`** | `mao gate create\|list\|show\|resolve` | Create blocking decision gates (`spending`, `sending`, `deleting`, `permissions`, `direction`, `other`; `--request-id`) that emit an `escalation`, and resolve them to unblock tasks back into DAG readiness. |
+| **`receipt`** | `mao receipt record\|ingest\|show\|list\|verify` | Record (`--summary`/`--summary-file`, `--request-id`, `$MAO_DISPATCH_ID` fallback) or ingest `<task_dir>/<dispatch_id>.receipt.json` completion receipts, list/show receipts, and verify receipt sign-off. |
+| **`request`** | `mao request show\|list` | Inspect durable idempotency receipts recorded by `--request-id` across mutating commands. |
 
 ## Architecture & Skills
 
-- [Architecture (`docs/architecture.md`)](docs/architecture.md) — Orca concept mapping, lifecycle state machines, SQLite schema, adapter safety model, SSH wrapper, and deliberate omissions.
-- [`skills/dispatch_local_agents`](skills/dispatch_local_agents/SKILL.md) — Coordinator operating discipline for Muse driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, dispatch IDs and retry chains, completion receipts, decision gates, stall recovery, and verification before reporting.
+- [Architecture (`docs/architecture.md`)](docs/architecture.md) — Orca concept mapping, lifecycle state machines, SQLite schema v2, adapter safety model, SSH wrapper, and deliberate omissions.
+- [Orca Gap Analysis (`docs/orca-gap-analysis.md`)](docs/orca-gap-analysis.md) — Source-level comparison against `stablyai/orca`, Tier-1 correctness fixes, Tier-2 orchestration semantics, and deliberate exclusions.
+- [`skills/dispatch_local_agents`](skills/dispatch_local_agents/SKILL.md) — Coordinator operating discipline for Muse driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, `--prompt-prefix`, dispatch IDs and retry chains, circuit breakers, completion receipts, decision gates, Q&A threads, stall recovery, and verification before reporting.
 
 ## Running Tests
 

@@ -2,6 +2,7 @@
 
 - **Orca baseline studied**: `stablyai/orca` commit `8c923958` (SQLite schema v56), cloned outside this repository for source-only study; zero Orca code copied or vendored.
 - **`mao` baseline evaluated**: `multi-agent-orchestrator` commit `21c8a54` (Python 3.9+ stdlib, SQLite WAL, 32 unit/E2E tests).
+- **`mao` post-pass state**: Implemented in logical commits `637d188`, `b15485a`, and `783005a` (SQLite schema v2, 52 passing unit/E2E tests).
 - **Target domain for `mao`**: Zero-dependency, headless, SSH-first CLI orchestration driven by a coordinator agent (Muse) or operator over local macOS/Ubuntu workspaces and non-interactive SSH hosts.
 
 ---
@@ -124,18 +125,18 @@ Ordered strictly by **known dispatch blocker + correctness/robustness first, the
 
 | Rank | Item | Category | Rough Effort | Status in This Pass |
 | :---: | :--- | :--- | :---: | :--- |
-| 1 | **F1**: `--prompt-prefix` adapter + CLI option | Blocker / Feature | S | Planned (implementing next) |
-| 2 | **C7**: SQLite `user_version` migrations + `0o600` hardening + PRAGMAs | Correctness | M | Planned |
-| 3 | **C1 + C2 + C3**: `supervisor_pid` & `termination_reason`, atomic lifecycle state machine, crash/timeout recovery, stop/start/stall race elimination | Correctness (Critical) | L | Planned |
-| 4 | **C4 + C5 + C6**: Stopped/completed run guards + `run complete`/`resume` + DAG convergence, `resolve_gate`/`add_dependency` guards, SSH remote stat fix | Correctness | M | Planned |
-| 5 | **F2**: Dispatch circuit breaker (`circuit_broken`, default 3 failures) + `task reopen` | Orchestration Semantics | M | Planned |
-| 6 | **F3**: `worker abandon` + 3-state `liveness` + `next_action` projection | Orchestration Semantics | M | Planned |
-| 7 | **F4**: Passive progress notes (`task note` / `dispatch note`) | Orchestration Semantics | S | Planned |
-| 8 | **F5**: First-class `questions` threads (`msg ask` / `msg reply` / auto-close) | Orchestration Semantics | M | Planned |
-| 9 | **F6**: Mutation idempotency (`--request-id` + `request show`) | Robustness / Semantics | M | Planned |
-| 10 | **F7 + F8**: Cursor-based `worker read` (`--cursor`, `--max-bytes`), `--body-file`/`--summary-file`, `check --limit`, `MAO_*` env fallbacks | Ergonomics / Scale | S | Planned |
+| 1 | **F1**: `--prompt-prefix` adapter + CLI option | Blocker / Feature | S | **Implemented** (`637d188`: `mao/adapters.py`, `mao/worker.py`, `mao/cli.py`; `tests/test_adapters.py`, `tests/test_e2e_worker.py`) |
+| 2 | **C7**: SQLite `user_version` migrations + `0o600` hardening + PRAGMAs | Correctness | M | **Implemented** (`b15485a`: `mao/models.py`, `mao/db.py`; `tests/test_correctness_recovery.py`) |
+| 3 | **C1 + C2 + C3**: `supervisor_pid` & `termination_reason`, atomic lifecycle state machine, crash/timeout recovery, stop/start/stall race elimination | Correctness (Critical) | L | **Implemented** (`b15485a`: `mao/db.py`, `mao/_supervisor.py`, `mao/worker.py`; `tests/test_correctness_recovery.py`) |
+| 4 | **C4 + C5 + C6**: Stopped/completed run guards + `run complete`/`resume` + DAG convergence, `resolve_gate`/`add_dependency` guards, SSH remote stat fix | Correctness | M | **Implemented** (`b15485a`: `mao/db.py`, `mao/_supervisor.py`, `mao/worker.py`, `mao/cli.py`; `tests/test_correctness_recovery.py`) |
+| 5 | **F2**: Dispatch circuit breaker (`circuit_broken`, default 3 failures) + `task reopen` | Orchestration Semantics | M | **Implemented** (`783005a`: `mao/db.py`, `mao/_supervisor.py`, `mao/worker.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
+| 6 | **F3**: `worker abandon` + 3-state `liveness` + `next_action` projection (with supervisor detach-on-abandon safety) | Orchestration Semantics | M | **Implemented** (`783005a`: `mao/worker.py`, `mao/_supervisor.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
+| 7 | **F4**: Passive progress notes (`task note` / `dispatch note`) | Orchestration Semantics | S | **Implemented** (`783005a`: `mao/db.py`, `mao/adapters.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
+| 8 | **F5**: First-class `questions` threads (`msg ask` / `msg reply` / `msg questions` / auto-close) | Orchestration Semantics | M | **Implemented** (`783005a`: `mao/db.py`, `mao/adapters.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
+| 9 | **F6**: Mutation idempotency (`--request-id` + `request show`/`list`) | Robustness / Semantics | M | **Implemented** (`783005a`: `mao/db.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
+| 10 | **F7 + F8**: Cursor-based `worker read` (`--cursor`, `--max-bytes`), `--body-file`/`--summary-file`, `check --limit`, `MAO_*` env fallbacks | Ergonomics / Scale | S | **Implemented** (`783005a`: `mao/db.py`, `mao/worker.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
 
-*(Table updated to final implemented status and exact file/test evidence upon completion of each commit.)*
+All 10 prioritized backlog items (C1–C7 and F1–F8) were implemented and verified across 52 unit and end-to-end tests (`python3 -m unittest discover -s tests -v`).
 
 ---
 

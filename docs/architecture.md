@@ -42,19 +42,20 @@ Worker Supervisor (local Python process)
 
 ## 2. Orca Concept Mapping
 
-`mao` adapts Orca's multi-agent orchestration primitives to a headless, CLI-driven, SSH-first runtime without a desktop app or resident daemon.
+`mao` adapts Orca's multi-agent orchestration primitives to a headless, CLI-driven, SSH-first runtime without a desktop app or resident daemon. See [`docs/orca-gap-analysis.md`](orca-gap-analysis.md) for the full source-level comparison against `stablyai/orca`.
 
 | Orca Concept | MAO Equivalent | Deliberate Differences & Why |
 | :--- | :--- | :--- |
-| **Run** | `runs` table (`mao run create\|list\|show\|stop`), statuses `active`, `stopped`, `completed` | Lightweight SQLite session record rather than a desktop workspace/window. Keeps all tasks, dispatches, workers, messages, gates, and receipts scoped to an auditable run ID without requiring a background service. |
-| **Task + DAG** | `tasks` + `task_dependencies` tables (`mao task create\|add-dep\|list\|show\|ready\|dag\|verify`), statuses `pending` → `ready` → `dispatched` → `running` → `completed` \| `failed` \| `blocked` | Explicitly binds each task to a written `brief_path` (`TASK.md`), a fresh `task_dir`, and an optional named `result_file`, with `verification_status` (`unverified` \| `verified` \| `internal-only`). Enforces cycle rejection (`CycleError`) on creation and `add-dep` so DAG readiness is deterministic. |
-| **Dispatch & `retry-of`** | `dispatches` table (`mao dispatch create\|list\|show`), ID `<YYYY-MM-DD>-<slug>-<attempt:02d>`, `retry_of`, `change_summary` | Retries intentionally reuse the same `task_dir` and partial `result_file` while recording `change_summary` of what changed (rather than discarding state in a fresh sandbox). Dispatch is strictly the lifecycle authority: stale dispatches cannot settle or mutate an active task. |
-| **Worker (`start`/`read`/`stop`/`release`, placement)** | `workers` table (`mao worker start\|list\|status\|read\|stop\|release`), adapters `claude` \| `agy` \| `generic`, `host` (`local` or SSH alias) | Headless subprocesses launched via a detached per-worker supervisor and optional non-interactive SSH wrapper, rather than interactive PTY sessions. `read` tails structured log/result files; `stop` terminates cleanly; `release` retires finished workers from active supervision. |
-| **Messages (`send`/`ask`/`check`, ack semantics)** | `messages` table (`mao msg send\|list\|ack`, `mao check`), typed kinds `worker_done`, `escalation`, `question`, `heartbeat`, `info` | File/SQLite-backed typed inbox addressed to `coordinator` (default) or a worker/dispatch—no live RPC push channel. `mao check` returns unacked messages, filters out `heartbeat` by default (unless `--include-heartbeats` or `--types`), supports `--ack`, `--auto-ack`, `--wait --timeout`, and refreshes worker liveness/stalls on every poll. |
-| **Heartbeat & Stall Supervision** | Worker `timeout_sec` (default `1800s`), `stall_timeout_sec` (default `300s`), passive file-growth checks + active `heartbeat` messages | Combines **passive** heartbeats (byte/mtime growth of `log_file` and `result_file`) with **active** worker-emitted `heartbeat` messages so unmodified CLIs (`claude -p`, `agy -p`) are supervised reliably without custom agent SDKs. Silence past `stall_timeout_sec` marks the worker/dispatch `stalled` and emits an `escalation`. |
-| **Decision Gates (`gate-create`/`resolve`/`list`)** | `gates` table (`mao gate create\|list\|show\|resolve`), categories `spending`, `sending`, `deleting`, `permissions`, `direction`, `other` | CLI-recorded approval checkpoints instead of GUI modal dialogs. Creating a gate immediately transitions the task to `blocked` and emits an `escalation` to `coordinator`; resolving it records the user's decision and returns the task to DAG readiness (`ready` if upstream dependencies are met and no other gates remain open, else `pending`). |
-| **Completion Receipt (`worker_done`)** | `receipts` table (`mao receipt record\|ingest\|show\|list\|verify`) + `worker_done` message payload (`dispatch_id`, `outcome`, `summary`, `files_changed`, `remaining_work`) | Enforced via file-based auto-ingestion (`<task_dir>/<dispatch_id>.receipt.json`) or explicit `mao receipt record`. Strictly applies **no receipt = unverified**: exiting without a receipt transitions dispatch to `unverified`, task to `failed`, and raises an `escalation`. |
-| **Coordinator Verification** | `mao receipt verify` + `mao task verify` (`unverified` \| `verified` \| `internal-only`) | Explicit two-step accountability separating worker completion from coordinator sign-off. A task cannot transition to `verified` without an ingested/recorded receipt, and `internal-only` distinguishes internal consistency checks from primary-source verification. |
+| **Run** | `runs` table (`mao run create\|list\|show\|stop\|complete\|resume`), statuses `active`, `stopped`, `completed` | Lightweight SQLite session record with scheduling guards (stopped/completed runs reject new tasks/dispatches) and DAG convergence reporting (`empty` \| `active` \| `blocked` \| `all_done`) without requiring a background service. |
+| **Task + DAG** | `tasks` + `task_dependencies` tables (`mao task create\|add-dep\|list\|show\|ready\|dag\|verify\|reopen\|note`), statuses `pending` → `ready` → `dispatched` → `running` → `completed` \| `failed` \| `blocked` | Explicitly binds each task to a written `brief_path` (`TASK.md`), a fresh `task_dir`, and an optional named `result_file`, with `verification_status` (`unverified` \| `verified` \| `internal-only`). Enforces cycle rejection (`CycleError`), blocks adding deps to active/completed tasks, and supports explicit `task reopen` (demoting unstarted `ready` dependents when reopening a completed task). |
+| **Dispatch, `retry-of` & Circuit Breaker** | `dispatches` table (`mao dispatch create\|list\|show\|note`), ID `<YYYY-MM-DD>-<slug>-<attempt:02d>`, `retry_of`, `failure_count`, `progress_note` | Retries reuse `task_dir` and partial `result_file` while recording `change_summary`. Three consecutive infrastructure/start/timeout/unverified failures along a retry chain trip `circuit_broken` (blocking further retries until explicit `task reopen`), while explicit worker `outcome=failed` receipts do **not** advance the breaker. |
+| **Worker (`start`/`read`/`stop`/`abandon`/`release`, liveness)** | `workers` table (`mao worker start\|list\|status\|read\|stop\|abandon\|release`), adapters `claude` \| `agy` \| `generic`, `host` (`local` or SSH alias), `--prompt-prefix` | Headless subprocesses launched via a tracked detached supervisor (`supervisor_pid`) and optional non-interactive SSH wrapper. Separates `stop` (confirmed kill), `abandon` (fencing without killing; supervisor detaches even on timeout), and `release` (refused while process is live), projecting 3-state `liveness` (`live` \| `exited` \| `unverifiable`) and conditional `next_action`. Supports cursor-based incremental `worker read --cursor --max-bytes`. |
+| **Messages (`send`/`ask`/`reply`/`check`, ack semantics)** | `messages` + `questions` tables (`mao msg send\|list\|ack\|ask\|reply\|questions`, `mao check`), kinds `worker_done`, `escalation`, `question`, `heartbeat`, `info` | SQLite-backed inbox with `thread_id`/`reply_to`, first-class Q&A threads (`pending`/`answered`/`closed`, `ask --wait/--resume`, single-answer conflict detection, auto-close on dispatch settlement), `--body-file` inputs, `--limit` + `has_more` pagination, and `mao check` liveness/stall refresh. |
+| **Heartbeat, Passive Progress & Stall Supervision** | Worker `timeout_sec` (default `1800s`), `stall_timeout_sec` (default `300s`), file-growth checks + `task/dispatch note` + `heartbeat` messages | Combines passive file-growth heartbeats (skipping local `stat()` of remote SSH `result_file`), non-mailed passive `progress_note` updates (cleared on settlement), and active `heartbeat` messages (active workers only). Silence past `stall_timeout_sec` atomically claims `stalled` once and emits a deduplicated `escalation`. |
+| **Decision Gates (`gate-create`/`resolve`/`list`)** | `gates` table (`mao gate create\|list\|show\|resolve`), categories `spending`, `sending`, `deleting`, `permissions`, `direction`, `other` | CLI-recorded approval checkpoints that enforce allowed `--options`. Creating a gate blocks the task and emits an `escalation`; resolving only unblocks `blocked` tasks (never overwriting an already-settled task) and intentionally rejects duplicate resolutions with `ConflictError` for strict auditability. |
+| **Completion Receipt (`worker_done`)** | `receipts` table (`mao receipt record\|ingest\|show\|list\|verify`) + `worker_done` message payload (`dispatch_id`, `outcome`, `summary`, `files_changed`, `remaining_work`) | Enforced via `<task_dir>/<dispatch_id>.receipt.json` auto-ingestion or `mao receipt record` (`--summary-file`, `$MAO_DISPATCH_ID` fallback). Strictly applies **no receipt = unverified** and auto-closes pending questions on settlement. |
+| **Coordinator Verification** | `mao receipt verify` + `mao task verify` (`unverified` \| `verified` \| `internal-only`) | Explicit two-step accountability separating worker completion from coordinator sign-off. A task cannot transition to `verified` without an ingested/recorded receipt. |
+| **Mutation Idempotency** | `mutation_receipts` table (`--request-id` + `mao request show\|list`) | Durable `(request_id, method, payload_hash)` receipts make CLI retries safe across flaky SSH or coordinator loops: identical replays return the cached JSON response with `replayed: true`, while payload mismatches fail with `ConflictError`. |
 
 ---
 
@@ -62,7 +63,10 @@ Worker Supervisor (local Python process)
 
 ### 3.1 Run
 
-A **Run** is a named orchestration session (`active`, `stopped`, `completed`). All tasks, dispatches, workers, messages, gates, and receipts belong to a run. Stopping a run (`mao run stop`) marks the session `stopped` and stops/prevents further scheduling within that run.
+A **Run** is a named orchestration session (`active`, `stopped`, `completed`). All tasks, dispatches, workers, messages, gates, questions, and receipts belong to a run.
+- Stopping a run (`mao run stop [--stop-workers]`) marks the session `stopped`; completing it (`mao run complete [--force]`) requires all tasks to be settled with no active workers/open gates unless `--force` is given; `mao run resume` returns a `stopped` run to `active`.
+- **Scheduling guards**: `create_task`, `create_dispatch`, and `reopen_task` require `run["status"] == "active"` and raise `ConflictError` on `stopped` or `completed` runs.
+- **Convergence**: `mao run show` reports `convergence` (`empty`, `active`, `blocked`, or `all_done`) and `all_succeeded`.
 
 ### 3.2 Task & DAG Readiness
 
@@ -70,13 +74,13 @@ Each **Task** points to:
 - `brief_path`: the written specification file (e.g., `<task_dir>/TASK.md`), written before launch.
 - `task_dir`: a dedicated directory inside the workspace holding all task inputs, logs, and outputs.
 - `result_file` (optional): the named deliverable file with a structured section outline.
-- `depends_on`: zero or more upstream task IDs stored in `task_dependencies`. Adding a dependency runs cycle detection and rejects cycles with `CycleError` (exit code `4`).
+- `depends_on`: zero or more upstream task IDs stored in `task_dependencies`. Adding a dependency runs cycle detection (`CycleError`, exit code `4`) and rejects attaching dependencies to already `dispatched`, `running`, or `completed` tasks (`ConflictError`).
 
 **Task Status Lifecycle**:
 
 ```text
           all deps completed & no open gates
-pending ─────────────────────────────────────► ready
+pending ─────────────────────────────────────► ready ◄── task reopen (resets failure series)
    ▲                                             │
    │ gate resolved (deps incomplete)             │ dispatch created / worker started
    │                                             ▼
@@ -87,44 +91,53 @@ blocked ◄── gate created (from any active) ── dispatched ──► run
                                                                           ▼
                                                      completed (receipt: succeeded)
                                                      failed    (receipt: failed, no receipt,
-                                                                timeout, or stall)
+                                                                timeout, abandon, or stop)
 ```
 
+- **Explicit reopening (`mao task reopen`)**: Clears `current_dispatch_id` so the next dispatch starts a fresh failure series (`failure_count = 0`), resets verification to `unverified`, returns the task to `ready`/`pending`, and demotes any unstarted `ready` downstream dependents back to `pending` if reopening a previously `completed` task. Refused while a worker is active or a gate is open.
 - **Verification Status** (`verification_status`): starts as `unverified`. After reviewing the receipt and deliverable, the coordinator sets it via `mao task verify` to `verified` (requires an existing receipt) or `internal-only` (explicitly noting only internal consistency was checked), or leaves it `unverified`.
 
-### 3.3 Dispatch & `retry_of` Chains
+### 3.3 Dispatch, `retry_of` Chains, Circuit Breaker & Progress Notes
 
 A **Dispatch** represents one concrete execution attempt of a task:
 - **Deterministic human-readable ID**: `<YYYY-MM-DD>-<slug>-<attempt:02d>` (e.g., `2026-12-14-us-treasury-01`, `2026-12-14-us-treasury-02`).
 - **Retry chain**: retries reference the superseded dispatch via `retry_of`, reuse the task's `task_dir` (preserving partial work in `result_file`), and capture `change_summary` explaining what changed in the brief or permissions.
-- **Statuses**: `created`, `running`, `completed`, `failed`, `stopped`, `stalled`, `unverified`.
+- **Statuses**: `created`, `running`, `stalled`, `completed`, `failed`, `stopped`, `unverified`, `circuit_broken`. Terminal statuses (`completed`, `failed`, `stopped`, `unverified`, `circuit_broken`) are immutable (`claim_dispatch_terminal`).
+- **Circuit breaker**: Consecutive infrastructure/start/timeout/unverified failures accumulate in `failure_count` along a `retry_of` chain. Reaching `DEFAULT_CIRCUIT_BREAK_FAILURES = 3` transitions the dispatch to `circuit_broken` and blocks subsequent retries (`BlockedError`, exit code `6`) until the coordinator runs `mao task reopen` (retiring the broken chain; explicit `--retry-of <circuit_broken>` stays refused). Explicit worker-reported `outcome="failed"` receipts do **not** advance the circuit breaker.
+- **Passive progress notes**: Workers or coordinators can record live progress via `mao task note` / `mao dispatch note` (`progress_note`, `progress_updated_at`), which refreshes worker heartbeats and recovers `stalled -> running` without emitting inbox mail. Progress notes clear automatically upon dispatch settlement.
 - **Lifecycle authority**: Each task tracks its current active dispatch (`current_dispatch_id`). If a superseded/stale dispatch exits late, writes a late receipt, or stops, `mao` records the historical event on that old dispatch without settling or overwriting the task's current state.
 
-### 3.4 Worker Placement, Timeout, Heartbeat & Stall Detection
+### 3.4 Worker Placement, Atomic Supervision, Abandon & Liveness
 
 A **Worker** binds a concrete headless process to a dispatch:
-- **Fields**: `adapter` (`claude`, `agy`, `generic`, selected via `--agent`), `host` (`local` or SSH host alias), `workdir`, optional `model` and `effort`, `timeout_sec` (`--timeout`, default `1800`), `stall_timeout_sec` (`--stall-timeout`, default `300`), and `log_file`.
-- **Statuses**: `starting`, `running`, `exited`, `stopped`, `timed_out`, `stalled`, `released`.
-- **Detached supervision & dry-run**: `mao worker start` writes a transient launch spec to `<state_dir>/specs/` and spawns a detached supervisor process that manages the subprocess (local or SSH), enforces `timeout_sec`, streams output to `log_file`, updates liveness (`last_heartbeat_at`), and auto-ingests `<task_dir>/<dispatch_id>.receipt.json` on exit. Passing `--dry-run` renders and validates the full launch command without mutating state or executing.
+- **Fields**: `adapter` (`claude`, `agy`, `generic`, selected via `--agent`), `host` (`local` or SSH host alias), `workdir`, optional `model`, `effort`, and `prompt_prefix`, `timeout_sec` (`--timeout`, default `1800`), `stall_timeout_sec` (`--stall-timeout`, default `300`), `pid`, `pgid`, `supervisor_pid`, `termination_reason`, and `log_file`.
+- **Statuses**: `starting`, `running`, `stalled`, `exited`, `stopped`, `timed_out`, `abandoned`, `released`. Active statuses (`starting`, `running`, `stalled`) transition atomically via conditional `WHERE worker_id = ? AND status IN (...)` claims; terminal statuses never regress (only settling into `released` once the process has exited).
+- **Detached supervision, crash recovery & dry-run**: `mao worker start` writes a transient launch spec to `<state_dir>/specs/` and spawns a tracked detached supervisor (`supervisor_pid`) that enforces `timeout_sec`, streams output to `log_file`, updates liveness, and auto-ingests `<task_dir>/<dispatch_id>.receipt.json` on exit (local host). If spawning fails, `start_worker` settles immediately without orphan `starting` rows; if a supervisor dies mid-run, `refresh_worker` recovers stuck `starting` workers (`supervisor_crashed`) and enforces hard `timeout_sec` on orphaned live children. Passing `--dry-run` renders and validates the full launch command without mutating state.
 - **Dual heartbeat & stall detection**:
-  - **Passive heartbeat**: Activity timestamp advances whenever `log_file` or `result_file` grows or updates on disk.
-  - **Active heartbeat**: Workers or wrappers may emit explicit `heartbeat` messages via `mao msg send`.
-  - **Stall detection**: Evaluated whenever `mao check`, `mao worker status`, `mao worker list`, or `mao run show` refreshes active workers. If no activity occurs for `stall_timeout_sec`, the worker and dispatch transition to `stalled` and a deduplicated `escalation` message is emitted to `coordinator`. The worker remains alive so it can recover on renewed file growth or an explicit `heartbeat` message, hit its hard `timeout_sec`, or be terminated cleanly via `mao worker stop` (which marks the active task `failed`).
-- **Inspection & cleanup**:
-  - `mao worker read <worker_id|dispatch_id> [--tail 80]`: reads tail/slices of the worker's `log_file` and reports result file stats.
-  - `mao worker stop <worker_id|dispatch_id> [--reason "..."]`: terminates the worker (and supervisor/SSH process group) and marks worker/dispatch `stopped`.
-  - `mao worker release <worker_id|dispatch_id>`: marks a finished/stopped worker `released` (recording `released_at`) so active worker lists stay clean while preserving audit history.
+  - **Passive heartbeat**: Activity timestamp advances whenever `log_file` (or local `result_file` when `host == "local"`) grows or updates on disk, or when a passive progress note is recorded. Remote SSH workers never `stat()` `result_file` on the local filesystem.
+  - **Active heartbeat**: Workers or wrappers may emit explicit `heartbeat` messages via `mao msg send` (applied only while the worker is active).
+  - **Stall detection**: Evaluated whenever `mao check`, `mao worker status`, `mao worker list`, or `mao run show` refreshes active workers. Silence past `stall_timeout_sec` atomically claims `stalled` once (`claim_worker_stall`) and emits a deduplicated `escalation`.
+- **Inspection, liveness verdicts & cleanup**:
+  - **3-state liveness & `next_action`**: `worker status` and `worker list` compute `liveness` (`live` | `exited` | `unverifiable`) and a conditional `next_action` CLI hint (never recommending `release` while a process is still live or unverifiable).
+  - `mao worker read <worker_id|dispatch_id> [--tail 80 | --cursor <bytes> --max-bytes 65536]`: supports both tail reading and byte-offset incremental pagination (`cursor`, `next_cursor`, `truncated`, `byte_size`).
+  - `mao worker stop <worker_id|dispatch_id> [--reason "..."]`: idempotently terminates an active worker (including `starting` workers via `supervisor_pid`) without clobbering already-settled terminal statuses.
+  - `mao worker abandon <worker_id|dispatch_id> [--reason "..."]`: fences and settles the worker (`abandoned`), dispatch (`failed`), task (`failed`), and pending questions **without** killing the OS/remote process (and the supervisor detaches without killing the child even if `timeout_sec` subsequently fires).
+  - `mao worker release <worker_id|dispatch_id>`: marks a settled, non-live worker `released` (refusing if still active or if `pid_alive` is true).
 
-### 3.5 Typed Message Inbox & `check` / Ack Semantics
+### 3.5 Typed Message Inbox, Q&A Threads & `check` / Ack Semantics
 
-All coordination events flow through a typed SQLite inbox (`messages`):
-- **Kinds**: `worker_done`, `escalation`, `question`, `heartbeat`, `info`.
-- **Addressing**: Defaults to `recipient = "coordinator"`, or targets a specific worker/dispatch ID.
+All coordination events flow through a typed SQLite inbox (`messages`) and first-class question threads (`questions`):
+- **Kinds**: `worker_done`, `escalation`, `question`, `heartbeat`, `info`, with optional `thread_id` and `reply_to` links.
+- **Addressing & file inputs**: Defaults to `recipient = "coordinator"`, or targets a specific worker/dispatch ID. Commands accept `--body-file`, `--question-file`, `--note-file`, and `--summary-file` (mutually exclusive with inline text flags) and fall back to `$MAO_RUN_ID`/`$MAO_TASK_ID`/`$MAO_DISPATCH_ID`.
+- **Threaded Q&A (`msg ask` / `msg reply` / `msg questions`)**:
+  - `mao msg ask` creates a `questions` row (`pending`) plus a `question` message (`thread_id = message_id`), optionally blocking with `--wait --timeout <sec>` and resuming cleanly without duplicating the question via `--resume <question_or_message_id>`.
+  - `mao msg reply <question_id>` records the answer (`answered`), emits a threaded reply (`thread_id`/`reply_to`) to the asker, and acknowledges the original question message. Identical replays are idempotent (`duplicate: true`); conflicting second answers raise `ConflictError`.
+  - Settling a dispatch (receipt, failure, timeout, stop, abandon) automatically closes any remaining `pending` questions (`closed`).
 - **Polling & acknowledgment**:
   - `mao check` refreshes active worker liveness/stalls first, then returns unacked messages for the recipient (`coordinator` by default).
-  - To prevent heartbeat spam, `mao check` **excludes `heartbeat` messages by default** unless `--include-heartbeats` or an explicit `--types` filter is supplied.
-  - Supports `--ack <id>...` (acknowledge specific IDs), `--auto-ack` (acknowledge returned messages atomically), and `--wait --timeout <sec>` (block until a matching unacked message arrives or the wait window expires).
-  - Direct inbox operations are available via `mao msg send`, `mao msg list`, and `mao msg ack`.
+  - Excludes `heartbeat` messages by default unless `--include-heartbeats` or `--types` is supplied.
+  - Supports `--ack <id>...`, `--auto-ack`, `--limit <N>` (returning `has_more`), and `--wait --timeout <sec>`.
+  - Direct inbox operations are available via `mao msg send`, `mao msg list [--limit N]`, and `mao msg ack`.
 
 ### 3.6 Decision Gates
 
@@ -132,7 +145,7 @@ All coordination events flow through a typed SQLite inbox (`messages`):
 - **Categories**: `spending`, `sending`, `deleting`, `permissions`, `direction`, `other`.
 - **Statuses**: `open`, `resolved`.
 - `mao gate create`: creates an `open` gate, sets the associated task's status to `blocked`, and emits an `escalation` message to `coordinator`. Attempting to launch a worker for a blocked task raises `BlockedError` (exit code `6`).
-- `mao gate resolve`: records the chosen decision and resolution notes, marks the gate `resolved`, and if no other open gates remain on the task, unblocks the task back into DAG readiness (`ready` if all upstream dependencies are `completed`, otherwise `pending`).
+- `mao gate resolve`: records the chosen decision and resolution notes, marks the gate `resolved`, and if the task is still `blocked` with no other open gates remaining, unblocks it back into DAG readiness (`ready` if all upstream dependencies are `completed`, otherwise `pending`). Late resolution never overwrites a task that already settled to `completed` or `failed`, and re-resolving an already-resolved gate raises `ConflictError`.
 
 ### 3.7 Completion Receipt & Verification
 
@@ -149,14 +162,22 @@ A **Completion Receipt** is the standardized `worker_done` contract:
 ```
 
 - **Ingestion paths**:
-  1. Automatic ingestion on worker exit from `<task_dir>/<dispatch_id>.receipt.json` (or manual trigger via `mao receipt ingest --dispatch <id> --file <path>`).
-  2. Explicit coordinator/worker recording via `mao receipt record` (optionally exporting Markdown or JSON via `--write-file`).
+  1. Automatic ingestion on local worker exit from `<task_dir>/<dispatch_id>.receipt.json` (or manual trigger via `mao receipt ingest --dispatch <id> --file <path>`).
+  2. Explicit coordinator/worker recording via `mao receipt record` (supporting `--summary-file`, `--request-id`, `$MAO_DISPATCH_ID` fallback, and `--write-file`).
 - **Enforcement**:
-  - Recording/ingesting a receipt emits a `worker_done` message to `coordinator` and, if the dispatch is still the task's active dispatch, transitions the dispatch/task according to `outcome` (`succeeded` → `completed`, `failed` → `failed`) and unlocks downstream DAG dependents when `completed`.
-  - **No receipt = unverified**: If a worker process exits without a valid receipt file or recorded receipt, `mao` marks the dispatch `unverified`, marks the active task `failed`, and emits an `escalation` message.
+  - Recording/ingesting a receipt emits a `worker_done` message to `coordinator`, clears passive `progress_note`, closes pending questions on that dispatch, and — if the dispatch is still the task's active dispatch — transitions the dispatch/task (`succeeded` → `completed`, `failed` → `failed`) and unlocks downstream DAG dependents when `completed`.
+  - **No receipt = unverified**: If a worker process exits without a valid receipt file or recorded receipt, `mao` marks the dispatch `unverified` (or `circuit_broken` on the 3rd consecutive failure), marks the active task `failed`, and emits an `escalation` message.
   - `mao receipt verify <dispatch_id> [--status verified|internal-only|unverified]` and `mao task verify <task_id> [--status verified|internal-only|unverified]` record coordinator sign-off; `mao` refuses to mark a task `verified` unless a completion receipt exists.
 
-### 3.8 Structured Domain Errors & Exit Codes
+### 3.8 Mutation Idempotency (`--request-id`)
+
+Key mutating CLI commands (`run create`, `task create`, `dispatch create`, `worker start`, `gate create`, `msg send`, `msg ask`, `receipt record`) accept `--request-id <id>`:
+- Stores `(request_id, method, payload_hash, state, response_json)` in `mutation_receipts`.
+- Repeating a completed request with the exact same method and input payload returns the stored JSON result with `"replayed": true` without creating duplicate runs, tasks, dispatches, workers, or messages.
+- Reusing a `request_id` with a different method or payload raises `ConflictError` (`reason: "request_mismatch"`, exit code `5`).
+- Inspectable via `mao request show <request_id>` and `mao request list [--limit N]`.
+
+### 3.9 Structured Domain Errors & Exit Codes
 
 Defined in `mao/errors.py` (emitted as structured JSON when `--json` is passed):
 
@@ -174,27 +195,32 @@ Defined in `mao/errors.py` (emitted as structured JSON when `--json` is passed):
 
 ## 4. State Persistence Schema & Layout
 
-### 4.1 SQLite Configuration
+### 4.1 SQLite Configuration & Migrations
 
-State is stored in a single SQLite database at `<state_dir>/state.db` with:
+State is stored in a single SQLite database at `<state_dir>/state.db` (schema version `PRAGMA user_version = 2`) with:
 - `PRAGMA journal_mode = WAL;` — concurrent reader/writer safety across CLI invocations and detached worker supervisors.
-- `PRAGMA foreign_keys = ON;` — referential integrity across runs, tasks, dispatches, workers, messages, gates, and receipts.
+- `PRAGMA synchronous = NORMAL;` and `PRAGMA temp_store = MEMORY;` — safe WAL durability without excessive fsync overhead.
+- `PRAGMA foreign_keys = ON;` — referential integrity across all tables.
 - `PRAGMA busy_timeout = 5000;` — 5-second lock wait to prevent transient `SQLITE_BUSY` failures during concurrent supervisor updates and `mao check` polls.
+- **Transactional migrations**: Legacy v0 databases are upgraded automatically to v2 inside `BEGIN IMMEDIATE` transactions (verified via `PRAGMA foreign_key_check`) while preserving all existing rows.
+- **File hardening**: `state.db`, `state.db-wal`, and `state.db-shm` are chmodded to POSIX `0o600` (best-effort) on open/migration.
 
 ### 4.2 Tables & Constraints
 
-All 8 tables in `<state_dir>/state.db` enforce the exact enums defined in `mao/models.py`:
+All 10 tables in `<state_dir>/state.db` enforce the exact enums defined in `mao/models.py`:
 
 | Table | Primary Key & Foreign Keys | Core Columns & Constraints |
 | :--- | :--- | :--- |
 | **`runs`** | `run_id` (PK) | `name`, `objective`, `status` `CHECK IN ('active','stopped','completed')`, `metadata_json`, `created_at`, `updated_at` |
 | **`tasks`** | `task_id` (PK), `run_id` → `runs(run_id)`, `UNIQUE(run_id, slug)` | `slug`, `title`, `brief_path`, `task_dir`, `result_file`, `status` `CHECK IN ('pending','ready','dispatched','running','completed','failed','blocked')`, `pre_block_status`, `current_dispatch_id`, `verification_status` `CHECK IN ('unverified','verified','internal-only')`, `verification_notes`, `created_at`, `updated_at` |
 | **`task_dependencies`** | `(task_id, depends_on_task_id)` (PK), both → `tasks(task_id)` | Self-dependencies and transitive cycles rejected before insert via DFS (`CycleError`) |
-| **`dispatches`** | `dispatch_id` (PK, `<YYYY-MM-DD>-<slug>-<attempt:02d>`), `run_id` → `runs(run_id)`, `task_id` → `tasks(task_id)`, `retry_of` → `dispatches(dispatch_id)` | `attempt` (int ≥ 1), `change_summary`, `task_dir`, `brief_path`, `status` `CHECK IN ('created','running','completed','failed','stopped','stalled','unverified')`, `created_at`, `started_at`, `ended_at` |
-| **`workers`** | `worker_id` (PK), `dispatch_id` (`UNIQUE`) → `dispatches(dispatch_id)`, `run_id` → `runs(run_id)`, `task_id` → `tasks(task_id)` | `adapter` `CHECK IN ('claude','agy','generic')`, `host` (default `'local'`), `workdir`, `model`, `effort`, `permission_mode`, `allowed_tools_json`, `disallowed_tools_json`, `skip_permissions`, `timeout_sec`, `stall_timeout_sec`, `command_json`, `pid`, `pgid`, `log_file`, `result_file`, `status` `CHECK IN ('starting','running','exited','stopped','timed_out','stalled','released')`, `exit_code`, `stalled_alerted`, `last_heartbeat_at`, `last_log_size`, `last_result_size`, `started_at`, `ended_at`, `released_at` |
-| **`messages`** | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`), `message_id` (`UNIQUE`), `run_id` → `runs(run_id)`, optional `task_id`/`dispatch_id` FKs | `sender`, `recipient` (default `'coordinator'`), `kind` `CHECK IN ('worker_done','escalation','question','heartbeat','info')`, `subject`, `body`, `payload_json`, `created_at`, `acked_at`, `acked_by` |
+| **`dispatches`** | `dispatch_id` (PK, `<YYYY-MM-DD>-<slug>-<attempt:02d>`), `run_id` → `runs(run_id)`, `task_id` → `tasks(task_id)`, `retry_of` → `dispatches(dispatch_id)` | `attempt` (int ≥ 1), `change_summary`, `task_dir`, `brief_path`, `status` `CHECK IN ('created','running','completed','failed','stopped','stalled','unverified','circuit_broken')`, `failure_count` (int ≥ 0), `last_failure`, `progress_note`, `progress_updated_at`, `created_at`, `started_at`, `ended_at` |
+| **`workers`** | `worker_id` (PK), `dispatch_id` (`UNIQUE`) → `dispatches(dispatch_id)`, `run_id` → `runs(run_id)`, `task_id` → `tasks(task_id)` | `adapter` `CHECK IN ('claude','agy','generic')`, `host` (default `'local'`), `workdir`, `model`, `effort`, `permission_mode`, `allowed_tools_json`, `disallowed_tools_json`, `skip_permissions`, `timeout_sec`, `stall_timeout_sec`, `command_json`, `prompt_prefix`, `pid`, `pgid`, `supervisor_pid`, `log_file`, `result_file`, `status` `CHECK IN ('starting','running','exited','stopped','timed_out','stalled','abandoned','released')`, `termination_reason`, `exit_code`, `stalled_alerted`, `last_heartbeat_at`, `last_log_size`, `last_result_size`, `started_at`, `ended_at`, `released_at` |
+| **`messages`** | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`), `message_id` (`UNIQUE`), `run_id` → `runs(run_id)`, optional `task_id`/`dispatch_id` FKs | `sender`, `recipient` (default `'coordinator'`), `kind` `CHECK IN ('worker_done','escalation','question','heartbeat','info')`, `subject`, `body`, `payload_json`, `thread_id`, `reply_to`, `created_at`, `acked_at`, `acked_by` |
+| **`questions`** | `question_id` (PK), `message_id` (`UNIQUE`) → `messages(message_id)`, `run_id` → `runs(run_id)`, optional `task_id`/`dispatch_id` FKs | `asker`, `recipient`, `question`, `options_json`, `status` `CHECK IN ('pending','answered','closed')`, `answer_message_id`, `answer_body`, `answered_by`, `created_at`, `answered_at`, `closed_at` |
 | **`gates`** | `gate_id` (PK), `run_id` → `runs(run_id)`, `task_id` → `tasks(task_id)` | `category` `CHECK IN ('spending','sending','deleting','permissions','direction','other')`, `question`, `options_json`, `status` `CHECK IN ('open','resolved')`, `resolution`, `resolved_by`, `resolution_notes`, `created_at`, `resolved_at` |
 | **`receipts`** | `receipt_id` (PK), `dispatch_id` (`UNIQUE`) → `dispatches(dispatch_id)`, `run_id` → `runs(run_id)`, `task_id` → `tasks(task_id)` | `outcome` `CHECK IN ('succeeded','failed')`, `summary`, `files_changed_json`, `remaining_work`, `verification_status` `CHECK IN ('unverified','verified','internal-only')`, `verification_notes`, `created_at`, `verified_at` |
+| **`mutation_receipts`** | `request_id` (PK) | `method`, `payload_hash`, `state` `CHECK IN ('pending','completed')`, `response_json`, `created_at`, `updated_at` |
 
 ### 4.3 Directory Layout & `.gitignore` Policy
 
@@ -226,9 +252,11 @@ Runtime state is separated from task deliverables:
 
 | Adapter | Base Invocation | Safe Defaults | Optional Parameters | Skip-Permissions Policy |
 | :--- | :--- | :--- | :--- | :--- |
-| **`claude`** | `claude -p` | `--permission-mode dontAsk`, `--allowedTools Read,Glob,Grep,Edit,Write`, `--disallowedTools Bash,AskUserQuestion,NotebookEdit` (unless `--allow-interactive-tools` or explicit grant), `--add-dir <task_dir>`, `--no-session-persistence` | `--model`, `--effort`, `--permission-mode`, `--allowed-tools`, `--disallowed-tools`, `--binary` | `--dangerously-skip-permissions` is **never** added unless the coordinator explicitly passes `--dangerously-skip-permissions`. Passing `--permission-mode bypassPermissions` without `--dangerously-skip-permissions` is rejected with `SafetyError` (exit code `7`). |
-| **`agy`** | `agy -p` | `--mode accept-edits`, `--sandbox` (enforces terminal restrictions), `--print-timeout <N>s`, `--add-dir <task_dir>` | `--model`, `--effort`, `--permission-mode` (`plan`\|`accept-edits`\|`auto`), `--binary` | `--dangerously-skip-permissions` is **only** passed when explicitly requested by the coordinator (`bypassPermissions` without it raises `SafetyError`). |
-| **`generic`** | Custom executable/script template (`--cmd` or tokens after `--`) | Substitutes `{brief}`, `{dispatch_id}`, `{task_id}`, `{task_dir}`, `{result_file}`, `{receipt_file}`, `{prompt}` placeholders and injects `MAO_*` env vars | Any adapter-specific flags in the command template (supports Codex CLI or custom test harnesses) | Never auto-injects skip flags; including `--dangerously-skip-permissions` in the template without explicit `--dangerously-skip-permissions` raises `SafetyError`. |
+| **`claude`** | `claude -p` | `--permission-mode dontAsk`, `--allowedTools Read,Glob,Grep,Edit,Write`, `--disallowedTools Bash,AskUserQuestion,NotebookEdit` (unless `--allow-interactive-tools` or explicit grant), `--add-dir <task_dir>`, `--no-session-persistence` | `--model`, `--effort`, `--permission-mode`, `--allowed-tools`, `--disallowed-tools`, `--prompt-prefix`, `--binary` | `--dangerously-skip-permissions` is **never** added unless the coordinator explicitly passes `--dangerously-skip-permissions`. Passing `--permission-mode bypassPermissions` without `--dangerously-skip-permissions` is rejected with `SafetyError` (exit code `7`). |
+| **`agy`** | `agy -p` | `--mode accept-edits`, `--sandbox` (enforces terminal restrictions), `--print-timeout <N>s`, `--add-dir <task_dir>` | `--model`, `--effort`, `--permission-mode` (`plan`\|`accept-edits`\|`auto`), `--prompt-prefix`, `--binary` | `--dangerously-skip-permissions` is **only** passed when explicitly requested by the coordinator (`bypassPermissions` without it raises `SafetyError`). |
+| **`generic`** | Custom executable/script template (`--cmd` or tokens after `--`) | Substitutes `{brief}`, `{dispatch_id}`, `{task_id}`, `{task_dir}`, `{result_file}`, `{receipt_file}`, `{prompt}` placeholders and injects `MAO_*` env vars | Any adapter-specific flags in the command template plus `--prompt-prefix` (prepended to `{prompt}`) | Never auto-injects skip flags; including `--dangerously-skip-permissions` in the template without explicit `--dangerously-skip-permissions` raises `SafetyError`. |
+
+**Prompt prefixing (`--prompt-prefix`)**: Single-line prefixes (such as `/boost` or `/spawn`) are prepended with a single space (`"<prefix> <prompt>"`) so slash commands remain the literal first token on line 1; multi-line prefixes are separated by a blank line (`"<prefix>\n\n<prompt>"`). Blank/whitespace-only or NUL-containing prefixes are rejected with `ValidationError`. The chosen prefix is recorded on the worker row (`workers.prompt_prefix`) for auditability.
 
 **Why forbid interactive tools by default?** In non-interactive headless runs, there is no TTY to answer an interactive approval prompt (`Bash`, `AskUserQuestion`, `NotebookEdit`). An unanswerable prompt is either auto-denied or causes the agent to hang/abort before writing output. Disallowing them by default makes tool boundaries explicit up front.
 
