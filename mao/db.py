@@ -1,0 +1,2085 @@
+"""Durable SQLite state store and DAG engine for mao."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import heapq
+import json
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+from typing import Any, Iterator
+
+from mao.errors import (
+    BlockedError,
+    ConflictError,
+    CycleError,
+    NotFoundError,
+    ValidationError,
+)
+from mao.models import (
+    ADAPTER_NAMES,
+    DEFAULT_COORDINATOR_RECIPIENT,
+    DEFAULT_STALL_TIMEOUT_SEC,
+    DEFAULT_TIMEOUT_SEC,
+    DISPATCH_STATUSES,
+    GATE_CATEGORIES,
+    GATE_STATUSES,
+    MESSAGE_KINDS,
+    RECEIPT_OUTCOMES,
+    RUN_STATUSES,
+    TASK_STATUSES,
+    VERIFICATION_STATUSES,
+    WORKER_STATUSES,
+    utc_now_iso,
+    utc_today_str,
+)
+
+_SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+_ACTIVE_WORKER_STATUSES = ("starting", "running", "stalled")
+_ALLOWED_WORKER_UPDATE_FIELDS = frozenset(
+    {
+        "pid",
+        "pgid",
+        "status",
+        "exit_code",
+        "stalled_alerted",
+        "last_heartbeat_at",
+        "last_log_size",
+        "last_result_size",
+        "started_at",
+        "ended_at",
+        "released_at",
+    }
+)
+
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS runs (
+        run_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        objective TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK(status IN ('active','stopped','completed')),
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tasks (
+        task_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        brief_path TEXT NOT NULL,
+        task_dir TEXT NOT NULL,
+        result_file TEXT,
+        status TEXT NOT NULL CHECK(status IN ('pending','ready','dispatched','running','completed','failed','blocked')),
+        pre_block_status TEXT,
+        current_dispatch_id TEXT,
+        verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK(verification_status IN ('unverified','verified','internal-only')),
+        verification_notes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(run_id, slug)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS task_dependencies (
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        depends_on_task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        PRIMARY KEY (task_id, depends_on_task_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dispatches (
+        dispatch_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        attempt INTEGER NOT NULL,
+        retry_of TEXT REFERENCES dispatches(dispatch_id),
+        change_summary TEXT NOT NULL DEFAULT '',
+        task_dir TEXT NOT NULL,
+        brief_path TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('created','running','completed','failed','stopped','stalled','unverified')),
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        ended_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workers (
+        worker_id TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id),
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        adapter TEXT NOT NULL CHECK(adapter IN ('claude','agy','generic')),
+        host TEXT NOT NULL DEFAULT 'local',
+        workdir TEXT NOT NULL,
+        model TEXT,
+        effort TEXT,
+        permission_mode TEXT,
+        allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+        disallowed_tools_json TEXT NOT NULL DEFAULT '[]',
+        skip_permissions INTEGER NOT NULL DEFAULT 0,
+        timeout_sec INTEGER NOT NULL,
+        stall_timeout_sec INTEGER NOT NULL,
+        command_json TEXT NOT NULL,
+        pid INTEGER,
+        pgid INTEGER,
+        log_file TEXT NOT NULL,
+        result_file TEXT,
+        status TEXT NOT NULL CHECK(status IN ('starting','running','exited','stopped','timed_out','stalled','released')),
+        exit_code INTEGER,
+        stalled_alerted INTEGER NOT NULL DEFAULT 0,
+        last_heartbeat_at TEXT,
+        last_log_size INTEGER NOT NULL DEFAULT 0,
+        last_result_size INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT,
+        ended_at TEXT,
+        released_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT NOT NULL UNIQUE,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        task_id TEXT REFERENCES tasks(task_id),
+        dispatch_id TEXT REFERENCES dispatches(dispatch_id),
+        recipient TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('worker_done','escalation','question','heartbeat','info')),
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        acked_at TEXT,
+        acked_by TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gates (
+        gate_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        category TEXT NOT NULL CHECK(category IN ('spending','sending','deleting','permissions','direction','other')),
+        question TEXT NOT NULL,
+        options_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL CHECK(status IN ('open','resolved')),
+        resolution TEXT,
+        resolved_by TEXT,
+        resolution_notes TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS receipts (
+        receipt_id TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id),
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        outcome TEXT NOT NULL CHECK(outcome IN ('succeeded','failed')),
+        summary TEXT NOT NULL,
+        files_changed_json TEXT NOT NULL DEFAULT '[]',
+        remaining_work TEXT NOT NULL DEFAULT '',
+        verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK(verification_status IN ('unverified','verified','internal-only')),
+        verification_notes TEXT,
+        created_at TEXT NOT NULL,
+        verified_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on ON task_dependencies(depends_on_task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_dispatches_run ON dispatches(run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_workers_run_status ON workers(run_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(run_id, recipient, acked_at)",
+    "CREATE INDEX IF NOT EXISTS idx_gates_task_status ON gates(task_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_gates_run_status ON gates(run_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_receipts_task ON receipts(task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id)",
+)
+
+
+def _slugify(value: str, fallback: str = "run", max_len: int = 24) -> str:
+    slug = _NON_ALNUM_RE.sub("-", value.lower()).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug or fallback
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{field_name} must be a non-empty string")
+    return value.strip()
+
+
+def _validate_str_list(
+    value: list[str] | None,
+    field_name: str,
+    *,
+    allow_empty_items: bool = False,
+) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValidationError(f"{field_name} must be a list of strings")
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValidationError(f"{field_name} items must be strings")
+        if not allow_empty_items and not item.strip():
+            raise ValidationError(f"{field_name} items must be non-empty strings")
+        result.append(item)
+    return result
+
+
+def _validate_dict(value: dict[str, Any] | None, field_name: str) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValidationError(f"{field_name} must be a dict")
+    return value
+
+
+def _validate_enum(value: str, allowed: tuple[str, ...], field_name: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValidationError(
+            f"Invalid {field_name}: {value!r}. Expected one of: {', '.join(allowed)}"
+        )
+    return value
+
+
+def _deserialize_run(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "run_id": row["run_id"],
+        "name": row["name"],
+        "objective": row["objective"],
+        "status": row["status"],
+        "metadata": json.loads(row["metadata_json"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _deserialize_worker(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "worker_id": row["worker_id"],
+        "dispatch_id": row["dispatch_id"],
+        "task_id": row["task_id"],
+        "run_id": row["run_id"],
+        "adapter": row["adapter"],
+        "host": row["host"],
+        "workdir": row["workdir"],
+        "model": row["model"],
+        "effort": row["effort"],
+        "permission_mode": row["permission_mode"],
+        "allowed_tools": json.loads(row["allowed_tools_json"]),
+        "disallowed_tools": json.loads(row["disallowed_tools_json"]),
+        "skip_permissions": bool(row["skip_permissions"]),
+        "timeout_sec": row["timeout_sec"],
+        "stall_timeout_sec": row["stall_timeout_sec"],
+        "command": json.loads(row["command_json"]),
+        "pid": row["pid"],
+        "pgid": row["pgid"],
+        "log_file": row["log_file"],
+        "result_file": row["result_file"],
+        "status": row["status"],
+        "exit_code": row["exit_code"],
+        "stalled_alerted": bool(row["stalled_alerted"]),
+        "last_heartbeat_at": row["last_heartbeat_at"],
+        "last_log_size": row["last_log_size"],
+        "last_result_size": row["last_result_size"],
+        "started_at": row["started_at"],
+        "ended_at": row["ended_at"],
+        "released_at": row["released_at"],
+    }
+
+
+def _deserialize_message(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "seq": row["seq"],
+        "message_id": row["message_id"],
+        "run_id": row["run_id"],
+        "task_id": row["task_id"],
+        "dispatch_id": row["dispatch_id"],
+        "recipient": row["recipient"],
+        "sender": row["sender"],
+        "kind": row["kind"],
+        "subject": row["subject"],
+        "body": row["body"],
+        "payload": json.loads(row["payload_json"]),
+        "created_at": row["created_at"],
+        "acked_at": row["acked_at"],
+        "acked_by": row["acked_by"],
+    }
+
+
+def _deserialize_gate(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "gate_id": row["gate_id"],
+        "run_id": row["run_id"],
+        "task_id": row["task_id"],
+        "category": row["category"],
+        "question": row["question"],
+        "options": json.loads(row["options_json"]),
+        "status": row["status"],
+        "resolution": row["resolution"],
+        "resolved_by": row["resolved_by"],
+        "resolution_notes": row["resolution_notes"],
+        "created_at": row["created_at"],
+        "resolved_at": row["resolved_at"],
+    }
+
+
+def _deserialize_receipt(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "receipt_id": row["receipt_id"],
+        "dispatch_id": row["dispatch_id"],
+        "task_id": row["task_id"],
+        "run_id": row["run_id"],
+        "outcome": row["outcome"],
+        "summary": row["summary"],
+        "files_changed": json.loads(row["files_changed_json"]),
+        "remaining_work": row["remaining_work"],
+        "verification_status": row["verification_status"],
+        "verification_notes": row["verification_notes"],
+        "created_at": row["created_at"],
+        "verified_at": row["verified_at"],
+    }
+
+
+class MaoStore:
+    """SQLite-backed state store and DAG coordinator for mao."""
+
+    def __init__(self, state_dir: str | Path) -> None:
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.state_dir / "state.db"
+        self._init_schema()
+
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._open_connection()
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for stmt in _SCHEMA_STATEMENTS:
+                    conn.execute(stmt)
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = self._open_connection()
+        try:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if write and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if write and conn.in_transaction:
+                    conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Internal lookup / hydration helpers (require active connection)
+    # ------------------------------------------------------------------
+
+    def _get_run_row(self, conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Run not found: {run_id}")
+        return row
+
+    def _get_task_row(self, conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Task not found: {task_id}")
+        return row
+
+    def _get_dispatch_row(self, conn: sqlite3.Connection, dispatch_id: str) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Dispatch not found: {dispatch_id}")
+        return row
+
+    def _get_worker_row(
+        self, conn: sqlite3.Connection, worker_or_dispatch_id: str
+    ) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT * FROM workers WHERE worker_id = ? OR dispatch_id = ?",
+            (worker_or_dispatch_id, worker_or_dispatch_id),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Worker not found: {worker_or_dispatch_id}")
+        return row
+
+    def _get_gate_row(self, conn: sqlite3.Connection, gate_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM gates WHERE gate_id = ?", (gate_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Gate not found: {gate_id}")
+        return row
+
+    def _get_receipt_row(self, conn: sqlite3.Connection, dispatch_id: str) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT * FROM receipts WHERE dispatch_id = ? OR receipt_id = ?",
+            (dispatch_id, dispatch_id),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Receipt not found for dispatch: {dispatch_id}")
+        return row
+
+    def _hydrate_task(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        task_id = row["task_id"]
+        depends_on = [
+            r["depends_on_task_id"]
+            for r in conn.execute(
+                "SELECT depends_on_task_id FROM task_dependencies "
+                "WHERE task_id = ? ORDER BY depends_on_task_id ASC",
+                (task_id,),
+            ).fetchall()
+        ]
+        dependents = [
+            r["task_id"]
+            for r in conn.execute(
+                "SELECT task_id FROM task_dependencies "
+                "WHERE depends_on_task_id = ? ORDER BY task_id ASC",
+                (task_id,),
+            ).fetchall()
+        ]
+        open_gate_ids = [
+            r["gate_id"]
+            for r in conn.execute(
+                "SELECT gate_id FROM gates "
+                "WHERE task_id = ? AND status = 'open' ORDER BY created_at ASC, gate_id ASC",
+                (task_id,),
+            ).fetchall()
+        ]
+        receipt_row = conn.execute(
+            "SELECT r.* FROM receipts r "
+            "JOIN dispatches d ON d.dispatch_id = r.dispatch_id "
+            "WHERE r.task_id = ? "
+            "ORDER BY d.attempt DESC, r.rowid DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return {
+            "task_id": task_id,
+            "run_id": row["run_id"],
+            "slug": row["slug"],
+            "title": row["title"],
+            "brief_path": row["brief_path"],
+            "task_dir": row["task_dir"],
+            "result_file": row["result_file"],
+            "status": row["status"],
+            "pre_block_status": row["pre_block_status"],
+            "current_dispatch_id": row["current_dispatch_id"],
+            "verification_status": row["verification_status"],
+            "verification_notes": row["verification_notes"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "depends_on": depends_on,
+            "dependents": dependents,
+            "open_gate_ids": open_gate_ids,
+            "latest_receipt": _deserialize_receipt(receipt_row) if receipt_row else None,
+        }
+
+    def _hydrate_dispatch(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        dispatch_id = row["dispatch_id"]
+        chain: list[str] = []
+        seen: set[str] = set()
+        curr_id: str | None = dispatch_id
+        curr_row: sqlite3.Row | None = row
+        while curr_id is not None and curr_id not in seen:
+            seen.add(curr_id)
+            chain.append(curr_id)
+            if curr_row is None:
+                curr_row = conn.execute(
+                    "SELECT dispatch_id, retry_of FROM dispatches WHERE dispatch_id = ?",
+                    (curr_id,),
+                ).fetchone()
+            if curr_row is None:
+                break
+            curr_id = curr_row["retry_of"]
+            curr_row = None
+        chain.reverse()
+
+        worker_row = conn.execute(
+            "SELECT * FROM workers WHERE dispatch_id = ?", (dispatch_id,)
+        ).fetchone()
+        receipt_row = conn.execute(
+            "SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)
+        ).fetchone()
+
+        return {
+            "dispatch_id": dispatch_id,
+            "task_id": row["task_id"],
+            "run_id": row["run_id"],
+            "attempt": row["attempt"],
+            "retry_of": row["retry_of"],
+            "change_summary": row["change_summary"],
+            "task_dir": row["task_dir"],
+            "brief_path": row["brief_path"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+            "retry_chain": chain,
+            "worker": _deserialize_worker(worker_row) if worker_row else None,
+            "receipt": _deserialize_receipt(receipt_row) if receipt_row else None,
+        }
+
+    def _check_cycle_from(
+        self, conn: sqlite3.Connection, task_id: str, depends_on_task_id: str
+    ) -> None:
+        """Raise CycleError if adding (task_id depends on depends_on_task_id) creates a cycle."""
+        if task_id == depends_on_task_id:
+            raise CycleError(
+                f"Task {task_id!r} cannot depend on itself",
+                details={"cycle": [task_id, task_id]},
+            )
+        # DFS following depends_on edges starting from depends_on_task_id;
+        # if task_id is reachable, adding task_id -> depends_on_task_id closes a cycle.
+        visited: set[str] = set()
+        stack: list[tuple[str, list[str]]] = [
+            (depends_on_task_id, [task_id, depends_on_task_id])
+        ]
+        while stack:
+            current, path = stack.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            dep_rows = conn.execute(
+                "SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?",
+                (current,),
+            ).fetchall()
+            for dep_row in dep_rows:
+                nxt = dep_row["depends_on_task_id"]
+                if nxt == task_id:
+                    raise CycleError(
+                        f"Adding dependency {task_id!r} -> {depends_on_task_id!r} creates a cycle",
+                        details={"cycle": path + [task_id]},
+                    )
+                if nxt not in visited:
+                    stack.append((nxt, path + [nxt]))
+
+    def _unmet_dependencies(self, conn: sqlite3.Connection, task_id: str) -> list[str]:
+        rows = conn.execute(
+            "SELECT td.depends_on_task_id "
+            "FROM task_dependencies td "
+            "JOIN tasks dep ON dep.task_id = td.depends_on_task_id "
+            "WHERE td.task_id = ? AND dep.status != 'completed' "
+            "ORDER BY td.depends_on_task_id ASC",
+            (task_id,),
+        ).fetchall()
+        return [r["depends_on_task_id"] for r in rows]
+
+    def _open_gate_ids(self, conn: sqlite3.Connection, task_id: str) -> list[str]:
+        rows = conn.execute(
+            "SELECT gate_id FROM gates "
+            "WHERE task_id = ? AND status = 'open' ORDER BY created_at ASC, gate_id ASC",
+            (task_id,),
+        ).fetchall()
+        return [r["gate_id"] for r in rows]
+
+    def _recompute_readiness_conn(self, conn: sqlite3.Connection, run_id: str) -> list[str]:
+        self._get_run_row(conn, run_id)
+        pending_rows = conn.execute(
+            "SELECT task_id FROM tasks WHERE run_id = ? AND status = 'pending' "
+            "ORDER BY created_at ASC, rowid ASC",
+            (run_id,),
+        ).fetchall()
+        promoted: list[str] = []
+        now = utc_now_iso()
+        for row in pending_rows:
+            tid = row["task_id"]
+            if self._open_gate_ids(conn, tid):
+                continue
+            if self._unmet_dependencies(conn, tid):
+                continue
+            conn.execute(
+                "UPDATE tasks SET status = 'ready', updated_at = ? WHERE task_id = ?",
+                (now, tid),
+            )
+            promoted.append(tid)
+        return promoted
+
+    def _send_message_conn(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        kind: str,
+        *,
+        recipient: str = DEFAULT_COORDINATOR_RECIPIENT,
+        sender: str = DEFAULT_COORDINATOR_RECIPIENT,
+        task_id: str | None = None,
+        dispatch_id: str | None = None,
+        subject: str = "",
+        body: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self._get_run_row(conn, run_id)
+        _validate_enum(kind, MESSAGE_KINDS, "message kind")
+        recipient_clean = _require_non_empty_str(recipient, "recipient")
+        sender_clean = _require_non_empty_str(sender, "sender")
+        payload_dict = _validate_dict(payload, "payload")
+
+        if task_id is not None:
+            task_row = self._get_task_row(conn, task_id)
+            if task_row["run_id"] != run_id:
+                raise ValidationError(
+                    f"Task {task_id!r} belongs to run {task_row['run_id']!r}, not {run_id!r}"
+                )
+        if dispatch_id is not None:
+            dispatch_row = self._get_dispatch_row(conn, dispatch_id)
+            if dispatch_row["run_id"] != run_id:
+                raise ValidationError(
+                    f"Dispatch {dispatch_id!r} belongs to run {dispatch_row['run_id']!r}, "
+                    f"not {run_id!r}"
+                )
+            if task_id is not None and dispatch_row["task_id"] != task_id:
+                raise ValidationError(
+                    f"Dispatch {dispatch_id!r} belongs to task {dispatch_row['task_id']!r}, "
+                    f"not {task_id!r}"
+                )
+
+        now = utc_now_iso()
+        temp_id = f"tmp-{secrets.token_hex(8)}"
+        cur = conn.execute(
+            "INSERT INTO messages "
+            "(message_id, run_id, task_id, dispatch_id, recipient, sender, kind, "
+            "subject, body, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                temp_id,
+                run_id,
+                task_id,
+                dispatch_id,
+                recipient_clean,
+                sender_clean,
+                kind,
+                str(subject),
+                str(body),
+                json.dumps(payload_dict, sort_keys=True),
+                now,
+            ),
+        )
+        seq = cur.lastrowid
+        message_id = f"msg-{seq:06d}"
+        conn.execute(
+            "UPDATE messages SET message_id = ? WHERE seq = ?",
+            (message_id, seq),
+        )
+
+        if kind == "heartbeat" and dispatch_id is not None:
+            conn.execute(
+                "UPDATE workers SET last_heartbeat_at = ?, stalled_alerted = 0, "
+                "status = CASE WHEN status = 'stalled' THEN 'running' ELSE status END "
+                "WHERE dispatch_id = ?",
+                (now, dispatch_id),
+            )
+            conn.execute(
+                "UPDATE dispatches SET status = 'running' "
+                "WHERE dispatch_id = ? AND status = 'stalled'",
+                (dispatch_id,),
+            )
+
+        msg_row = conn.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+        assert msg_row is not None
+        return _deserialize_message(msg_row)
+
+    def _ack_messages_conn(
+        self,
+        conn: sqlite3.Connection,
+        message_ids: list[str],
+        acked_by: str = DEFAULT_COORDINATOR_RECIPIENT,
+    ) -> list[dict[str, Any]]:
+        acked_by_clean = _require_non_empty_str(acked_by, "acked_by")
+        ids = _validate_str_list(message_ids, "message_ids")
+        if not ids:
+            return []
+
+        deduped = list(dict.fromkeys(ids))
+        placeholders = ",".join("?" for _ in deduped)
+        existing_rows = conn.execute(
+            f"SELECT message_id FROM messages WHERE message_id IN ({placeholders})",
+            tuple(deduped),
+        ).fetchall()
+        found_ids = {r["message_id"] for r in existing_rows}
+        missing = [mid for mid in deduped if mid not in found_ids]
+        if missing:
+            raise NotFoundError(
+                f"Message(s) not found: {', '.join(missing)}",
+                details={"missing_message_ids": missing},
+            )
+
+        now = utc_now_iso()
+        conn.execute(
+            f"UPDATE messages SET acked_at = ?, acked_by = ? "
+            f"WHERE message_id IN ({placeholders}) AND acked_at IS NULL",
+            (now, acked_by_clean, *deduped),
+        )
+
+        rows = conn.execute(
+            f"SELECT * FROM messages WHERE message_id IN ({placeholders})",
+            tuple(deduped),
+        ).fetchall()
+        by_id = {r["message_id"]: _deserialize_message(r) for r in rows}
+        return [by_id[mid] for mid in deduped]
+
+    # ------------------------------------------------------------------
+    # Runs
+    # ------------------------------------------------------------------
+
+    def create_run(
+        self,
+        name: str,
+        objective: str = "",
+        run_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        name_clean = _require_non_empty_str(name, "name")
+        if not isinstance(objective, str):
+            raise ValidationError("objective must be a string")
+        metadata_dict = _validate_dict(metadata, "metadata")
+        explicit_id = _require_non_empty_str(run_id, "run_id") if run_id is not None else None
+
+        now = utc_now_iso()
+        date_compact = utc_today_str().replace("-", "")
+        slug = _slugify(name_clean)
+
+        with self._connect(write=True) as conn:
+            if explicit_id is not None:
+                exists = conn.execute(
+                    "SELECT 1 FROM runs WHERE run_id = ?", (explicit_id,)
+                ).fetchone()
+                if exists is not None:
+                    raise ConflictError(f"Run already exists: {explicit_id}")
+                final_run_id = explicit_id
+            else:
+                final_run_id = ""
+                for _ in range(32):
+                    candidate = f"run-{date_compact}-{slug}-{secrets.token_hex(2)}"
+                    exists = conn.execute(
+                        "SELECT 1 FROM runs WHERE run_id = ?", (candidate,)
+                    ).fetchone()
+                    if exists is None:
+                        final_run_id = candidate
+                        break
+                if not final_run_id:
+                    final_run_id = f"run-{date_compact}-{slug}-{secrets.token_hex(4)}"
+
+            try:
+                conn.execute(
+                    "INSERT INTO runs "
+                    "(run_id, name, objective, status, metadata_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 'active', ?, ?, ?)",
+                    (
+                        final_run_id,
+                        name_clean,
+                        objective,
+                        json.dumps(metadata_dict, sort_keys=True),
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(f"Run already exists: {final_run_id}") from exc
+
+            row = self._get_run_row(conn, final_run_id)
+            return _deserialize_run(row)
+
+    def get_run(self, run_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            return _deserialize_run(self._get_run_row(conn, run_id))
+
+    def list_runs(self, status: str | None = None) -> list[dict[str, Any]]:
+        if status is not None:
+            _validate_enum(status, RUN_STATUSES, "run status")
+        with self._connect(write=False) as conn:
+            if status is not None:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE status = ? ORDER BY created_at DESC, rowid DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC"
+                ).fetchall()
+            return [_deserialize_run(r) for r in rows]
+
+    def show_run(self, run_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            run = _deserialize_run(self._get_run_row(conn, run_id))
+            task_rows = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ? ORDER BY created_at ASC, rowid ASC",
+                (run_id,),
+            ).fetchall()
+            tasks = [self._hydrate_task(conn, r) for r in task_rows]
+
+            task_counts: dict[str, int] = {s: 0 for s in TASK_STATUSES}
+            for t in tasks:
+                task_counts[t["status"]] = task_counts.get(t["status"], 0) + 1
+
+            open_gates = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM gates WHERE run_id = ? AND status = 'open'",
+                (run_id,),
+            ).fetchone()["cnt"]
+            active_workers = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM workers "
+                "WHERE run_id = ? AND status IN ('starting', 'running', 'stalled')",
+                (run_id,),
+            ).fetchone()["cnt"]
+            unacked_messages = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE run_id = ? AND acked_at IS NULL",
+                (run_id,),
+            ).fetchone()["cnt"]
+
+            run.update(
+                {
+                    "task_counts": task_counts,
+                    "open_gates": int(open_gates),
+                    "active_workers": int(active_workers),
+                    "unacked_messages": int(unacked_messages),
+                    "tasks": tasks,
+                }
+            )
+            return run
+
+    def stop_run(self, run_id: str) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            self._get_run_row(conn, run_id)
+            conn.execute(
+                "UPDATE runs SET status = 'stopped', updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            return _deserialize_run(self._get_run_row(conn, run_id))
+
+    # ------------------------------------------------------------------
+    # Tasks & DAG
+    # ------------------------------------------------------------------
+
+    def create_task(
+        self,
+        run_id: str,
+        slug: str,
+        brief_path: str,
+        *,
+        title: str | None = None,
+        task_dir: str | None = None,
+        result_file: str | None = None,
+        depends_on: list[str] | None = None,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        slug_clean = _require_non_empty_str(slug, "slug")
+        if not _SAFE_SLUG_RE.match(slug_clean):
+            raise ValidationError(
+                f"Task slug {slug_clean!r} must match [a-zA-Z0-9._-]+"
+            )
+        brief_clean = _require_non_empty_str(brief_path, "brief_path")
+        title_clean = slug_clean if title is None else _require_non_empty_str(title, "title")
+        resolved_task_dir = (
+            str(Path(brief_clean).parent)
+            if task_dir is None or not str(task_dir).strip()
+            else str(task_dir)
+        )
+        resolved_result_file = str(result_file) if result_file is not None else None
+        deps_raw = _validate_str_list(depends_on, "depends_on")
+        deps = list(dict.fromkeys(deps_raw))
+
+        final_task_id = (
+            f"{run_id}-{slug_clean}"
+            if task_id is None
+            else _require_non_empty_str(task_id, "task_id")
+        )
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            self._get_run_row(conn, run_id)
+
+            if conn.execute(
+                "SELECT 1 FROM tasks WHERE task_id = ?", (final_task_id,)
+            ).fetchone():
+                raise ConflictError(f"Task already exists: {final_task_id}")
+            if conn.execute(
+                "SELECT 1 FROM tasks WHERE run_id = ? AND slug = ?",
+                (run_id, slug_clean),
+            ).fetchone():
+                raise ConflictError(
+                    f"Task with slug {slug_clean!r} already exists in run {run_id!r}"
+                )
+
+            all_deps_completed = True
+            for dep_id in deps:
+                if dep_id == final_task_id:
+                    raise CycleError(
+                        f"Task {final_task_id!r} cannot depend on itself",
+                        details={"cycle": [final_task_id, final_task_id]},
+                    )
+                dep_row = conn.execute(
+                    "SELECT task_id, run_id, status FROM tasks WHERE task_id = ?",
+                    (dep_id,),
+                ).fetchone()
+                if dep_row is None:
+                    raise NotFoundError(f"Dependency task not found: {dep_id}")
+                if dep_row["run_id"] != run_id:
+                    raise ValidationError(
+                        f"Dependency task {dep_id!r} belongs to run {dep_row['run_id']!r}, "
+                        f"not {run_id!r}"
+                    )
+                if dep_row["status"] != "completed":
+                    all_deps_completed = False
+
+            initial_status = "ready" if (not deps or all_deps_completed) else "pending"
+
+            try:
+                conn.execute(
+                    "INSERT INTO tasks "
+                    "(task_id, run_id, slug, title, brief_path, task_dir, result_file, "
+                    "status, verification_status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, ?)",
+                    (
+                        final_task_id,
+                        run_id,
+                        slug_clean,
+                        title_clean,
+                        brief_clean,
+                        resolved_task_dir,
+                        resolved_result_file,
+                        initial_status,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(f"Task conflict for {final_task_id!r}") from exc
+
+            for dep_id in deps:
+                self._check_cycle_from(conn, final_task_id, dep_id)
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id) "
+                    "VALUES (?, ?)",
+                    (final_task_id, dep_id),
+                )
+
+            row = self._get_task_row(conn, final_task_id)
+            return self._hydrate_task(conn, row)
+
+    def add_dependency(self, task_id: str, depends_on_task_id: str) -> dict[str, Any]:
+        with self._connect(write=True) as conn:
+            task_row = self._get_task_row(conn, task_id)
+            dep_row = self._get_task_row(conn, depends_on_task_id)
+            if task_row["run_id"] != dep_row["run_id"]:
+                raise ValidationError(
+                    f"Tasks {task_id!r} and {depends_on_task_id!r} belong to different runs"
+                )
+            self._check_cycle_from(conn, task_id, depends_on_task_id)
+
+            conn.execute(
+                "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id) "
+                "VALUES (?, ?)",
+                (task_id, depends_on_task_id),
+            )
+            if task_row["status"] == "ready" and dep_row["status"] != "completed":
+                conn.execute(
+                    "UPDATE tasks SET status = 'pending', updated_at = ? WHERE task_id = ?",
+                    (utc_now_iso(), task_id),
+                )
+            return self._hydrate_task(conn, self._get_task_row(conn, task_id))
+
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            return self._hydrate_task(conn, self._get_task_row(conn, task_id))
+
+    def list_tasks(
+        self, run_id: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        if status is not None:
+            _validate_enum(status, TASK_STATUSES, "task status")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM tasks {where} ORDER BY created_at ASC, rowid ASC",
+                tuple(params),
+            ).fetchall()
+            return [self._hydrate_task(conn, r) for r in rows]
+
+    def ready_tasks(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        return self.list_tasks(run_id=run_id, status="ready")
+
+    def get_dag(self, run_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            self._get_run_row(conn, run_id)
+            task_rows = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ? ORDER BY created_at ASC, task_id ASC",
+                (run_id,),
+            ).fetchall()
+            nodes = [self._hydrate_task(conn, r) for r in task_rows]
+            node_ids = {n["task_id"] for n in nodes}
+
+            edge_rows = conn.execute(
+                "SELECT td.depends_on_task_id, td.task_id "
+                "FROM task_dependencies td "
+                "JOIN tasks t ON t.task_id = td.task_id "
+                "WHERE t.run_id = ? "
+                "ORDER BY td.depends_on_task_id ASC, td.task_id ASC",
+                (run_id,),
+            ).fetchall()
+            edges: list[dict[str, str]] = []
+            in_degree: dict[str, int] = {nid: 0 for nid in node_ids}
+            adjacency: dict[str, list[str]] = {nid: [] for nid in node_ids}
+
+            for er in edge_rows:
+                src = er["depends_on_task_id"]
+                dst = er["task_id"]
+                edges.append({"from": src, "to": dst})
+                if src in adjacency and dst in in_degree:
+                    adjacency[src].append(dst)
+                    in_degree[dst] += 1
+
+            heap: list[str] = [nid for nid, deg in in_degree.items() if deg == 0]
+            heapq.heapify(heap)
+            topo: list[str] = []
+            while heap:
+                curr = heapq.heappop(heap)
+                topo.append(curr)
+                for nxt in adjacency[curr]:
+                    in_degree[nxt] -= 1
+                    if in_degree[nxt] == 0:
+                        heapq.heappush(heap, nxt)
+
+            if len(topo) != len(nodes):
+                raise CycleError(f"Cycle detected in task DAG for run {run_id!r}")
+
+            return {
+                "run_id": run_id,
+                "nodes": nodes,
+                "edges": edges,
+                "topological_order": topo,
+            }
+
+    def recompute_readiness(self, run_id: str) -> list[str]:
+        with self._connect(write=True) as conn:
+            return self._recompute_readiness_conn(conn, run_id)
+
+    def verify_task(
+        self, task_id: str, status: str = "verified", notes: str = ""
+    ) -> dict[str, Any]:
+        _validate_enum(status, VERIFICATION_STATUSES, "verification status")
+        if not isinstance(notes, str):
+            raise ValidationError("notes must be a string")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            task_row = self._get_task_row(conn, task_id)
+            target_dispatch_id = task_row["current_dispatch_id"]
+            if target_dispatch_id is None:
+                latest_dispatch = conn.execute(
+                    "SELECT dispatch_id FROM dispatches "
+                    "WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if latest_dispatch is not None:
+                    target_dispatch_id = latest_dispatch["dispatch_id"]
+
+            receipt_row = None
+            if target_dispatch_id is not None:
+                receipt_row = conn.execute(
+                    "SELECT * FROM receipts WHERE dispatch_id = ?",
+                    (target_dispatch_id,),
+                ).fetchone()
+
+            if status == "verified" and receipt_row is None:
+                raise ValidationError("Cannot verify task without a completion receipt")
+
+            conn.execute(
+                "UPDATE tasks SET verification_status = ?, verification_notes = ?, "
+                "updated_at = ? WHERE task_id = ?",
+                (status, notes, now, task_id),
+            )
+            if receipt_row is not None:
+                verified_at = now if status in ("verified", "internal-only") else None
+                conn.execute(
+                    "UPDATE receipts SET verification_status = ?, verification_notes = ?, "
+                    "verified_at = ? WHERE receipt_id = ?",
+                    (status, notes, verified_at, receipt_row["receipt_id"]),
+                )
+
+            return self._hydrate_task(conn, self._get_task_row(conn, task_id))
+
+    # ------------------------------------------------------------------
+    # Dispatches
+    # ------------------------------------------------------------------
+
+    def create_dispatch(
+        self,
+        task_id: str,
+        *,
+        retry_of: str | None = None,
+        change_summary: str = "",
+        dispatch_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(change_summary, str):
+            raise ValidationError("change_summary must be a string")
+        explicit_id = (
+            _require_non_empty_str(dispatch_id, "dispatch_id")
+            if dispatch_id is not None
+            else None
+        )
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            task_row = self._get_task_row(conn, task_id)
+
+            if task_row["status"] == "completed":
+                raise ConflictError("Task is already completed")
+
+            open_gates = self._open_gate_ids(conn, task_id)
+            if open_gates or task_row["status"] == "blocked":
+                raise BlockedError(
+                    f"Task {task_id!r} is blocked by open gate(s)",
+                    details={"open_gate_ids": open_gates},
+                )
+
+            unmet = self._unmet_dependencies(conn, task_id)
+            if unmet or task_row["status"] == "pending":
+                raise BlockedError(
+                    f"Task {task_id!r} has unmet dependencies",
+                    details={"unmet_dependencies": unmet},
+                )
+
+            active_worker = conn.execute(
+                "SELECT worker_id, dispatch_id, status FROM workers "
+                "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if active_worker is not None:
+                raise ConflictError(
+                    f"Task {task_id!r} already has an active worker "
+                    f"({active_worker['worker_id']}, status={active_worker['status']})",
+                    details={"worker_id": active_worker["worker_id"]},
+                )
+
+            max_attempt_row = conn.execute(
+                "SELECT COALESCE(MAX(attempt), 0) AS max_attempt "
+                "FROM dispatches WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            attempt = int(max_attempt_row["max_attempt"]) + 1
+
+            resolved_retry_of: str | None
+            if retry_of is not None:
+                retry_clean = _require_non_empty_str(retry_of, "retry_of")
+                retry_row = conn.execute(
+                    "SELECT dispatch_id, task_id FROM dispatches WHERE dispatch_id = ?",
+                    (retry_clean,),
+                ).fetchone()
+                if retry_row is None or retry_row["task_id"] != task_id:
+                    raise ValidationError(
+                        f"retry_of dispatch {retry_clean!r} does not exist for task {task_id!r}"
+                    )
+                resolved_retry_of = retry_clean
+            else:
+                prior = conn.execute(
+                    "SELECT dispatch_id FROM dispatches "
+                    "WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                resolved_retry_of = prior["dispatch_id"] if prior is not None else None
+
+            if explicit_id is not None:
+                if conn.execute(
+                    "SELECT 1 FROM dispatches WHERE dispatch_id = ?", (explicit_id,)
+                ).fetchone():
+                    raise ConflictError(f"Dispatch already exists: {explicit_id}")
+                final_dispatch_id = explicit_id
+            else:
+                base_id = f"{utc_today_str()}-{task_row['slug']}-{attempt:02d}"
+                if not conn.execute(
+                    "SELECT 1 FROM dispatches WHERE dispatch_id = ?", (base_id,)
+                ).fetchone():
+                    final_dispatch_id = base_id
+                else:
+                    final_dispatch_id = ""
+                    for _ in range(32):
+                        candidate = f"{base_id}-{secrets.token_hex(2)}"
+                        if not conn.execute(
+                            "SELECT 1 FROM dispatches WHERE dispatch_id = ?", (candidate,)
+                        ).fetchone():
+                            final_dispatch_id = candidate
+                            break
+                    if not final_dispatch_id:
+                        final_dispatch_id = f"{base_id}-{secrets.token_hex(4)}"
+
+            try:
+                conn.execute(
+                    "INSERT INTO dispatches "
+                    "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+                    "task_dir, brief_path, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)",
+                    (
+                        final_dispatch_id,
+                        task_id,
+                        task_row["run_id"],
+                        attempt,
+                        resolved_retry_of,
+                        change_summary,
+                        task_row["task_dir"],
+                        task_row["brief_path"],
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(f"Dispatch already exists: {final_dispatch_id}") from exc
+
+            conn.execute(
+                "UPDATE tasks SET current_dispatch_id = ?, status = 'dispatched', "
+                "updated_at = ? WHERE task_id = ?",
+                (final_dispatch_id, now, task_id),
+            )
+            return self._hydrate_dispatch(
+                conn, self._get_dispatch_row(conn, final_dispatch_id)
+            )
+
+    def get_dispatch(self, dispatch_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            return self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
+
+    def list_dispatches(
+        self, run_id: str | None = None, task_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM dispatches {where} ORDER BY created_at ASC, attempt ASC, rowid ASC",
+                tuple(params),
+            ).fetchall()
+            return [self._hydrate_dispatch(conn, r) for r in rows]
+
+    def update_dispatch_status(
+        self,
+        dispatch_id: str,
+        status: str,
+        *,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+    ) -> dict[str, Any]:
+        _validate_enum(status, DISPATCH_STATUSES, "dispatch status")
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_dispatch_row(conn, dispatch_id)
+            new_started_at = (
+                started_at
+                if started_at is not None
+                else (now if status == "running" and row["started_at"] is None else row["started_at"])
+            )
+            new_ended_at = (
+                ended_at
+                if ended_at is not None
+                else (
+                    now
+                    if status in ("completed", "failed", "stopped", "unverified")
+                    and row["ended_at"] is None
+                    else row["ended_at"]
+                )
+            )
+            conn.execute(
+                "UPDATE dispatches SET status = ?, started_at = ?, ended_at = ? "
+                "WHERE dispatch_id = ?",
+                (status, new_started_at, new_ended_at, dispatch_id),
+            )
+            return self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
+
+    # ------------------------------------------------------------------
+    # Workers
+    # ------------------------------------------------------------------
+
+    def register_worker(
+        self,
+        dispatch_id: str,
+        *,
+        worker_id: str | None = None,
+        adapter: str,
+        host: str = "local",
+        workdir: str,
+        model: str | None = None,
+        effort: str | None = None,
+        permission_mode: str | None = None,
+        allowed_tools: list[str] | None = None,
+        disallowed_tools: list[str] | None = None,
+        skip_permissions: bool = False,
+        timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+        stall_timeout_sec: int = DEFAULT_STALL_TIMEOUT_SEC,
+        command: list[str],
+        log_file: str,
+        result_file: str | None = None,
+        pid: int | None = None,
+        pgid: int | None = None,
+        status: str = "starting",
+    ) -> dict[str, Any]:
+        _validate_enum(adapter, ADAPTER_NAMES, "adapter")
+        _validate_enum(status, WORKER_STATUSES, "worker status")
+        host_clean = _require_non_empty_str(host, "host")
+        workdir_clean = _require_non_empty_str(workdir, "workdir")
+        log_file_clean = _require_non_empty_str(log_file, "log_file")
+        cmd_list = _validate_str_list(command, "command", allow_empty_items=True)
+        if not cmd_list:
+            raise ValidationError("command must be a non-empty list of strings")
+        allowed_list = _validate_str_list(allowed_tools, "allowed_tools")
+        disallowed_list = _validate_str_list(disallowed_tools, "disallowed_tools")
+
+        if not isinstance(timeout_sec, int) or isinstance(timeout_sec, bool) or timeout_sec <= 0:
+            raise ValidationError("timeout_sec must be a positive integer")
+        if (
+            not isinstance(stall_timeout_sec, int)
+            or isinstance(stall_timeout_sec, bool)
+            or stall_timeout_sec <= 0
+        ):
+            raise ValidationError("stall_timeout_sec must be a positive integer")
+
+        final_worker_id = (
+            f"wrk-{dispatch_id}"
+            if worker_id is None
+            else _require_non_empty_str(worker_id, "worker_id")
+        )
+
+        now = utc_now_iso()
+        started_at = now if status == "running" else None
+        last_heartbeat_at = now if status == "running" else None
+
+        with self._connect(write=True) as conn:
+            dispatch_row = self._get_dispatch_row(conn, dispatch_id)
+
+            if conn.execute(
+                "SELECT 1 FROM workers WHERE worker_id = ? OR dispatch_id = ?",
+                (final_worker_id, dispatch_id),
+            ).fetchone():
+                raise ConflictError(
+                    f"Worker already registered for dispatch {dispatch_id!r} "
+                    f"or worker_id {final_worker_id!r}"
+                )
+
+            try:
+                conn.execute(
+                    "INSERT INTO workers "
+                    "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
+                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, "
+                    "pid, pgid, log_file, result_file, status, last_heartbeat_at, started_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        final_worker_id,
+                        dispatch_id,
+                        dispatch_row["task_id"],
+                        dispatch_row["run_id"],
+                        adapter,
+                        host_clean,
+                        workdir_clean,
+                        model,
+                        effort,
+                        permission_mode,
+                        json.dumps(allowed_list),
+                        json.dumps(disallowed_list),
+                        int(bool(skip_permissions)),
+                        timeout_sec,
+                        stall_timeout_sec,
+                        json.dumps(cmd_list),
+                        pid,
+                        pgid,
+                        log_file_clean,
+                        result_file,
+                        status,
+                        last_heartbeat_at,
+                        started_at,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(
+                    f"Worker already registered for dispatch {dispatch_id!r}"
+                ) from exc
+
+            if status == "running":
+                conn.execute(
+                    "UPDATE dispatches SET status = 'running', "
+                    "started_at = COALESCE(started_at, ?) WHERE dispatch_id = ?",
+                    (now, dispatch_id),
+                )
+                conn.execute(
+                    "UPDATE tasks SET status = 'running', updated_at = ? "
+                    "WHERE task_id = ? AND status IN ('dispatched', 'ready')",
+                    (now, dispatch_row["task_id"]),
+                )
+
+            return _deserialize_worker(self._get_worker_row(conn, final_worker_id))
+
+    def get_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            return _deserialize_worker(self._get_worker_row(conn, worker_or_dispatch_id))
+
+    def list_workers(
+        self, run_id: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        if status is not None:
+            _validate_enum(status, WORKER_STATUSES, "worker status")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM workers {where} ORDER BY rowid ASC",
+                tuple(params),
+            ).fetchall()
+            return [_deserialize_worker(r) for r in rows]
+
+    def update_worker(self, worker_id: str, **fields: Any) -> dict[str, Any]:
+        unknown = set(fields.keys()) - _ALLOWED_WORKER_UPDATE_FIELDS
+        if unknown:
+            raise ValidationError(
+                f"Unsupported worker update field(s): {', '.join(sorted(unknown))}"
+            )
+        if "status" in fields:
+            _validate_enum(fields["status"], WORKER_STATUSES, "worker status")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_worker_row(conn, worker_id)
+            actual_worker_id = row["worker_id"]
+
+            if not fields:
+                return _deserialize_worker(row)
+
+            updates: dict[str, Any] = dict(fields)
+            if "stalled_alerted" in updates:
+                updates["stalled_alerted"] = int(bool(updates["stalled_alerted"]))
+            if (
+                updates.get("status") == "running"
+                and "started_at" not in updates
+                and row["started_at"] is None
+            ):
+                updates["started_at"] = now
+
+            set_clause = ", ".join(f"{col} = ?" for col in updates)
+            params = list(updates.values()) + [actual_worker_id]
+            conn.execute(
+                f"UPDATE workers SET {set_clause} WHERE worker_id = ?",
+                tuple(params),
+            )
+
+            if updates.get("status") == "running":
+                conn.execute(
+                    "UPDATE dispatches SET status = 'running', "
+                    "started_at = COALESCE(started_at, ?) "
+                    "WHERE dispatch_id = ? AND status = 'created'",
+                    (now, row["dispatch_id"]),
+                )
+                conn.execute(
+                    "UPDATE tasks SET status = 'running', updated_at = ? "
+                    "WHERE task_id = ? AND status = 'dispatched'",
+                    (now, row["task_id"]),
+                )
+
+            return _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+
+    def release_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_worker_row(conn, worker_or_dispatch_id)
+            if row["status"] in _ACTIVE_WORKER_STATUSES:
+                raise ConflictError(
+                    f"Cannot release active worker {row['worker_id']!r} "
+                    f"(status={row['status']!r})"
+                )
+            conn.execute(
+                "UPDATE workers SET status = 'released', released_at = ?, "
+                "ended_at = COALESCE(ended_at, ?) WHERE worker_id = ?",
+                (now, now, row["worker_id"]),
+            )
+            return _deserialize_worker(self._get_worker_row(conn, row["worker_id"]))
+
+    # ------------------------------------------------------------------
+    # Messages & Inbox
+    # ------------------------------------------------------------------
+
+    def send_message(
+        self,
+        run_id: str,
+        kind: str,
+        *,
+        recipient: str = DEFAULT_COORDINATOR_RECIPIENT,
+        sender: str = DEFAULT_COORDINATOR_RECIPIENT,
+        task_id: str | None = None,
+        dispatch_id: str | None = None,
+        subject: str = "",
+        body: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._connect(write=True) as conn:
+            return self._send_message_conn(
+                conn,
+                run_id,
+                kind,
+                recipient=recipient,
+                sender=sender,
+                task_id=task_id,
+                dispatch_id=dispatch_id,
+                subject=subject,
+                body=body,
+                payload=payload,
+            )
+
+    def list_messages(
+        self,
+        run_id: str | None = None,
+        recipient: str | None = None,
+        kinds: list[str] | None = None,
+        unacked_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        validated_kinds: list[str] | None = None
+        if kinds is not None:
+            validated_kinds = [
+                _validate_enum(k, MESSAGE_KINDS, "message kind")
+                for k in _validate_str_list(kinds, "kinds")
+            ]
+            if not validated_kinds:
+                return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if recipient is not None:
+            clauses.append("recipient = ?")
+            params.append(recipient)
+        if validated_kinds is not None:
+            placeholders = ",".join("?" for _ in validated_kinds)
+            clauses.append(f"kind IN ({placeholders})")
+            params.extend(validated_kinds)
+        if unacked_only:
+            clauses.append("acked_at IS NULL")
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM messages {where} ORDER BY seq ASC",
+                tuple(params),
+            ).fetchall()
+            return [_deserialize_message(r) for r in rows]
+
+    def ack_messages(
+        self, message_ids: list[str], acked_by: str = DEFAULT_COORDINATOR_RECIPIENT
+    ) -> list[dict[str, Any]]:
+        with self._connect(write=True) as conn:
+            return self._ack_messages_conn(conn, message_ids, acked_by=acked_by)
+
+    def check_inbox(
+        self,
+        run_id: str | None = None,
+        recipient: str = DEFAULT_COORDINATOR_RECIPIENT,
+        types: list[str] | None = None,
+        ack_ids: list[str] | None = None,
+        include_heartbeats: bool = False,
+        auto_ack: bool = False,
+    ) -> dict[str, Any]:
+        recipient_clean = _require_non_empty_str(recipient, "recipient")
+        validated_types: list[str] | None = None
+        if types is not None:
+            validated_types = [
+                _validate_enum(t, MESSAGE_KINDS, "message kind")
+                for t in _validate_str_list(types, "types")
+            ]
+
+        needs_write = bool(ack_ids) or bool(auto_ack)
+        with self._connect(write=needs_write) as conn:
+            acked_list: list[dict[str, Any]] = []
+            if ack_ids:
+                acked_list = self._ack_messages_conn(
+                    conn, ack_ids, acked_by=recipient_clean
+                )
+
+            if validated_types is not None and not validated_types:
+                return {"acked": acked_list, "messages": []}
+
+            clauses = ["recipient = ?", "acked_at IS NULL"]
+            params: list[Any] = [recipient_clean]
+            if run_id is not None:
+                clauses.append("run_id = ?")
+                params.append(run_id)
+            if validated_types is not None:
+                placeholders = ",".join("?" for _ in validated_types)
+                clauses.append(f"kind IN ({placeholders})")
+                params.extend(validated_types)
+            elif not include_heartbeats:
+                clauses.append("kind != 'heartbeat'")
+
+            where = " AND ".join(clauses)
+            rows = conn.execute(
+                f"SELECT * FROM messages WHERE {where} ORDER BY seq ASC",
+                tuple(params),
+            ).fetchall()
+            messages = [_deserialize_message(r) for r in rows]
+
+            if auto_ack and messages:
+                msg_ids = [m["message_id"] for m in messages]
+                messages = self._ack_messages_conn(
+                    conn, msg_ids, acked_by=recipient_clean
+                )
+
+            return {"acked": acked_list, "messages": messages}
+
+    # ------------------------------------------------------------------
+    # Gates
+    # ------------------------------------------------------------------
+
+    def create_gate(
+        self,
+        task_id: str,
+        question: str,
+        *,
+        options: list[str] | None = None,
+        category: str = "direction",
+        gate_id: str | None = None,
+    ) -> dict[str, Any]:
+        question_clean = _require_non_empty_str(question, "question")
+        _validate_enum(category, GATE_CATEGORIES, "gate category")
+        options_list = _validate_str_list(options, "options")
+        explicit_id = (
+            _require_non_empty_str(gate_id, "gate_id") if gate_id is not None else None
+        )
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            task_row = self._get_task_row(conn, task_id)
+            if task_row["status"] == "completed":
+                raise ConflictError("Cannot create gate on a completed task")
+
+            if explicit_id is not None:
+                if conn.execute(
+                    "SELECT 1 FROM gates WHERE gate_id = ?", (explicit_id,)
+                ).fetchone():
+                    raise ConflictError(f"Gate already exists: {explicit_id}")
+                final_gate_id = explicit_id
+            else:
+                final_gate_id = ""
+                for _ in range(32):
+                    candidate = f"gate-{secrets.token_hex(4)}"
+                    if not conn.execute(
+                        "SELECT 1 FROM gates WHERE gate_id = ?", (candidate,)
+                    ).fetchone():
+                        final_gate_id = candidate
+                        break
+                if not final_gate_id:
+                    final_gate_id = f"gate-{secrets.token_hex(6)}"
+
+            try:
+                conn.execute(
+                    "INSERT INTO gates "
+                    "(gate_id, run_id, task_id, category, question, options_json, "
+                    "status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'open', ?)",
+                    (
+                        final_gate_id,
+                        task_row["run_id"],
+                        task_id,
+                        category,
+                        question_clean,
+                        json.dumps(options_list),
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(f"Gate already exists: {final_gate_id}") from exc
+
+            if task_row["status"] != "blocked":
+                conn.execute(
+                    "UPDATE tasks SET pre_block_status = ?, status = 'blocked', "
+                    "updated_at = ? WHERE task_id = ?",
+                    (task_row["status"], now, task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
+                    (now, task_id),
+                )
+
+            self._send_message_conn(
+                conn,
+                task_row["run_id"],
+                "escalation",
+                recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                sender=task_id,
+                task_id=task_id,
+                dispatch_id=task_row["current_dispatch_id"],
+                subject=f"Gate opened ({category}): {task_row['slug']}",
+                body=question_clean,
+                payload={
+                    "gate_id": final_gate_id,
+                    "category": category,
+                    "question": question_clean,
+                    "options": options_list,
+                },
+            )
+
+            return _deserialize_gate(self._get_gate_row(conn, final_gate_id))
+
+    def get_gate(self, gate_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            return _deserialize_gate(self._get_gate_row(conn, gate_id))
+
+    def list_gates(
+        self,
+        run_id: str | None = None,
+        task_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if status is not None:
+            _validate_enum(status, GATE_STATUSES, "gate status")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM gates {where} ORDER BY created_at ASC, rowid ASC",
+                tuple(params),
+            ).fetchall()
+            return [_deserialize_gate(r) for r in rows]
+
+    def resolve_gate(
+        self,
+        gate_id: str,
+        resolution: str,
+        *,
+        resolved_by: str = DEFAULT_COORDINATOR_RECIPIENT,
+        notes: str = "",
+        allow_custom: bool = False,
+    ) -> dict[str, Any]:
+        resolution_clean = _require_non_empty_str(resolution, "resolution")
+        resolved_by_clean = _require_non_empty_str(resolved_by, "resolved_by")
+        if not isinstance(notes, str):
+            raise ValidationError("notes must be a string")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            gate_row = self._get_gate_row(conn, gate_id)
+            if gate_row["status"] != "open":
+                raise ConflictError(f"Gate is already resolved: {gate_id}")
+
+            options = json.loads(gate_row["options_json"])
+            if options and not allow_custom and resolution_clean not in options:
+                raise ValidationError(
+                    f"Resolution {resolution_clean!r} is not in allowed options {options!r}",
+                    details={"options": options},
+                )
+
+            conn.execute(
+                "UPDATE gates SET status = 'resolved', resolution = ?, "
+                "resolved_by = ?, resolution_notes = ?, resolved_at = ? "
+                "WHERE gate_id = ?",
+                (resolution_clean, resolved_by_clean, notes, now, gate_id),
+            )
+
+            task_id = gate_row["task_id"]
+            task_row = self._get_task_row(conn, task_id)
+            remaining_open = self._open_gate_ids(conn, task_id)
+
+            if not remaining_open:
+                restore_running = False
+                if (
+                    task_row["pre_block_status"] == "running"
+                    and task_row["current_dispatch_id"] is not None
+                ):
+                    worker_row = conn.execute(
+                        "SELECT status FROM workers WHERE dispatch_id = ?",
+                        (task_row["current_dispatch_id"],),
+                    ).fetchone()
+                    if worker_row is not None and worker_row["status"] == "running":
+                        restore_running = True
+
+                if restore_running:
+                    new_task_status = "running"
+                elif not self._unmet_dependencies(conn, task_id):
+                    new_task_status = "ready"
+                else:
+                    new_task_status = "pending"
+
+                conn.execute(
+                    "UPDATE tasks SET status = ?, pre_block_status = NULL, "
+                    "updated_at = ? WHERE task_id = ?",
+                    (new_task_status, now, task_id),
+                )
+            else:
+                new_task_status = task_row["status"]
+
+            body = f"Resolution: {resolution_clean}"
+            if notes:
+                body = f"{body}\nNotes: {notes}"
+            self._send_message_conn(
+                conn,
+                gate_row["run_id"],
+                "info",
+                recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                sender=resolved_by_clean,
+                task_id=task_id,
+                dispatch_id=task_row["current_dispatch_id"],
+                subject=f"Gate resolved: {gate_id}",
+                body=body,
+                payload={
+                    "gate_id": gate_id,
+                    "resolution": resolution_clean,
+                    "resolved_by": resolved_by_clean,
+                    "notes": notes,
+                    "task_status": new_task_status,
+                },
+            )
+
+            updated_gate = _deserialize_gate(self._get_gate_row(conn, gate_id))
+            return {"gate": updated_gate, "task_status": new_task_status}
+
+    # ------------------------------------------------------------------
+    # Receipts
+    # ------------------------------------------------------------------
+
+    def record_receipt(
+        self,
+        dispatch_id: str,
+        outcome: str,
+        summary: str,
+        *,
+        files_changed: list[str] | None = None,
+        remaining_work: str = "",
+    ) -> dict[str, Any]:
+        _validate_enum(outcome, RECEIPT_OUTCOMES, "receipt outcome")
+        summary_clean = _require_non_empty_str(summary, "summary")
+        files_list = _validate_str_list(files_changed, "files_changed")
+        if not isinstance(remaining_work, str):
+            raise ValidationError("remaining_work must be a string")
+
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            dispatch_row = self._get_dispatch_row(conn, dispatch_id)
+            task_id = dispatch_row["task_id"]
+            run_id = dispatch_row["run_id"]
+            task_row = self._get_task_row(conn, task_id)
+
+            if dispatch_id != task_row["current_dispatch_id"]:
+                raise ConflictError("Stale dispatch cannot settle task")
+
+            if conn.execute(
+                "SELECT 1 FROM receipts WHERE dispatch_id = ?", (dispatch_id,)
+            ).fetchone():
+                raise ConflictError("Receipt already recorded for dispatch")
+
+            receipt_id = f"rcpt-{dispatch_id}"
+            try:
+                conn.execute(
+                    "INSERT INTO receipts "
+                    "(receipt_id, dispatch_id, task_id, run_id, outcome, summary, "
+                    "files_changed_json, remaining_work, verification_status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?)",
+                    (
+                        receipt_id,
+                        dispatch_id,
+                        task_id,
+                        run_id,
+                        outcome,
+                        summary_clean,
+                        json.dumps(files_list),
+                        remaining_work,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError("Receipt already recorded for dispatch") from exc
+
+            settled_status = "completed" if outcome == "succeeded" else "failed"
+            conn.execute(
+                "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?) "
+                "WHERE dispatch_id = ?",
+                (settled_status, now, dispatch_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = ?, pre_block_status = NULL, "
+                "verification_status = 'unverified', verification_notes = NULL, "
+                "updated_at = ? WHERE task_id = ?",
+                (settled_status, now, task_id),
+            )
+
+            worker_row = conn.execute(
+                "SELECT worker_id FROM workers WHERE dispatch_id = ?", (dispatch_id,)
+            ).fetchone()
+            sender = worker_row["worker_id"] if worker_row is not None else dispatch_id
+
+            msg = self._send_message_conn(
+                conn,
+                run_id,
+                "worker_done",
+                recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                sender=sender,
+                task_id=task_id,
+                dispatch_id=dispatch_id,
+                subject=f"Task {task_row['slug']} {outcome}",
+                body=summary_clean,
+                payload={
+                    "dispatch_id": dispatch_id,
+                    "task_id": task_id,
+                    "outcome": outcome,
+                    "summary": summary_clean,
+                    "files_changed": files_list,
+                    "remaining_work": remaining_work,
+                },
+            )
+
+            promoted = (
+                self._recompute_readiness_conn(conn, run_id)
+                if outcome == "succeeded"
+                else []
+            )
+            receipt = _deserialize_receipt(self._get_receipt_row(conn, dispatch_id))
+            return {
+                "receipt": receipt,
+                "unblocked_tasks": promoted,
+                "message": msg,
+            }
+
+    def get_receipt(self, dispatch_id: str) -> dict[str, Any]:
+        with self._connect(write=False) as conn:
+            return _deserialize_receipt(self._get_receipt_row(conn, dispatch_id))
+
+    def list_receipts(
+        self, run_id: str | None = None, task_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM receipts {where} ORDER BY created_at ASC, rowid ASC",
+                tuple(params),
+            ).fetchall()
+            return [_deserialize_receipt(r) for r in rows]
+
+    def verify_receipt(
+        self, dispatch_id: str, status: str = "verified", notes: str = ""
+    ) -> dict[str, Any]:
+        _validate_enum(status, VERIFICATION_STATUSES, "verification status")
+        if not isinstance(notes, str):
+            raise ValidationError("notes must be a string")
+
+        now = utc_now_iso()
+        verified_at = now if status in ("verified", "internal-only") else None
+        with self._connect(write=True) as conn:
+            receipt_row = self._get_receipt_row(conn, dispatch_id)
+            conn.execute(
+                "UPDATE receipts SET verification_status = ?, verification_notes = ?, "
+                "verified_at = ? WHERE receipt_id = ?",
+                (status, notes, verified_at, receipt_row["receipt_id"]),
+            )
+            conn.execute(
+                "UPDATE tasks SET verification_status = ?, verification_notes = ?, "
+                "updated_at = ? WHERE task_id = ? AND current_dispatch_id = ?",
+                (status, notes, now, receipt_row["task_id"], receipt_row["dispatch_id"]),
+            )
+            return _deserialize_receipt(
+                self._get_receipt_row(conn, receipt_row["dispatch_id"])
+            )
+
+    def has_receipt(self, dispatch_id: str) -> bool:
+        with self._connect(write=False) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM receipts WHERE dispatch_id = ? LIMIT 1",
+                (dispatch_id,),
+            ).fetchone()
+            return row is not None
+
+    def mark_task_failed_if_current(
+        self,
+        task_id: str,
+        dispatch_id: str,
+        *,
+        only_if_statuses: tuple[str, ...] | None = None,
+        respect_open_gates: bool = True,
+    ) -> bool:
+        """Atomically mark task 'failed' if dispatch_id is still current and task is unsettled."""
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT status, current_dispatch_id FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["current_dispatch_id"] != dispatch_id:
+                return False
+            if row["status"] == "completed":
+                return False
+            if only_if_statuses is not None and row["status"] not in only_if_statuses:
+                return False
+            if respect_open_gates and self._open_gate_ids(conn, task_id):
+                return False
+            conn.execute(
+                "UPDATE tasks SET status = 'failed', updated_at = ? WHERE task_id = ?",
+                (now, task_id),
+            )
+            return True
