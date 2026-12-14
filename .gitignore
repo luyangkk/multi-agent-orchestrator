@@ -1,0 +1,15 @@
+# MAO state directory (SQLite DB and runtime files)
+.mao/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test / local editor noise
+.pytest_cache/
+.DS_Store
