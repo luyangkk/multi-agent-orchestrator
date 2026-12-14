@@ -457,13 +457,24 @@ class WorkerManager:
                 )
 
         if wait:
-            while worker["status"] in ACTIVE_WORKER_STATUSES:
-                if supervisor_proc.poll() is not None:
+            # Wait for actual settlement, not supervisor-process exit: the
+            # supervisor detaches, so its launcher can exit while the worker
+            # is still running (observed on Ubuntu: --wait returned a
+            # still-running dispatch). Poll refresh until both the worker
+            # and the dispatch reach terminal states, bounded by the hard
+            # timeout plus a finalize grace period.
+            wait_deadline = time.monotonic() + timeout_sec + 30
+            while time.monotonic() < wait_deadline:
+                self.refresh_worker(worker["worker_id"])
+                worker = self.store.get_worker(worker["worker_id"])
+                dispatch = self.store.get_dispatch(real_dispatch_id)
+                if worker["status"] not in ACTIVE_WORKER_STATUSES and dispatch["status"] not in (
+                    "created",
+                    "dispatched",
+                    "running",
+                ):
                     break
                 time.sleep(_WAIT_POLL_INTERVAL_SEC)
-                worker = self.store.get_worker(worker["worker_id"])
-
-            self.refresh_worker(worker["worker_id"])
             worker = self.store.get_worker(worker["worker_id"])
             dispatch = self.store.get_dispatch(real_dispatch_id)
             return {
