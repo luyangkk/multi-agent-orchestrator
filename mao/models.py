@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+SCHEMA_VERSION = 2
+
 RUN_STATUSES = ("active", "stopped", "completed")
 TASK_STATUSES = (
     "pending",
@@ -22,6 +24,14 @@ DISPATCH_STATUSES = (
     "stopped",
     "stalled",
     "unverified",
+    "circuit_broken",
+)
+TERMINAL_DISPATCH_STATUSES = (
+    "completed",
+    "failed",
+    "stopped",
+    "unverified",
+    "circuit_broken",
 )
 WORKER_STATUSES = (
     "starting",
@@ -31,8 +41,19 @@ WORKER_STATUSES = (
     "timed_out",
     "stalled",
     "released",
+    "abandoned",
 )
+ACTIVE_WORKER_STATUSES = ("starting", "running", "stalled")
+TERMINAL_WORKER_STATUSES = (
+    "exited",
+    "stopped",
+    "timed_out",
+    "released",
+    "abandoned",
+)
+LIVENESS_VERDICTS = ("live", "exited", "unverifiable")
 MESSAGE_KINDS = ("worker_done", "escalation", "question", "heartbeat", "info")
+QUESTION_STATUSES = ("pending", "answered", "closed")
 GATE_STATUSES = ("open", "resolved")
 GATE_CATEGORIES = (
     "spending",
@@ -48,6 +69,7 @@ ADAPTER_NAMES = ("claude", "agy", "generic")
 
 DEFAULT_TIMEOUT_SEC = 1800
 DEFAULT_STALL_TIMEOUT_SEC = 300
+DEFAULT_CIRCUIT_BREAK_FAILURES = 3
 DEFAULT_COORDINATOR_RECIPIENT = "coordinator"
 
 

@@ -167,6 +167,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also stop all active workers belonging to this run.",
     )
 
+    p_run_complete = run_sub.add_parser("complete", parents=[common], help="Mark a run completed.")
+    p_run_complete.add_argument("run_id", help="Run ID.")
+    p_run_complete.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Complete even if unfinished tasks remain (active workers are still rejected).",
+    )
+
+    p_run_resume = run_sub.add_parser("resume", parents=[common], help="Resume a stopped run.")
+    p_run_resume.add_argument("run_id", help="Run ID.")
+
     # ---- task ----
     p_task = sub.add_parser("task", parents=[common], help="Manage tasks and DAG dependencies.")
     task_sub = p_task.add_subparsers(dest="action", required=True)
@@ -508,7 +520,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             wm.refresh_active_workers(run_id=args.run_id)
             info = store.show_run(args.run_id)
             summary = (
-                f"Run {info['run_id']} [{info['status']}] — {info['name']}\n"
+                f"Run {info['run_id']} [{info['status']}] ({info['convergence']}) — {info['name']}\n"
                 f"Objective: {info['objective'] or '(none)'}\n"
                 f"Tasks: {info['task_counts']} | Active workers: {info['active_workers']} | "
                 f"Open gates: {info['open_gates']} | Unacked msgs: {info['unacked_messages']}"
@@ -528,6 +540,15 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 as_json=as_json,
                 human_text=f"Stopped run {run['run_id']} (stopped {len(stopped_workers)} worker(s))",
             )
+            return 0
+        if action == "complete":
+            wm.refresh_active_workers(run_id=args.run_id)
+            run = store.complete_run(args.run_id, force=args.force)
+            _print_output(run, as_json=as_json, human_text=f"Completed run {run['run_id']}")
+            return 0
+        if action == "resume":
+            run = store.resume_run(args.run_id)
+            _print_output(run, as_json=as_json, human_text=f"Resumed run {run['run_id']} [{run['status']}]")
             return 0
 
     if group == "task":

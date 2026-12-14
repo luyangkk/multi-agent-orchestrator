@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import heapq
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -15,11 +16,14 @@ from mao.errors import (
     BlockedError,
     ConflictError,
     CycleError,
+    MaoError,
     NotFoundError,
     ValidationError,
 )
 from mao.models import (
+    ACTIVE_WORKER_STATUSES,
     ADAPTER_NAMES,
+    DEFAULT_CIRCUIT_BREAK_FAILURES,
     DEFAULT_COORDINATOR_RECIPIENT,
     DEFAULT_STALL_TIMEOUT_SEC,
     DEFAULT_TIMEOUT_SEC,
@@ -27,9 +31,13 @@ from mao.models import (
     GATE_CATEGORIES,
     GATE_STATUSES,
     MESSAGE_KINDS,
+    QUESTION_STATUSES,
     RECEIPT_OUTCOMES,
     RUN_STATUSES,
+    SCHEMA_VERSION,
     TASK_STATUSES,
+    TERMINAL_DISPATCH_STATUSES,
+    TERMINAL_WORKER_STATUSES,
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
     utc_now_iso,
@@ -39,13 +47,16 @@ from mao.models import (
 _SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
-_ACTIVE_WORKER_STATUSES = ("starting", "running", "stalled")
+_ACTIVE_WORKER_STATUSES = ACTIVE_WORKER_STATUSES
 _ALLOWED_WORKER_UPDATE_FIELDS = frozenset(
     {
         "pid",
         "pgid",
+        "supervisor_pid",
         "status",
         "exit_code",
+        "termination_reason",
+        "prompt_prefix",
         "stalled_alerted",
         "last_heartbeat_at",
         "last_log_size",
@@ -55,6 +66,125 @@ _ALLOWED_WORKER_UPDATE_FIELDS = frozenset(
         "released_at",
     }
 )
+
+_LEGAL_WORKER_TRANSITIONS: dict[str, frozenset[str]] = {
+    "starting": frozenset({"starting", "running", "exited", "stopped", "timed_out", "abandoned"}),
+    "running": frozenset({"running", "stalled", "exited", "stopped", "timed_out", "abandoned"}),
+    "stalled": frozenset({"stalled", "running", "exited", "stopped", "timed_out", "abandoned"}),
+    "exited": frozenset({"exited", "released"}),
+    "stopped": frozenset({"stopped", "released"}),
+    "timed_out": frozenset({"timed_out", "released"}),
+    "abandoned": frozenset({"abandoned", "released"}),
+    "released": frozenset({"released"}),
+}
+
+_LEGAL_DISPATCH_TRANSITIONS: dict[str, frozenset[str]] = {
+    "created": frozenset(
+        {"created", "running", "completed", "failed", "stopped", "unverified", "circuit_broken"}
+    ),
+    "running": frozenset(
+        {"running", "stalled", "completed", "failed", "stopped", "unverified", "circuit_broken"}
+    ),
+    "stalled": frozenset(
+        {"stalled", "running", "completed", "failed", "stopped", "unverified", "circuit_broken"}
+    ),
+    "completed": frozenset({"completed"}),
+    "failed": frozenset({"failed"}),
+    "stopped": frozenset({"stopped"}),
+    "unverified": frozenset({"unverified"}),
+    "circuit_broken": frozenset({"circuit_broken"}),
+}
+
+_DISPATCHES_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS dispatches (
+        dispatch_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        attempt INTEGER NOT NULL,
+        retry_of TEXT REFERENCES dispatches(dispatch_id),
+        change_summary TEXT NOT NULL DEFAULT '',
+        task_dir TEXT NOT NULL,
+        brief_path TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('created','running','completed','failed','stopped','stalled','unverified','circuit_broken')),
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        last_failure TEXT,
+        progress_note TEXT,
+        progress_updated_at TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        ended_at TEXT
+    )
+"""
+
+_WORKERS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS workers (
+        worker_id TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id),
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        adapter TEXT NOT NULL CHECK(adapter IN ('claude','agy','generic')),
+        host TEXT NOT NULL DEFAULT 'local',
+        workdir TEXT NOT NULL,
+        model TEXT,
+        effort TEXT,
+        permission_mode TEXT,
+        allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+        disallowed_tools_json TEXT NOT NULL DEFAULT '[]',
+        skip_permissions INTEGER NOT NULL DEFAULT 0,
+        timeout_sec INTEGER NOT NULL,
+        stall_timeout_sec INTEGER NOT NULL,
+        command_json TEXT NOT NULL,
+        prompt_prefix TEXT,
+        pid INTEGER,
+        pgid INTEGER,
+        supervisor_pid INTEGER,
+        log_file TEXT NOT NULL,
+        result_file TEXT,
+        status TEXT NOT NULL CHECK(status IN ('starting','running','exited','stopped','timed_out','stalled','released','abandoned')),
+        exit_code INTEGER,
+        termination_reason TEXT,
+        stalled_alerted INTEGER NOT NULL DEFAULT 0,
+        last_heartbeat_at TEXT,
+        last_log_size INTEGER NOT NULL DEFAULT 0,
+        last_result_size INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT,
+        ended_at TEXT,
+        released_at TEXT
+    )
+"""
+
+_QUESTIONS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS questions (
+        question_id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL UNIQUE REFERENCES messages(message_id),
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        task_id TEXT REFERENCES tasks(task_id),
+        dispatch_id TEXT REFERENCES dispatches(dispatch_id),
+        asker TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','answered','closed')),
+        answer_message_id TEXT REFERENCES messages(message_id),
+        answer_body TEXT,
+        answered_by TEXT,
+        created_at TEXT NOT NULL,
+        answered_at TEXT,
+        closed_at TEXT
+    )
+"""
+
+_MUTATION_RECEIPTS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS mutation_receipts (
+        request_id TEXT PRIMARY KEY,
+        method TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','completed')),
+        response_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+"""
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -94,55 +224,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (task_id, depends_on_task_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS dispatches (
-        dispatch_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(task_id),
-        run_id TEXT NOT NULL REFERENCES runs(run_id),
-        attempt INTEGER NOT NULL,
-        retry_of TEXT REFERENCES dispatches(dispatch_id),
-        change_summary TEXT NOT NULL DEFAULT '',
-        task_dir TEXT NOT NULL,
-        brief_path TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('created','running','completed','failed','stopped','stalled','unverified')),
-        created_at TEXT NOT NULL,
-        started_at TEXT,
-        ended_at TEXT
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS workers (
-        worker_id TEXT PRIMARY KEY,
-        dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id),
-        task_id TEXT NOT NULL REFERENCES tasks(task_id),
-        run_id TEXT NOT NULL REFERENCES runs(run_id),
-        adapter TEXT NOT NULL CHECK(adapter IN ('claude','agy','generic')),
-        host TEXT NOT NULL DEFAULT 'local',
-        workdir TEXT NOT NULL,
-        model TEXT,
-        effort TEXT,
-        permission_mode TEXT,
-        allowed_tools_json TEXT NOT NULL DEFAULT '[]',
-        disallowed_tools_json TEXT NOT NULL DEFAULT '[]',
-        skip_permissions INTEGER NOT NULL DEFAULT 0,
-        timeout_sec INTEGER NOT NULL,
-        stall_timeout_sec INTEGER NOT NULL,
-        command_json TEXT NOT NULL,
-        pid INTEGER,
-        pgid INTEGER,
-        log_file TEXT NOT NULL,
-        result_file TEXT,
-        status TEXT NOT NULL CHECK(status IN ('starting','running','exited','stopped','timed_out','stalled','released')),
-        exit_code INTEGER,
-        stalled_alerted INTEGER NOT NULL DEFAULT 0,
-        last_heartbeat_at TEXT,
-        last_log_size INTEGER NOT NULL DEFAULT 0,
-        last_result_size INTEGER NOT NULL DEFAULT 0,
-        started_at TEXT,
-        ended_at TEXT,
-        released_at TEXT
-    )
-    """,
+    _DISPATCHES_TABLE_SQL,
+    _WORKERS_TABLE_SQL,
     """
     CREATE TABLE IF NOT EXISTS messages (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -156,6 +239,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         subject TEXT NOT NULL DEFAULT '',
         body TEXT NOT NULL DEFAULT '',
         payload_json TEXT NOT NULL DEFAULT '{}',
+        thread_id TEXT,
+        reply_to TEXT,
         created_at TEXT NOT NULL,
         acked_at TEXT,
         acked_by TEXT
@@ -193,17 +278,36 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         verified_at TEXT
     )
     """,
+    _QUESTIONS_TABLE_SQL,
+    _MUTATION_RECEIPTS_TABLE_SQL,
     "CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on ON task_dependencies(depends_on_task_id)",
     "CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_dispatches_run ON dispatches(run_id)",
     "CREATE INDEX IF NOT EXISTS idx_workers_run_status ON workers(run_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(run_id, recipient, acked_at)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id)",
     "CREATE INDEX IF NOT EXISTS idx_gates_task_status ON gates(task_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_gates_run_status ON gates(run_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_receipts_task ON receipts(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_receipts_run ON receipts(run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_questions_run_status ON questions(run_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_questions_dispatch_status ON questions(dispatch_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_mutation_receipts_updated ON mutation_receipts(updated_at)",
 )
+
+
+def _harden_db_files(db_path: Path) -> None:
+    """Restrict SQLite database and WAL/SHM sidecar permissions to 0o600 on POSIX."""
+    if os.name == "nt":
+        return
+    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        try:
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
+        except OSError:
+            # Network filesystems may reject chmod; hardening must not prevent startup.
+            pass
 
 
 def _slugify(value: str, fallback: str = "run", max_len: int = 24) -> str:
@@ -268,6 +372,7 @@ def _deserialize_run(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _deserialize_worker(row: sqlite3.Row) -> dict[str, Any]:
+    keys = set(row.keys())
     return {
         "worker_id": row["worker_id"],
         "dispatch_id": row["dispatch_id"],
@@ -285,12 +390,15 @@ def _deserialize_worker(row: sqlite3.Row) -> dict[str, Any]:
         "timeout_sec": row["timeout_sec"],
         "stall_timeout_sec": row["stall_timeout_sec"],
         "command": json.loads(row["command_json"]),
+        "prompt_prefix": row["prompt_prefix"] if "prompt_prefix" in keys else None,
         "pid": row["pid"],
         "pgid": row["pgid"],
+        "supervisor_pid": row["supervisor_pid"] if "supervisor_pid" in keys else None,
         "log_file": row["log_file"],
         "result_file": row["result_file"],
         "status": row["status"],
         "exit_code": row["exit_code"],
+        "termination_reason": row["termination_reason"] if "termination_reason" in keys else None,
         "stalled_alerted": bool(row["stalled_alerted"]),
         "last_heartbeat_at": row["last_heartbeat_at"],
         "last_log_size": row["last_log_size"],
@@ -302,6 +410,7 @@ def _deserialize_worker(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _deserialize_message(row: sqlite3.Row) -> dict[str, Any]:
+    keys = set(row.keys())
     return {
         "seq": row["seq"],
         "message_id": row["message_id"],
@@ -314,6 +423,8 @@ def _deserialize_message(row: sqlite3.Row) -> dict[str, Any]:
         "subject": row["subject"],
         "body": row["body"],
         "payload": json.loads(row["payload_json"]),
+        "thread_id": row["thread_id"] if "thread_id" in keys else None,
+        "reply_to": row["reply_to"] if "reply_to" in keys else None,
         "created_at": row["created_at"],
         "acked_at": row["acked_at"],
         "acked_by": row["acked_by"],
@@ -363,21 +474,107 @@ class MaoStore:
         self.db_path = self.state_dir / "state.db"
         self._init_schema()
 
-    def _open_connection(self) -> sqlite3.Connection:
+    def _open_connection(self, *, foreign_keys: bool = True) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if foreign_keys else 'OFF'}")
         return conn
 
+    def _table_columns(self, conn: sqlite3.Connection, table: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(r["name"]) for r in rows}
+
+    def _table_exists(self, conn: sqlite3.Connection, table: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return row is not None
+
+    def _migrate_v0_to_v2(self, conn: sqlite3.Connection) -> None:
+        """Upgrade a pre-versioned (v0) mao database to schema v2 without data loss."""
+        if self._table_exists(conn, "dispatches"):
+            disp_cols = self._table_columns(conn, "dispatches")
+            if "failure_count" not in disp_cols:
+                conn.execute(
+                    _DISPATCHES_TABLE_SQL.replace(
+                        "CREATE TABLE IF NOT EXISTS dispatches",
+                        "CREATE TABLE dispatches_new",
+                    )
+                )
+                conn.execute(
+                    "INSERT INTO dispatches_new "
+                    "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+                    "task_dir, brief_path, status, created_at, started_at, ended_at) "
+                    "SELECT dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+                    "task_dir, brief_path, status, created_at, started_at, ended_at "
+                    "FROM dispatches"
+                )
+                conn.execute("DROP TABLE dispatches")
+                conn.execute("ALTER TABLE dispatches_new RENAME TO dispatches")
+
+        if self._table_exists(conn, "workers"):
+            wrk_cols = self._table_columns(conn, "workers")
+            if "supervisor_pid" not in wrk_cols:
+                conn.execute(
+                    _WORKERS_TABLE_SQL.replace(
+                        "CREATE TABLE IF NOT EXISTS workers",
+                        "CREATE TABLE workers_new",
+                    )
+                )
+                conn.execute(
+                    "INSERT INTO workers_new "
+                    "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
+                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, "
+                    "pid, pgid, log_file, result_file, status, exit_code, stalled_alerted, "
+                    "last_heartbeat_at, last_log_size, last_result_size, "
+                    "started_at, ended_at, released_at) "
+                    "SELECT worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
+                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, "
+                    "pid, pgid, log_file, result_file, status, exit_code, stalled_alerted, "
+                    "last_heartbeat_at, last_log_size, last_result_size, "
+                    "started_at, ended_at, released_at "
+                    "FROM workers"
+                )
+                conn.execute("DROP TABLE workers")
+                conn.execute("ALTER TABLE workers_new RENAME TO workers")
+
+        if self._table_exists(conn, "messages"):
+            msg_cols = self._table_columns(conn, "messages")
+            if "thread_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN thread_id TEXT")
+            if "reply_to" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
+
     def _init_schema(self) -> None:
-        conn = self._open_connection()
+        # Open with foreign_keys OFF so table rebuild migrations can swap referenced tables safely.
+        conn = self._open_connection(foreign_keys=False)
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("BEGIN IMMEDIATE")
             try:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if version > SCHEMA_VERSION:
+                    raise MaoError(
+                        f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+                    )
+                has_existing_tables = self._table_exists(conn, "runs")
+                if has_existing_tables and version < SCHEMA_VERSION:
+                    self._migrate_v0_to_v2(conn)
                 for stmt in _SCHEMA_STATEMENTS:
                     conn.execute(stmt)
+                if version < SCHEMA_VERSION:
+                    fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if fk_issues:
+                        raise MaoError(
+                            f"Foreign key violation after schema migration ({len(fk_issues)} row(s))"
+                        )
+                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
@@ -385,6 +582,7 @@ class MaoStore:
                 raise
         finally:
             conn.close()
+        _harden_db_files(self.db_path)
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -535,6 +733,7 @@ class MaoStore:
             "SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)
         ).fetchone()
 
+        keys = set(row.keys())
         return {
             "dispatch_id": dispatch_id,
             "task_id": row["task_id"],
@@ -545,6 +744,10 @@ class MaoStore:
             "task_dir": row["task_dir"],
             "brief_path": row["brief_path"],
             "status": row["status"],
+            "failure_count": int(row["failure_count"]) if "failure_count" in keys else 0,
+            "last_failure": row["last_failure"] if "last_failure" in keys else None,
+            "progress_note": row["progress_note"] if "progress_note" in keys else None,
+            "progress_updated_at": row["progress_updated_at"] if "progress_updated_at" in keys else None,
             "created_at": row["created_at"],
             "started_at": row["started_at"],
             "ended_at": row["ended_at"],
@@ -641,6 +844,8 @@ class MaoStore:
         subject: str = "",
         body: str = "",
         payload: dict[str, Any] | None = None,
+        thread_id: str | None = None,
+        reply_to: str | None = None,
     ) -> dict[str, Any]:
         self._get_run_row(conn, run_id)
         _validate_enum(kind, MESSAGE_KINDS, "message kind")
@@ -672,8 +877,8 @@ class MaoStore:
         cur = conn.execute(
             "INSERT INTO messages "
             "(message_id, run_id, task_id, dispatch_id, recipient, sender, kind, "
-            "subject, body, payload_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "subject, body, payload_json, thread_id, reply_to, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 temp_id,
                 run_id,
@@ -685,6 +890,8 @@ class MaoStore:
                 str(subject),
                 str(body),
                 json.dumps(payload_dict, sort_keys=True),
+                thread_id,
+                reply_to,
                 now,
             ),
         )
@@ -695,11 +902,12 @@ class MaoStore:
             (message_id, seq),
         )
 
+        # Late heartbeats for already-settled workers must not mutate liveness timestamps.
         if kind == "heartbeat" and dispatch_id is not None:
             conn.execute(
                 "UPDATE workers SET last_heartbeat_at = ?, stalled_alerted = 0, "
                 "status = CASE WHEN status = 'stalled' THEN 'running' ELSE status END "
-                "WHERE dispatch_id = ?",
+                "WHERE dispatch_id = ? AND status IN ('running', 'stalled')",
                 (now, dispatch_id),
             )
             conn.execute(
@@ -859,12 +1067,28 @@ class MaoStore:
                 (run_id,),
             ).fetchone()["cnt"]
 
+            total_tasks = len(tasks)
+            active_in_flight = (
+                task_counts["ready"] + task_counts["dispatched"] + task_counts["running"]
+            )
+            if total_tasks == 0:
+                convergence = "empty"
+            elif active_in_flight == 0 and task_counts["pending"] == 0 and task_counts["blocked"] == 0:
+                convergence = "all_done"
+            elif active_in_flight == 0 and (task_counts["blocked"] > 0 or task_counts["pending"] > 0):
+                convergence = "stuck_blocked"
+            else:
+                convergence = "active"
+            all_succeeded = total_tasks > 0 and task_counts["completed"] == total_tasks
+
             run.update(
                 {
                     "task_counts": task_counts,
                     "open_gates": int(open_gates),
                     "active_workers": int(active_workers),
                     "unacked_messages": int(unacked_messages),
+                    "convergence": convergence,
+                    "all_succeeded": all_succeeded,
                     "tasks": tasks,
                 }
             )
@@ -876,6 +1100,51 @@ class MaoStore:
             self._get_run_row(conn, run_id)
             conn.execute(
                 "UPDATE runs SET status = 'stopped', updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            return _deserialize_run(self._get_run_row(conn, run_id))
+
+    def complete_run(self, run_id: str, *, force: bool = False) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            self._get_run_row(conn, run_id)
+            active_workers = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM workers "
+                "WHERE run_id = ? AND status IN ('starting', 'running', 'stalled')",
+                (run_id,),
+            ).fetchone()["cnt"]
+            if active_workers > 0:
+                raise ConflictError(
+                    f"Cannot complete run {run_id!r} while {active_workers} active worker(s) exist; "
+                    "stop or settle them first.",
+                    details={"active_workers": int(active_workers)},
+                )
+            if not force:
+                unfinished = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM tasks "
+                    "WHERE run_id = ? AND status NOT IN ('completed', 'failed')",
+                    (run_id,),
+                ).fetchone()["cnt"]
+                if unfinished > 0:
+                    raise ConflictError(
+                        f"Cannot complete run {run_id!r} with {unfinished} unfinished task(s) "
+                        "(pass force=True to override).",
+                        details={"unfinished_tasks": int(unfinished)},
+                    )
+            conn.execute(
+                "UPDATE runs SET status = 'completed', updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            return _deserialize_run(self._get_run_row(conn, run_id))
+
+    def resume_run(self, run_id: str) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_run_row(conn, run_id)
+            if row["status"] == "completed":
+                raise ConflictError(f"Cannot resume completed run: {run_id}")
+            conn.execute(
+                "UPDATE runs SET status = 'active', updated_at = ? WHERE run_id = ?",
                 (now, run_id),
             )
             return _deserialize_run(self._get_run_row(conn, run_id))
@@ -920,7 +1189,12 @@ class MaoStore:
 
         now = utc_now_iso()
         with self._connect(write=True) as conn:
-            self._get_run_row(conn, run_id)
+            run_row = self._get_run_row(conn, run_id)
+            if run_row["status"] != "active":
+                raise ConflictError(
+                    f"Cannot create task in {run_row['status']} run {run_id!r}",
+                    details={"run_id": run_id, "run_status": run_row["status"]},
+                )
 
             if conn.execute(
                 "SELECT 1 FROM tasks WHERE task_id = ?", (final_task_id,)
@@ -997,6 +1271,11 @@ class MaoStore:
             if task_row["run_id"] != dep_row["run_id"]:
                 raise ValidationError(
                     f"Tasks {task_id!r} and {depends_on_task_id!r} belong to different runs"
+                )
+            if task_row["status"] in ("dispatched", "running", "completed"):
+                raise ConflictError(
+                    f"Cannot add dependency to task {task_id!r} in status {task_row['status']!r}",
+                    details={"task_id": task_id, "status": task_row["status"]},
                 )
             self._check_cycle_from(conn, task_id, depends_on_task_id)
 
@@ -1163,6 +1442,12 @@ class MaoStore:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
             task_row = self._get_task_row(conn, task_id)
+            run_row = self._get_run_row(conn, task_row["run_id"])
+            if run_row["status"] != "active":
+                raise ConflictError(
+                    f"Cannot dispatch task {task_id!r} in {run_row['status']} run {run_row['run_id']!r}",
+                    details={"run_id": run_row["run_id"], "run_status": run_row["status"]},
+                )
 
             if task_row["status"] == "completed":
                 raise ConflictError("Task is already completed")
@@ -1244,6 +1529,14 @@ class MaoStore:
                     if not final_dispatch_id:
                         final_dispatch_id = f"{base_id}-{secrets.token_hex(4)}"
 
+            # Retire any prior unstarted 'created' dispatch on this task when superseding it.
+            conn.execute(
+                "UPDATE dispatches SET status = 'stopped', ended_at = COALESCE(ended_at, ?), "
+                "progress_note = NULL, progress_updated_at = NULL "
+                "WHERE task_id = ? AND status = 'created'",
+                (now, task_id),
+            )
+
             try:
                 conn.execute(
                     "INSERT INTO dispatches "
@@ -1304,32 +1597,96 @@ class MaoStore:
         *,
         started_at: str | None = None,
         ended_at: str | None = None,
+        last_failure: str | None = None,
     ) -> dict[str, Any]:
         _validate_enum(status, DISPATCH_STATUSES, "dispatch status")
         now = utc_now_iso()
         with self._connect(write=True) as conn:
             row = self._get_dispatch_row(conn, dispatch_id)
+            current_status = row["status"]
+            allowed = _LEGAL_DISPATCH_TRANSITIONS.get(current_status, frozenset())
+            if status not in allowed:
+                raise ConflictError(
+                    f"Dispatch {dispatch_id!r} cannot transition from {current_status!r} to {status!r}",
+                    details={
+                        "dispatch_id": dispatch_id,
+                        "from_status": current_status,
+                        "to_status": status,
+                    },
+                )
             new_started_at = (
                 started_at
                 if started_at is not None
                 else (now if status == "running" and row["started_at"] is None else row["started_at"])
             )
+            is_terminal = status in TERMINAL_DISPATCH_STATUSES
             new_ended_at = (
                 ended_at
                 if ended_at is not None
-                else (
-                    now
-                    if status in ("completed", "failed", "stopped", "unverified")
-                    and row["ended_at"] is None
-                    else row["ended_at"]
+                else (now if is_terminal and row["ended_at"] is None else row["ended_at"])
+            )
+            new_last_failure = last_failure if last_failure is not None else row["last_failure"]
+            if is_terminal:
+                conn.execute(
+                    "UPDATE dispatches SET status = ?, started_at = ?, ended_at = ?, "
+                    "last_failure = ?, progress_note = NULL, progress_updated_at = NULL "
+                    "WHERE dispatch_id = ? AND status = ?",
+                    (
+                        status,
+                        new_started_at,
+                        new_ended_at,
+                        new_last_failure,
+                        dispatch_id,
+                        current_status,
+                    ),
                 )
-            )
-            conn.execute(
-                "UPDATE dispatches SET status = ?, started_at = ?, ended_at = ? "
-                "WHERE dispatch_id = ?",
-                (status, new_started_at, new_ended_at, dispatch_id),
-            )
+            else:
+                conn.execute(
+                    "UPDATE dispatches SET status = ?, started_at = ?, ended_at = ?, "
+                    "last_failure = ? WHERE dispatch_id = ? AND status = ?",
+                    (
+                        status,
+                        new_started_at,
+                        new_ended_at,
+                        new_last_failure,
+                        dispatch_id,
+                        current_status,
+                    ),
+                )
             return self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
+
+    def claim_dispatch_terminal(
+        self,
+        dispatch_id: str,
+        status: str,
+        *,
+        ended_at: str | None = None,
+        last_failure: str | None = None,
+        increment_failure: bool = False,
+        circuit_break_threshold: int = DEFAULT_CIRCUIT_BREAK_FAILURES,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically settle an unsettled dispatch; returns (claimed, dispatch)."""
+        _validate_enum(status, TERMINAL_DISPATCH_STATUSES, "terminal dispatch status")
+        now = ended_at or utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_dispatch_row(conn, dispatch_id)
+            if row["status"] in TERMINAL_DISPATCH_STATUSES:
+                return False, self._hydrate_dispatch(conn, row)
+            failure_count = int(row["failure_count"])
+            target_status = status
+            if increment_failure:
+                failure_count += 1
+                if failure_count >= circuit_break_threshold:
+                    target_status = "circuit_broken"
+            new_last_failure = last_failure if last_failure is not None else row["last_failure"]
+            cur = conn.execute(
+                "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
+                "failure_count = ?, last_failure = ?, progress_note = NULL, progress_updated_at = NULL "
+                "WHERE dispatch_id = ? AND status IN ('created', 'running', 'stalled')",
+                (target_status, now, failure_count, new_last_failure, dispatch_id),
+            )
+            claimed = cur.rowcount == 1
+            return claimed, self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
 
     # ------------------------------------------------------------------
     # Workers
@@ -1352,10 +1709,12 @@ class MaoStore:
         timeout_sec: int = DEFAULT_TIMEOUT_SEC,
         stall_timeout_sec: int = DEFAULT_STALL_TIMEOUT_SEC,
         command: list[str],
+        prompt_prefix: str | None = None,
         log_file: str,
         result_file: str | None = None,
         pid: int | None = None,
         pgid: int | None = None,
+        supervisor_pid: int | None = None,
         status: str = "starting",
     ) -> dict[str, Any]:
         _validate_enum(adapter, ADAPTER_NAMES, "adapter")
@@ -1405,9 +1764,9 @@ class MaoStore:
                     "INSERT INTO workers "
                     "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
                     "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
-                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, "
-                    "pid, pgid, log_file, result_file, status, last_heartbeat_at, started_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
+                    "pid, pgid, supervisor_pid, log_file, result_file, status, last_heartbeat_at, started_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         final_worker_id,
                         dispatch_id,
@@ -1425,8 +1784,10 @@ class MaoStore:
                         timeout_sec,
                         stall_timeout_sec,
                         json.dumps(cmd_list),
+                        prompt_prefix,
                         pid,
                         pgid,
+                        supervisor_pid,
                         log_file_clean,
                         result_file,
                         status,
@@ -1495,6 +1856,20 @@ class MaoStore:
             if not fields:
                 return _deserialize_worker(row)
 
+            current_status = row["status"]
+            if "status" in fields:
+                target_status = fields["status"]
+                allowed_targets = _LEGAL_WORKER_TRANSITIONS.get(current_status, frozenset())
+                if target_status not in allowed_targets:
+                    raise ConflictError(
+                        f"Worker {actual_worker_id!r} cannot transition from {current_status!r} to {target_status!r}",
+                        details={
+                            "worker_id": actual_worker_id,
+                            "from_status": current_status,
+                            "to_status": target_status,
+                        },
+                    )
+
             updates: dict[str, Any] = dict(fields)
             if "stalled_alerted" in updates:
                 updates["stalled_alerted"] = int(bool(updates["stalled_alerted"]))
@@ -1506,11 +1881,15 @@ class MaoStore:
                 updates["started_at"] = now
 
             set_clause = ", ".join(f"{col} = ?" for col in updates)
-            params = list(updates.values()) + [actual_worker_id]
-            conn.execute(
-                f"UPDATE workers SET {set_clause} WHERE worker_id = ?",
+            params = list(updates.values()) + [actual_worker_id, current_status]
+            cur = conn.execute(
+                f"UPDATE workers SET {set_clause} WHERE worker_id = ? AND status = ?",
                 tuple(params),
             )
+            if cur.rowcount != 1:
+                raise ConflictError(
+                    f"Worker {actual_worker_id!r} changed concurrently during update"
+                )
 
             if updates.get("status") == "running":
                 conn.execute(
@@ -1526,6 +1905,113 @@ class MaoStore:
                 )
 
             return _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+
+    def claim_worker_running(
+        self,
+        worker_id: str,
+        *,
+        pid: int,
+        pgid: int,
+        started_at: str | None = None,
+        last_log_size: int = 0,
+        last_result_size: int = 0,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically transition a 'starting' worker to 'running'; returns (claimed, worker)."""
+        now = started_at or utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_worker_row(conn, worker_id)
+            actual_worker_id = row["worker_id"]
+            if row["status"] != "starting":
+                return False, _deserialize_worker(row)
+            cur = conn.execute(
+                "UPDATE workers SET status = 'running', pid = ?, pgid = ?, "
+                "started_at = COALESCE(started_at, ?), last_heartbeat_at = ?, "
+                "last_log_size = ?, last_result_size = ? "
+                "WHERE worker_id = ? AND status = 'starting'",
+                (pid, pgid, now, now, last_log_size, last_result_size, actual_worker_id),
+            )
+            claimed = cur.rowcount == 1
+            if claimed:
+                conn.execute(
+                    "UPDATE dispatches SET status = 'running', "
+                    "started_at = COALESCE(started_at, ?) "
+                    "WHERE dispatch_id = ? AND status = 'created'",
+                    (now, row["dispatch_id"]),
+                )
+                conn.execute(
+                    "UPDATE tasks SET status = 'running', updated_at = ? "
+                    "WHERE task_id = ? AND status IN ('dispatched', 'ready')",
+                    (now, row["task_id"]),
+                )
+            return claimed, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+
+    def claim_worker_stall(self, worker_id: str) -> tuple[bool, dict[str, Any]]:
+        """Atomically mark a running worker stalled once; returns (newly_alerted, worker)."""
+        with self._connect(write=True) as conn:
+            row = self._get_worker_row(conn, worker_id)
+            actual_worker_id = row["worker_id"]
+            cur = conn.execute(
+                "UPDATE workers SET status = 'stalled', stalled_alerted = 1 "
+                "WHERE worker_id = ? AND status IN ('running', 'stalled') AND stalled_alerted = 0",
+                (actual_worker_id,),
+            )
+            claimed = cur.rowcount == 1
+            if claimed:
+                conn.execute(
+                    "UPDATE dispatches SET status = 'stalled' "
+                    "WHERE dispatch_id = ? AND status = 'running'",
+                    (row["dispatch_id"],),
+                )
+            return claimed, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+
+    def claim_worker_terminal(
+        self,
+        worker_or_dispatch_id: str,
+        status: str,
+        *,
+        exit_code: int | None = None,
+        ended_at: str | None = None,
+        termination_reason: str | None = None,
+        last_log_size: int | None = None,
+        last_result_size: int | None = None,
+        allowed_from: tuple[str, ...] = ACTIVE_WORKER_STATUSES,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically claim a terminal transition for a worker; returns (claimed, worker)."""
+        _validate_enum(status, TERMINAL_WORKER_STATUSES, "terminal worker status")
+        if not allowed_from:
+            raise ValidationError("allowed_from must be non-empty")
+        now = ended_at or utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_worker_row(conn, worker_or_dispatch_id)
+            actual_worker_id = row["worker_id"]
+            if row["status"] not in allowed_from:
+                return False, _deserialize_worker(row)
+
+            assignments = ["status = ?", "ended_at = COALESCE(ended_at, ?)"]
+            params: list[Any] = [status, now]
+            if exit_code is not None:
+                assignments.append("exit_code = ?")
+                params.append(exit_code)
+            if termination_reason is not None:
+                assignments.append("termination_reason = COALESCE(termination_reason, ?)")
+                params.append(termination_reason)
+            if last_log_size is not None:
+                assignments.append("last_log_size = ?")
+                params.append(last_log_size)
+            if last_result_size is not None:
+                assignments.append("last_result_size = ?")
+                params.append(last_result_size)
+
+            placeholders = ",".join("?" for _ in allowed_from)
+            params.append(actual_worker_id)
+            params.extend(allowed_from)
+            cur = conn.execute(
+                f"UPDATE workers SET {', '.join(assignments)} "
+                f"WHERE worker_id = ? AND status IN ({placeholders})",
+                tuple(params),
+            )
+            claimed = cur.rowcount == 1
+            return claimed, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
 
     def release_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
         now = utc_now_iso()
@@ -1838,7 +2324,7 @@ class MaoStore:
             task_row = self._get_task_row(conn, task_id)
             remaining_open = self._open_gate_ids(conn, task_id)
 
-            if not remaining_open:
+            if not remaining_open and task_row["status"] == "blocked":
                 restore_running = False
                 if (
                     task_row["pre_block_status"] == "running"
@@ -1949,7 +2435,8 @@ class MaoStore:
 
             settled_status = "completed" if outcome == "succeeded" else "failed"
             conn.execute(
-                "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?) "
+                "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
+                "progress_note = NULL, progress_updated_at = NULL "
                 "WHERE dispatch_id = ?",
                 (settled_status, now, dispatch_id),
             )

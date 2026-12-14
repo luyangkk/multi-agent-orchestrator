@@ -17,6 +17,7 @@ from mao.errors import ConflictError, MaoError
 from mao.models import (
     DEFAULT_COORDINATOR_RECIPIENT,
     RECEIPT_OUTCOMES,
+    TERMINAL_WORKER_STATUSES,
     utc_now_iso,
 )
 
@@ -25,18 +26,31 @@ _TERMINATE_GRACE_SEC = 2.0
 
 
 def is_pid_alive(pid: int | None) -> bool:
-    """Return True if a POSIX process with the given PID currently exists."""
+    """Return True if a live (non-zombie) POSIX process with the given PID currently exists."""
     if pid is None or pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+
+    # On Linux/procfs, a dead unreaped child (zombie 'Z') still answers kill(pid, 0).
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        if stat_path.is_file():
+            content = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = content.rfind(")")
+            if rparen != -1:
+                fields = content[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+    except OSError:
+        pass
+    return True
 
 
 def _safe_getpgid(pid: int) -> int:
@@ -334,6 +348,13 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     signal.signal(signal.SIGTERM, _handle_stop_signal)
     signal.signal(signal.SIGINT, _handle_stop_signal)
 
+    def _local_result_size() -> int:
+        return _stat_size(result_file) if host == "local" else 0
+
+    initial_worker = store.get_worker(worker_id)
+    if initial_worker["status"] != "starting":
+        return 0
+
     with open(log_path, "ab") as log_fh:
         try:
             proc = subprocess.Popen(
@@ -349,55 +370,78 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             _write_log_line(log_fh, f"[mao supervisor] failed to start worker: {exc}\n")
             now = utc_now_iso()
             rc = 127 if isinstance(exc, FileNotFoundError) else 126
-            store.update_worker(
+            claimed, _ = store.claim_worker_terminal(
                 worker_id,
-                status="exited",
+                "exited",
                 exit_code=rc,
-                started_at=now,
                 ended_at=now,
-                last_heartbeat_at=now,
+                termination_reason="spawn_failed",
                 last_log_size=_stat_size(log_file),
-                last_result_size=_stat_size(result_file),
+                last_result_size=_local_result_size(),
+                allowed_from=("starting",),
             )
-            store.update_dispatch_status(dispatch_id, "failed", ended_at=now)
-            mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
-            store.send_message(
-                run_id,
-                "escalation",
-                recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                sender=worker_id,
-                task_id=task_id,
-                dispatch_id=dispatch_id,
-                subject="Worker failed to start",
-                body=(
-                    f"Worker {worker_id} (dispatch {dispatch_id}) failed to spawn: {exc}. "
-                    f"Log: {log_file}"
-                ),
-                payload={
-                    "worker_id": worker_id,
-                    "dispatch_id": dispatch_id,
-                    "error": str(exc),
-                    "log_file": log_file,
-                },
-            )
+            if claimed:
+                store.claim_dispatch_terminal(
+                    dispatch_id,
+                    "failed",
+                    ended_at=now,
+                    last_failure=f"Worker failed to spawn: {exc}",
+                )
+                mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
+                store.send_message(
+                    run_id,
+                    "escalation",
+                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                    sender=worker_id,
+                    task_id=task_id,
+                    dispatch_id=dispatch_id,
+                    subject="Worker failed to start",
+                    body=(
+                        f"Worker {worker_id} (dispatch {dispatch_id}) failed to spawn: {exc}. "
+                        f"Log: {log_file}"
+                    ),
+                    payload={
+                        "worker_id": worker_id,
+                        "dispatch_id": dispatch_id,
+                        "error": str(exc),
+                        "log_file": log_file,
+                    },
+                )
             return 1
 
         child_pid = proc.pid
         child_pgid = _safe_getpgid(child_pid)
         start_now = utc_now_iso()
-        store.update_worker(
+        claimed_run, _ = store.claim_worker_running(
             worker_id,
-            status="running",
             pid=child_pid,
             pgid=child_pgid,
             started_at=start_now,
-            last_heartbeat_at=start_now,
             last_log_size=_stat_size(log_file),
-            last_result_size=_stat_size(result_file),
+            last_result_size=_local_result_size(),
         )
+        if not claimed_run:
+            # Worker was stopped or abandoned concurrently while spawning; terminate child immediately.
+            _write_log_line(
+                log_fh,
+                "[mao supervisor] worker was stopped/settled before start completed; terminating child.\n",
+            )
+            rc = terminate_process_group(
+                child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
+            )
+            current_after = store.get_worker(worker_id)
+            meta_updates: dict[str, Any] = {
+                "last_log_size": _stat_size(log_file),
+                "last_result_size": _local_result_size(),
+            }
+            if current_after["exit_code"] is None and rc is not None:
+                meta_updates["exit_code"] = rc
+            store.update_worker(worker_id, **meta_updates)
+            return 0
 
         deadline = time.monotonic() + max(1, timeout_sec)
         timed_out = False
+        claimed_timeout = False
         stopped_by_signal = False
 
         while True:
@@ -423,10 +467,15 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     log_fh,
                     f"[mao supervisor] hard timeout ({timeout_sec}s) exceeded; terminating worker.\n",
                 )
-                # Claim the terminal status before killing the child: once the
-                # pid is dead, a concurrent refresh_worker would otherwise race
-                # this worker into "exited" before we record "timed_out".
-                store.update_worker(worker_id, status="timed_out")
+                # Atomically claim 'timed_out' before killing the child so a concurrent
+                # refresh_worker cannot race it into 'exited', and a prior 'stopped' wins cleanly.
+                claimed_timeout, _ = store.claim_worker_terminal(
+                    worker_id,
+                    "timed_out",
+                    ended_at=utc_now_iso(),
+                    termination_reason="timeout",
+                    allowed_from=("running", "stalled"),
+                )
                 rc = terminate_process_group(
                     child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
                 )
@@ -436,11 +485,57 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
 
     end_now = utc_now_iso()
     final_log_size = _stat_size(log_file)
-    final_result_size = _stat_size(result_file)
+    final_result_size = _local_result_size()
+
+    if timed_out:
+        if claimed_timeout:
+            store.update_worker(
+                worker_id,
+                exit_code=rc,
+                last_log_size=final_log_size,
+                last_result_size=final_result_size,
+            )
+            store.claim_dispatch_terminal(
+                dispatch_id,
+                "failed",
+                ended_at=end_now,
+                last_failure=f"Worker exceeded timeout of {timeout_sec}s",
+            )
+            mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
+            store.send_message(
+                run_id,
+                "escalation",
+                recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                sender=worker_id,
+                task_id=task_id,
+                dispatch_id=dispatch_id,
+                subject="Worker timed out",
+                body=(
+                    f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
+                    f"{timeout_sec}s (exit_code={rc}). Log: {log_file}"
+                ),
+                payload={
+                    "worker_id": worker_id,
+                    "dispatch_id": dispatch_id,
+                    "timeout_sec": timeout_sec,
+                    "exit_code": rc,
+                    "log_file": log_file,
+                },
+            )
+        else:
+            current_worker = store.get_worker(worker_id)
+            updates: dict[str, Any] = {
+                "last_log_size": final_log_size,
+                "last_result_size": final_result_size,
+            }
+            if current_worker["exit_code"] is None and rc is not None:
+                updates["exit_code"] = rc
+            store.update_worker(worker_id, **updates)
+        return 0
 
     current_worker = store.get_worker(worker_id)
-    if current_worker["status"] == "stopped":
-        updates: dict[str, Any] = {
+    if current_worker["status"] in TERMINAL_WORKER_STATUSES:
+        updates = {
             "last_log_size": final_log_size,
             "last_result_size": final_result_size,
         }
@@ -450,57 +545,29 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         return 0
 
     if stopped_by_signal:
-        store.update_worker(
+        claimed_stop, _ = store.claim_worker_terminal(
             worker_id,
-            status="stopped",
+            "stopped",
             exit_code=rc,
             ended_at=end_now,
+            termination_reason="stopped_by_signal",
             last_log_size=final_log_size,
             last_result_size=final_result_size,
         )
-        disp = store.get_dispatch(dispatch_id)
-        if disp["status"] not in ("completed", "failed", "stopped", "unverified"):
-            store.update_dispatch_status(dispatch_id, "stopped", ended_at=end_now)
-        mark_task_failed_if_current(
-            store,
-            task_id=task_id,
-            dispatch_id=dispatch_id,
-            only_if_statuses=("running", "dispatched"),
-            respect_open_gates=True,
-        )
-        return 0
-
-    if timed_out:
-        store.update_worker(
-            worker_id,
-            status="timed_out",
-            exit_code=rc,
-            ended_at=end_now,
-            last_log_size=final_log_size,
-            last_result_size=final_result_size,
-        )
-        store.update_dispatch_status(dispatch_id, "failed", ended_at=end_now)
-        mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
-        store.send_message(
-            run_id,
-            "escalation",
-            recipient=DEFAULT_COORDINATOR_RECIPIENT,
-            sender=worker_id,
-            task_id=task_id,
-            dispatch_id=dispatch_id,
-            subject="Worker timed out",
-            body=(
-                f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
-                f"{timeout_sec}s (exit_code={rc}). Log: {log_file}"
-            ),
-            payload={
-                "worker_id": worker_id,
-                "dispatch_id": dispatch_id,
-                "timeout_sec": timeout_sec,
-                "exit_code": rc,
-                "log_file": log_file,
-            },
-        )
+        if claimed_stop:
+            store.claim_dispatch_terminal(
+                dispatch_id,
+                "stopped",
+                ended_at=end_now,
+                last_failure="Stopped by signal",
+            )
+            mark_task_failed_if_current(
+                store,
+                task_id=task_id,
+                dispatch_id=dispatch_id,
+                only_if_statuses=("running", "dispatched"),
+                respect_open_gates=True,
+            )
         return 0
 
     # Normal child exit before timeout: verify or auto-ingest completion receipt (local host).
@@ -513,17 +580,23 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         receipt_file=receipt_file if host == "local" else None,
     )
 
-    store.update_worker(
+    claimed_exit, _ = store.claim_worker_terminal(
         worker_id,
-        status="exited",
+        "exited",
         exit_code=rc,
         ended_at=end_now,
+        termination_reason="normal_exit",
         last_log_size=final_log_size,
         last_result_size=final_result_size,
     )
 
-    if not has_rcpt:
-        store.update_dispatch_status(dispatch_id, "unverified", ended_at=end_now)
+    if claimed_exit and not has_rcpt:
+        store.claim_dispatch_terminal(
+            dispatch_id,
+            "unverified",
+            ended_at=end_now,
+            last_failure=f"Exited (code {rc}) without completion receipt",
+        )
         mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
         store.send_message(
             run_id,
