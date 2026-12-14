@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 from mao._supervisor import (
     ingest_receipt_file_if_present,
@@ -41,6 +41,36 @@ _STOP_GRACE_SEC = 2.0
 
 
 _DEFAULT_READ_MAX_BYTES = 65536
+
+
+def _utf8_expected_len(lead_byte: int) -> int:
+    if lead_byte < 0x80:
+        return 1
+    if 0xC2 <= lead_byte <= 0xDF:
+        return 2
+    if 0xE0 <= lead_byte <= 0xEF:
+        return 3
+    if 0xF0 <= lead_byte <= 0xF4:
+        return 4
+    return 1
+
+
+def _trim_incomplete_utf8_tail(raw: bytes) -> bytes:
+    """Drop a trailing incomplete multi-byte UTF-8 sequence (1-3 bytes) at a chunk boundary."""
+    n = len(raw)
+    if n == 0:
+        return raw
+    idx = n - 1
+    checked = 0
+    while idx >= 0 and checked < 3 and (raw[idx] & 0xC0) == 0x80:
+        idx -= 1
+        checked += 1
+    if idx < 0 or (raw[idx] & 0xC0) == 0x80:
+        return raw
+    expected = _utf8_expected_len(raw[idx])
+    if expected > 1 and (n - idx) < expected:
+        return raw[:idx]
+    return raw
 
 
 def compute_worker_liveness(
@@ -145,6 +175,13 @@ class WorkerManager:
 
     def __init__(self, store: MaoStore) -> None:
         self.store = store
+        self._spawned_supervisors: dict[str, subprocess.Popen[bytes]] = {}
+
+    def _reap_finished_supervisors(self) -> None:
+        """Poll any supervisor Popen handles launched by this manager to prevent macOS zombies."""
+        for wid, proc in list(self._spawned_supervisors.items()):
+            if proc.poll() is not None:
+                self._spawned_supervisors.pop(wid, None)
 
     def start_worker(
         self,
@@ -173,6 +210,7 @@ class WorkerManager:
         prompt_prefix: str | None = None,
         wait: bool = False,
         dry_run: bool = False,
+        on_worker_registered: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Validate safety rules, create a dispatch, and launch a supervised headless worker."""
         if not isinstance(timeout_sec, int) or isinstance(timeout_sec, bool) or timeout_sec <= 0:
@@ -309,6 +347,8 @@ class WorkerManager:
             result_file=effective_result_file,
             status="starting",
         )
+        if on_worker_registered is not None:
+            on_worker_registered(worker, dispatch, spec.to_dict())
 
         specs_dir = Path(self.store.state_dir) / "specs"
         spec_path = specs_dir / f"{worker['worker_id']}.json"
@@ -397,6 +437,7 @@ class WorkerManager:
                 )
             raise
 
+        self._spawned_supervisors[worker["worker_id"]] = supervisor_proc
         worker = self.store.update_worker(
             worker["worker_id"], supervisor_pid=supervisor_proc.pid
         )
@@ -456,33 +497,14 @@ class WorkerManager:
                     },
                 )
 
+        self._reap_finished_supervisors()
+
         if wait:
-            # Wait for actual settlement, not supervisor-process exit: the
-            # supervisor detaches, so its launcher can exit while the worker
-            # is still running (observed on Ubuntu: --wait returned a
-            # still-running dispatch). Poll refresh until both the worker
-            # and the dispatch reach terminal states, bounded by the hard
-            # timeout plus a finalize grace period.
-            wait_deadline = time.monotonic() + timeout_sec + 30
-            while time.monotonic() < wait_deadline:
-                self.refresh_worker(worker["worker_id"])
-                worker = self.store.get_worker(worker["worker_id"])
-                dispatch = self.store.get_dispatch(real_dispatch_id)
-                if worker["status"] not in ACTIVE_WORKER_STATUSES and dispatch["status"] not in (
-                    "created",
-                    "dispatched",
-                    "running",
-                ):
-                    break
-                time.sleep(_WAIT_POLL_INTERVAL_SEC)
-            worker = self.store.get_worker(worker["worker_id"])
-            dispatch = self.store.get_dispatch(real_dispatch_id)
-            return {
-                "dispatch": dispatch,
-                "worker": worker,
-                "launch_spec": spec.to_dict(),
-                "receipt": dispatch.get("receipt"),
-            }
+            return self.wait_worker(
+                worker["worker_id"],
+                timeout_sec=timeout_sec,
+                launch_spec=spec.to_dict(),
+            )
 
         worker = self.store.get_worker(worker["worker_id"])
         dispatch = self.store.get_dispatch(real_dispatch_id)
@@ -492,8 +514,50 @@ class WorkerManager:
             "launch_spec": spec.to_dict(),
         }
 
+    def wait_worker(
+        self,
+        worker_or_dispatch_id: str,
+        *,
+        timeout_sec: int | None = None,
+        launch_spec: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Poll refresh until both worker and dispatch reach terminal states."""
+        self._reap_finished_supervisors()
+        worker = self.store.get_worker(worker_or_dispatch_id)
+        worker_id = worker["worker_id"]
+        dispatch_id = worker["dispatch_id"]
+        effective_timeout = int(timeout_sec if timeout_sec is not None else worker["timeout_sec"])
+
+        # Wait for actual settlement, not supervisor-process exit: the supervisor
+        # detaches, so its launcher can exit while the worker is still running.
+        # Poll refresh until both worker and dispatch are terminal, bounded by
+        # the hard timeout plus a finalize grace period.
+        wait_deadline = time.monotonic() + max(1, effective_timeout) + 30
+        while time.monotonic() < wait_deadline:
+            self.refresh_worker(worker_id)
+            worker = self.store.get_worker(worker_id)
+            dispatch = self.store.get_dispatch(dispatch_id)
+            if (
+                worker["status"] not in ACTIVE_WORKER_STATUSES
+                and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
+            ):
+                break
+            time.sleep(_WAIT_POLL_INTERVAL_SEC)
+
+        worker = self.store.get_worker(worker_id)
+        dispatch = self.store.get_dispatch(dispatch_id)
+        result: dict[str, Any] = {
+            "dispatch": dispatch,
+            "worker": worker,
+            "receipt": dispatch.get("receipt"),
+        }
+        if launch_spec is not None:
+            result["launch_spec"] = launch_spec
+        return result
+
     def refresh_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
         """Inspect PID/supervisor liveness, crash/timeout recovery, passive heartbeats, and stalls."""
+        self._reap_finished_supervisors()
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
@@ -594,21 +658,9 @@ class WorkerManager:
                 and not pid_alive
                 and (worker.get("supervisor_pid") is None or not sup_alive)
             ):
-                disp = self.store.get_dispatch(dispatch_id)
-                receipt_file = (
-                    str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
-                    if is_local
-                    else None
-                )
-                has_rcpt = ingest_receipt_file_if_present(
-                    self.store,
-                    worker_id=worker_id,
-                    dispatch_id=dispatch_id,
-                    task_id=worker["task_id"],
-                    run_id=worker["run_id"],
-                    receipt_file=receipt_file,
-                )
                 now = utc_now_iso()
+                # Claim 'exited' FIRST so concurrent refresh_worker calls cannot double-ingest
+                # receipts or emit duplicate invalid-receipt / unverified escalations.
                 claimed, worker = self.store.claim_worker_terminal(
                     worker_id,
                     "exited",
@@ -618,43 +670,58 @@ class WorkerManager:
                     last_result_size=result_size_db,
                     allowed_from=("running", "stalled"),
                 )
-                if claimed and not has_rcpt:
-                    _, disp_after = self.store.claim_dispatch_terminal(
-                        dispatch_id,
-                        "unverified",
-                        ended_at=now,
-                        last_failure="Worker process exited without completion receipt",
-                        increment_failure=True,
+                if claimed:
+                    disp = self.store.get_dispatch(dispatch_id)
+                    receipt_file = (
+                        str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
+                        if is_local
+                        else None
                     )
-                    mark_task_failed_if_current(
-                        self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
-                    )
-                    cb_note = (
-                        f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
-                        if disp_after["status"] == "circuit_broken"
-                        else ""
-                    )
-                    self.store.send_message(
-                        worker["run_id"],
-                        "escalation",
-                        recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                        sender=worker_id,
-                        task_id=worker["task_id"],
+                    has_rcpt = ingest_receipt_file_if_present(
+                        self.store,
+                        worker_id=worker_id,
                         dispatch_id=dispatch_id,
-                        subject="Worker exited without completion receipt (unverified)",
-                        body=(
-                            f"Worker {worker_id} (dispatch {dispatch_id}) is no longer alive "
-                            f"and exited without recording a completion receipt. Dispatch marked "
-                            f"{disp_after['status']} and task marked failed.{cb_note} Log: {worker['log_file']}"
-                        ),
-                        payload={
-                            "worker_id": worker_id,
-                            "dispatch_id": dispatch_id,
-                            "log_file": worker["log_file"],
-                            "failure_count": disp_after["failure_count"],
-                            "circuit_broken": disp_after["status"] == "circuit_broken",
-                        },
+                        task_id=worker["task_id"],
+                        run_id=worker["run_id"],
+                        receipt_file=receipt_file,
                     )
+                    if not has_rcpt:
+                        _, disp_after = self.store.claim_dispatch_terminal(
+                            dispatch_id,
+                            "unverified",
+                            ended_at=now,
+                            last_failure="Worker process exited without completion receipt",
+                            increment_failure=True,
+                        )
+                        mark_task_failed_if_current(
+                            self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
+                        )
+                        cb_note = (
+                            f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                            if disp_after["status"] == "circuit_broken"
+                            else ""
+                        )
+                        self.store.send_message(
+                            worker["run_id"],
+                            "escalation",
+                            recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                            sender=worker_id,
+                            task_id=worker["task_id"],
+                            dispatch_id=dispatch_id,
+                            subject="Worker exited without completion receipt (unverified)",
+                            body=(
+                                f"Worker {worker_id} (dispatch {dispatch_id}) is no longer alive "
+                                f"and exited without recording a completion receipt. Dispatch marked "
+                                f"{disp_after['status']} and task marked failed.{cb_note} Log: {worker['log_file']}"
+                            ),
+                            payload={
+                                "worker_id": worker_id,
+                                "dispatch_id": dispatch_id,
+                                "log_file": worker["log_file"],
+                                "failure_count": disp_after["failure_count"],
+                                "circuit_broken": disp_after["status"] == "circuit_broken",
+                            },
+                        )
 
         # Orphaned child past hard timeout (supervisor died while child kept running).
         elif (
@@ -773,7 +840,9 @@ class WorkerManager:
                     if worker["status"] == "stalled":
                         updates["status"] = "running"
                 try:
-                    worker = self.store.update_worker(worker_id, **updates)
+                    worker = self.store.update_worker(
+                        worker_id, allowed_from=("running", "stalled"), **updates
+                    )
                     if updates.get("status") == "running":
                         disp = self.store.get_dispatch(dispatch_id)
                         if disp["status"] == "stalled":
@@ -823,6 +892,7 @@ class WorkerManager:
                         try:
                             worker = self.store.update_worker(
                                 worker_id,
+                                allowed_from=("running", "stalled"),
                                 status="running",
                                 stalled_alerted=0,
                             )
@@ -833,6 +903,8 @@ class WorkerManager:
                             worker = self.store.get_worker(worker_id)
 
         has_receipt = self.store.has_receipt(dispatch_id)
+        self._reap_finished_supervisors()
+        pid_alive = is_pid_alive(worker.get("pid"))
         sup_alive_final = is_pid_alive(worker.get("supervisor_pid"))
         liveness = compute_worker_liveness(
             worker, pid_alive=pid_alive, sup_alive=sup_alive_final
@@ -897,6 +969,14 @@ class WorkerManager:
                     with open(log_path, "rb") as fh:
                         fh.seek(start_cursor)
                         raw = fh.read(max_bytes)
+                        if raw and start_cursor + len(raw) < byte_size:
+                            trimmed = _trim_incomplete_utf8_tail(raw)
+                            if trimmed:
+                                raw = trimmed
+                            else:
+                                expected = _utf8_expected_len(raw[0])
+                                if expected > len(raw):
+                                    raw += fh.read(expected - len(raw))
                     next_cursor = start_cursor + len(raw)
                     truncated = next_cursor < byte_size
                     log_tail = raw.decode("utf-8", errors="replace")
@@ -942,6 +1022,7 @@ class WorkerManager:
         reason: str = "Stopped by coordinator",
     ) -> dict[str, Any]:
         """Stop an active worker process group cleanly without clobbering already-settled state."""
+        self._reap_finished_supervisors()
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
@@ -1028,6 +1109,7 @@ class WorkerManager:
         reason: str = "Abandoned by coordinator",
     ) -> dict[str, Any]:
         """Fence and settle an active worker without killing its OS process."""
+        self._reap_finished_supervisors()
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]

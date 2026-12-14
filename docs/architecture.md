@@ -46,7 +46,7 @@ Worker Supervisor (local Python process)
 
 | Orca Concept | MAO Equivalent | Deliberate Differences & Why |
 | :--- | :--- | :--- |
-| **Run** | `runs` table (`mao run create\|list\|show\|stop\|complete\|resume`), statuses `active`, `stopped`, `completed` | Lightweight SQLite session record with scheduling guards (stopped/completed runs reject new tasks/dispatches) and DAG convergence reporting (`empty` \| `active` \| `blocked` \| `all_done`) without requiring a background service. |
+| **Run** | `runs` table (`mao run create\|list\|show\|stop\|complete\|resume`), statuses `active`, `stopped`, `completed` | Lightweight SQLite session record with scheduling guards (stopped/completed runs reject new tasks/dispatches) and DAG convergence reporting (`empty` \| `active` \| `stuck_blocked` \| `all_done`) without requiring a background service. |
 | **Task + DAG** | `tasks` + `task_dependencies` tables (`mao task create\|add-dep\|list\|show\|ready\|dag\|verify\|reopen\|note`), statuses `pending` → `ready` → `dispatched` → `running` → `completed` \| `failed` \| `blocked` | Explicitly binds each task to a written `brief_path` (`TASK.md`), a fresh `task_dir`, and an optional named `result_file`, with `verification_status` (`unverified` \| `verified` \| `internal-only`). Enforces cycle rejection (`CycleError`), blocks adding deps to active/completed tasks, and supports explicit `task reopen` (demoting unstarted `ready` dependents when reopening a completed task). |
 | **Dispatch, `retry-of` & Circuit Breaker** | `dispatches` table (`mao dispatch create\|list\|show\|note`), ID `<YYYY-MM-DD>-<slug>-<attempt:02d>`, `retry_of`, `failure_count`, `progress_note` | Retries reuse `task_dir` and partial `result_file` while recording `change_summary`. Three consecutive infrastructure/start/timeout/unverified failures along a retry chain trip `circuit_broken` (blocking further retries until explicit `task reopen`), while explicit worker `outcome=failed` receipts do **not** advance the breaker. |
 | **Worker (`start`/`read`/`stop`/`abandon`/`release`, liveness)** | `workers` table (`mao worker start\|list\|status\|read\|stop\|abandon\|release`), adapters `claude` \| `agy` \| `generic`, `host` (`local` or SSH alias), `--prompt-prefix` | Headless subprocesses launched via a tracked detached supervisor (`supervisor_pid`) and optional non-interactive SSH wrapper. Separates `stop` (confirmed kill), `abandon` (fencing without killing; supervisor detaches even on timeout), and `release` (refused while process is live), projecting 3-state `liveness` (`live` \| `exited` \| `unverifiable`) and conditional `next_action`. Supports cursor-based incremental `worker read --cursor --max-bytes`. |
@@ -66,7 +66,7 @@ Worker Supervisor (local Python process)
 A **Run** is a named orchestration session (`active`, `stopped`, `completed`). All tasks, dispatches, workers, messages, gates, questions, and receipts belong to a run.
 - Stopping a run (`mao run stop [--stop-workers]`) marks the session `stopped`; completing it (`mao run complete [--force]`) requires all tasks to be settled with no active workers/open gates unless `--force` is given; `mao run resume` returns a `stopped` run to `active`.
 - **Scheduling guards**: `create_task`, `create_dispatch`, and `reopen_task` require `run["status"] == "active"` and raise `ConflictError` on `stopped` or `completed` runs.
-- **Convergence**: `mao run show` reports `convergence` (`empty`, `active`, `blocked`, or `all_done`) and `all_succeeded`.
+- **Convergence**: `mao run show` reports `convergence` (`empty`, `active`, `stuck_blocked`, or `all_done`) and `all_succeeded`.
 
 ### 3.2 Task & DAG Readiness
 
@@ -165,14 +165,14 @@ A **Completion Receipt** is the standardized `worker_done` contract:
   1. Automatic ingestion on local worker exit from `<task_dir>/<dispatch_id>.receipt.json` (or manual trigger via `mao receipt ingest --dispatch <id> --file <path>`).
   2. Explicit coordinator/worker recording via `mao receipt record` (supporting `--summary-file`, `--request-id`, `$MAO_DISPATCH_ID` fallback, and `--write-file`).
 - **Enforcement**:
-  - Recording/ingesting a receipt emits a `worker_done` message to `coordinator`, clears passive `progress_note`, closes pending questions on that dispatch, and — if the dispatch is still the task's active dispatch — transitions the dispatch/task (`succeeded` → `completed`, `failed` → `failed`) and unlocks downstream DAG dependents when `completed`.
+  - Recording/ingesting a receipt emits a `worker_done` message to `coordinator`, clears passive `progress_note`, closes pending questions on that dispatch, and — if the dispatch is still the task's active, non-fenced dispatch (active or `unverified`, never `abandoned`/`stopped`/`timed_out`/`failed`/`circuit_broken`) — transitions the dispatch/task (`succeeded` → `completed`, `failed` → `failed`) and unlocks downstream DAG dependents when `completed`.
   - **No receipt = unverified**: If a worker process exits without a valid receipt file or recorded receipt, `mao` marks the dispatch `unverified` (or `circuit_broken` on the 3rd consecutive failure), marks the active task `failed`, and emits an `escalation` message.
   - `mao receipt verify <dispatch_id> [--status verified|internal-only|unverified]` and `mao task verify <task_id> [--status verified|internal-only|unverified]` record coordinator sign-off; `mao` refuses to mark a task `verified` unless a completion receipt exists.
 
 ### 3.8 Mutation Idempotency (`--request-id`)
 
 Key mutating CLI commands (`run create`, `task create`, `dispatch create`, `worker start`, `gate create`, `msg send`, `msg ask`, `receipt record`) accept `--request-id <id>`:
-- Stores `(request_id, method, payload_hash, state, response_json)` in `mutation_receipts`.
+- Stores `(request_id, method, payload_hash, state, response_json)` in `mutation_receipts`. Pure SQLite mutations commit atomically with their completed receipt in a single transaction; `worker start` checkpoints worker registration and completes the receipt immediately after spawn (before `--wait`), so interrupting `--wait` or retrying over SSH replays safely without launching duplicate workers.
 - Repeating a completed request with the exact same method and input payload returns the stored JSON result with `"replayed": true` without creating duplicate runs, tasks, dispatches, workers, or messages.
 - Reusing a `request_id` with a different method or payload raises `ConflictError` (`reason: "request_mismatch"`, exit code `5`).
 - Inspectable via `mao request show <request_id>` and `mao request list [--limit N]`.

@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -364,6 +366,155 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         self.assertFalse(eof_page["truncated"])
         self.assertEqual(eof_page["next_cursor"], len(log_text.encode("utf-8")))
 
+    def test_cursor_based_worker_read_utf8_multibyte_lossless_pagination(self) -> None:
+        task_dir, brief = self._brief("utf8-logs")
+        task = self.store.create_task(self.run["run_id"], "utf8-logs", str(brief), task_dir=str(task_dir))
+        disp = self.store.create_dispatch(task["task_id"])
+        log_file = task_dir / "utf8.log"
+        log_text = "Alpha — 中文测试 🚀🔥 Beta — 结束\n"
+        log_file.write_text(log_text, encoding="utf-8")
+        wrk = self.store.register_worker(
+            disp["dispatch_id"],
+            adapter="generic",
+            workdir=str(task_dir),
+            command=["/bin/true"],
+            log_file=str(log_file),
+            status="exited",
+        )
+
+        # Both normal chunk size (7) and tiny sub-codepoint chunk size (2) stay lossless
+        for chunk_bytes in (7, 2):
+            with self.subTest(max_bytes=chunk_bytes):
+                collected = ""
+                cursor = 0
+                steps = 0
+                while True:
+                    page = self.wm.read_worker(wrk["worker_id"], cursor=cursor, max_bytes=chunk_bytes)
+                    self.assertNotIn("\ufffd", page["log_tail"])
+                    collected += page["log_tail"]
+                    self.assertGreater(page["next_cursor"], cursor)
+                    cursor = page["next_cursor"]
+                    steps += 1
+                    self.assertLess(steps, 100)
+                    if not page["truncated"]:
+                        break
+                self.assertEqual(collected, log_text)
+                self.assertEqual(cursor, len(log_text.encode("utf-8")))
+
+        # Invalid binary bytes still make forward progress without looping
+        bin_log = task_dir / "bin.log"
+        bin_log.write_bytes(b"\xff\xfe\x80\x80ok")
+        t2_dir, b2 = self._brief("bin-logs")
+        t2 = self.store.create_task(self.run["run_id"], "bin-logs", str(b2), task_dir=str(t2_dir))
+        d2 = self.store.create_dispatch(t2["task_id"])
+        w2 = self.store.register_worker(
+            d2["dispatch_id"],
+            adapter="generic",
+            workdir=str(t2_dir),
+            command=["/bin/true"],
+            log_file=str(bin_log),
+            status="exited",
+        )
+        cur = 0
+        out_str = ""
+        while True:
+            pg = self.wm.read_worker(w2["worker_id"], cursor=cur, max_bytes=2)
+            self.assertGreater(pg["next_cursor"], cur)
+            cur = pg["next_cursor"]
+            out_str += pg["log_tail"]
+            if not pg["truncated"]:
+                break
+        self.assertTrue(out_str.endswith("ok"))
+
+    def test_question_auto_closed_on_retired_created_dispatch_and_rejected_on_settled_dispatch(
+        self,
+    ) -> None:
+        task_dir, brief = self._brief("q-retire")
+        task = self.store.create_task(self.run["run_id"], "q-retire", str(brief), task_dir=str(task_dir))
+
+        # 1. Reopening a task retires its 'created' dispatch AND closes pending questions on it
+        d1 = self.store.create_dispatch(task["task_id"])
+        q1 = self.store.ask_question(
+            self.run["run_id"], "Question before reopen?", dispatch_id=d1["dispatch_id"]
+        )["question"]
+        self.store.reopen_task(task["task_id"], notes="Retire created dispatch")
+        self.assertEqual(self.store.get_dispatch(d1["dispatch_id"])["status"], "stopped")
+        self.assertEqual(self.store.get_question(q1["question_id"])["status"], "closed")
+
+        # 2. Superseding a 'created' dispatch with a newer dispatch also closes pending questions
+        d2 = self.store.create_dispatch(task["task_id"])
+        q2 = self.store.ask_question(
+            self.run["run_id"], "Question before supersede?", dispatch_id=d2["dispatch_id"]
+        )["question"]
+        d3 = self.store.create_dispatch(task["task_id"], retry_of=d2["dispatch_id"])
+        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["status"], "stopped")
+        self.assertEqual(self.store.get_question(q2["question_id"])["status"], "closed")
+
+        # 3. Settling d3 then attempting to ask a question on settled dispatch raises ConflictError
+        self.store.record_receipt(d3["dispatch_id"], "succeeded", "Done")
+        with self.assertRaises(ConflictError):
+            self.store.ask_question(
+                self.run["run_id"], "Late question?", dispatch_id=d3["dispatch_id"]
+            )
+
+    def test_dead_pending_mutation_receipt_reclaim_and_worker_checkpoint_recovery(self) -> None:
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        dead_pid = dead_proc.pid
+
+        # 1. Dead owner with no checkpointed worker -> reclaimed cleanly on retry
+        payload = {"name": "Reclaimed"}
+        phash = self.store._hash_mutation_payload(payload)
+        conn = sqlite3.connect(str(self.state_dir / "state.db"))
+        conn.execute(
+            "INSERT INTO mutation_receipts (request_id, method, payload_hash, state, response_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'pending', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            ("req-dead-empty", "run.create", phash, json.dumps({"_owner_pid": dead_pid})),
+        )
+        conn.commit()
+        conn.close()
+
+        # Public view hides internal _owner_pid metadata while pending
+        self.assertIsNone(self.store.get_mutation_receipt("req-dead-empty")["response"])
+        state, cached = self.store.begin_mutation_receipt("req-dead-empty", "run.create", payload)
+        self.assertEqual(state, "started")
+        self.assertIsNone(cached)
+        self.store.discard_mutation_receipt("req-dead-empty")
+
+        # 2. Dead owner AFTER worker checkpoint -> recovers existing worker without spawning duplicate
+        task_dir, brief = self._brief("rec-wrk")
+        task = self.store.create_task(self.run["run_id"], "rec-wrk", str(brief), task_dir=str(task_dir))
+        disp = self.store.create_dispatch(task["task_id"])
+        wrk = self.store.register_worker(
+            disp["dispatch_id"],
+            adapter="generic",
+            workdir=str(task_dir),
+            command=["/bin/true"],
+            log_file=str(task_dir / "rec.log"),
+            status="exited",
+        )
+        w_payload = {"task_id": task["task_id"], "adapter": "generic"}
+        w_hash = self.store._hash_mutation_payload(w_payload)
+        conn = sqlite3.connect(str(self.state_dir / "state.db"))
+        conn.execute(
+            "INSERT INTO mutation_receipts (request_id, method, payload_hash, state, response_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'pending', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            (
+                "req-dead-wrk",
+                "worker.start",
+                w_hash,
+                json.dumps({"_owner_pid": dead_pid, "_worker_id": wrk["worker_id"], "_launch_spec": {"adapter": "generic"}}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        rec_state, rec_res = self.store.begin_mutation_receipt("req-dead-wrk", "worker.start", w_payload)
+        self.assertEqual(rec_state, "completed")
+        assert rec_res is not None
+        self.assertEqual(rec_res["worker"]["worker_id"], wrk["worker_id"])
+        self.assertEqual(self.store.get_mutation_receipt("req-dead-wrk")["state"], "completed")
+
 
 class TestOrcaSemanticsCLI(unittest.TestCase):
     """CLI end-to-end tests for --request-id, Q&A, file inputs, --limit, and env fallbacks."""
@@ -712,6 +863,203 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         _, rel_ok, _, _ = self._run_mao("worker", "release", wid)
         assert rel_ok is not None
         self.assertEqual(rel_ok["status"], "released")
+
+    def test_worker_start_wait_request_id_survives_sigint_and_replays_without_duplicate(self) -> None:
+        _, run, _, _ = self._run_mao("run", "create", "--name", "Wait CtrlC Run")
+        assert run is not None
+        run_id = run["run_id"]
+        task_dir = self.tasks_dir / "wait-ctrlc"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        brief = task_dir / "TASK.md"
+        brief.write_text("# Wait Ctrl-C\n", encoding="utf-8")
+        _, task, _, _ = self._run_mao(
+            "task", "create", "--run", run_id, "--slug", "wait-ctrlc",
+            "--brief", str(brief), "--task-dir", str(task_dir),
+        )
+        assert task is not None
+
+        slow_ok = self.tmp_dir / "slow_ok.sh"
+        slow_ok.write_text(
+            "#!/bin/sh\n"
+            "sleep 2.0\n"
+            "printf '{\"dispatch_id\":\"%s\",\"outcome\":\"succeeded\",\"summary\":\"Finished after SIGINT\",\"files_changed\":[],\"remaining_work\":\"\"}\\n' \"$MAO_DISPATCH_ID\" > \"$MAO_RECEIPT_FILE\"\n",
+            encoding="utf-8",
+        )
+        slow_ok.chmod(slow_ok.stat().st_mode | stat.S_IXUSR)
+
+        env = os.environ.copy()
+        for k in list(env):
+            if k.startswith("MAO_"):
+                del env[k]
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-m", "mao", "--json", "--state-dir", str(self.state_dir),
+                "worker", "start", "--task", task["task_id"], "--agent", "generic",
+                "--timeout", "10", "--wait", "--request-id", "req-wait-sigint",
+                "--", "/bin/sh", str(slow_ok),
+            ],
+            cwd=str(self.tmp_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            store = MaoStore(self.state_dir)
+            deadline = time.monotonic() + 5.0
+            launched_wid = None
+            req_during = None
+            while time.monotonic() < deadline:
+                ws = store.list_workers(run_id=run_id)
+                if ws and ws[0]["status"] == "running":
+                    launched_wid = ws[0]["worker_id"]
+                    try:
+                        req_during = store.get_mutation_receipt("req-wait-sigint")
+                    except Exception:
+                        req_during = None
+                    if req_during is not None and req_during["state"] == "completed":
+                        break
+                time.sleep(0.05)
+            self.assertIsNotNone(launched_wid)
+            assert req_during is not None
+
+            # Receipt MUST already be 'completed' while worker is still running (BEFORE --wait returns)!
+            self.assertEqual(req_during["state"], "completed")
+            self.assertEqual(store.get_worker(launched_wid)["status"], "running")
+
+            # Interrupt the waiting CLI process with SIGINT
+            proc.send_signal(signal.SIGINT)
+            proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+
+        # Replaying the exact same --wait --request-id attaches and returns the completed worker
+        _, replayed, _, _ = self._run_mao(
+            "worker", "start", "--task", task["task_id"], "--agent", "generic",
+            "--timeout", "10", "--wait", "--request-id", "req-wait-sigint",
+            "--", "/bin/sh", str(slow_ok),
+        )
+        assert replayed is not None
+        self.assertTrue(replayed.get("replayed"))
+        self.assertEqual(replayed["worker"]["worker_id"], launched_wid)
+        self.assertEqual(replayed["dispatch"]["status"], "completed")
+        self.assertEqual(len(MaoStore(self.state_dir).list_workers(run_id=run_id)), 1)
+
+    def test_cli_env_isolation_strict_receipt_ingest_wait_validation_and_human_outputs(self) -> None:
+        _, run, _, _ = self._run_mao("run", "create", "--name", "Isolation And Human")
+        assert run is not None
+        run_id = run["run_id"]
+        task_dir = self.tasks_dir / "iso"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        brief = task_dir / "TASK.md"
+        brief.write_text("# Iso\n", encoding="utf-8")
+        _, task, _, _ = self._run_mao(
+            "task", "create", "--run", run_id, "--slug", "iso",
+            "--brief", str(brief), "--task-dir", str(task_dir),
+        )
+        assert task is not None
+        _, disp, _, _ = self._run_mao("dispatch", "create", "--task", task["task_id"])
+        assert disp is not None
+
+        # 1. Outer MAO_* env vars for a DIFFERENT run must NOT leak into explicit --run calls
+        foreign_env = {
+            "MAO_RUN_ID": "run-foreign-outer",
+            "MAO_TASK_ID": "task-foreign-outer",
+            "MAO_DISPATCH_ID": "disp-foreign-outer",
+        }
+        _, ask_iso, _, _ = self._run_mao(
+            "msg", "ask", "--run", run_id, "--question", "Clean ask?", extra_env=foreign_env
+        )
+        assert ask_iso is not None
+        self.assertIsNone(ask_iso["question"]["dispatch_id"])
+        self.assertIsNone(ask_iso["question"]["task_id"])
+        self.assertEqual(ask_iso["question"]["asker"], "worker")
+
+        _, send_iso, _, _ = self._run_mao(
+            "msg", "send", "--run", run_id, "--kind", "info", "--body", "Clean send",
+            extra_env=foreign_env,
+        )
+        assert send_iso is not None
+        self.assertEqual(send_iso["sender"], "coordinator")
+
+        # 2. receipt ingest strictly rejects malformed non-string field types (exit 2)
+        for bad_payload in (
+            {"dispatch_id": disp["dispatch_id"], "outcome": "succeeded", "summary": ["not-str"]},
+            {"dispatch_id": disp["dispatch_id"], "outcome": "succeeded", "summary": "ok", "files_changed": [123]},
+            {"dispatch_id": disp["dispatch_id"], "outcome": "succeeded", "summary": "ok", "remaining_work": {"a": 1}},
+        ):
+            bad_file = self.tmp_dir / "bad_ingest.json"
+            bad_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+            rc_ing, err_ing, _, _ = self._run_mao(
+                "receipt", "ingest", "--dispatch", disp["dispatch_id"], "--file", str(bad_file),
+                expect_ok=False,
+            )
+            self.assertEqual(rc_ing, 2)
+            assert err_ing is not None
+            self.assertEqual(err_ing["error"]["code"], "validation_error")
+
+        # 3. Negative --timeout and non-positive --poll-interval rejected on check & msg ask
+        for bad_cmd in (
+            ("check", "--run", run_id, "--wait", "--timeout", "-1"),
+            ("check", "--run", run_id, "--wait", "--poll-interval", "0"),
+            ("msg", "ask", "--run", run_id, "--question", "Q?", "--wait", "--timeout", "-2"),
+            ("msg", "ask", "--run", run_id, "--question", "Q?", "--wait", "--poll-interval", "-0.5"),
+        ):
+            rc_bad, err_bad, _, _ = self._run_mao(*bad_cmd, expect_ok=False)
+            self.assertEqual(rc_bad, 2, f"Expected exit 2 for {bad_cmd}")
+            assert err_bad is not None
+            self.assertEqual(err_bad["error"]["code"], "validation_error")
+
+        # 4. Non-JSON human-readable CLI output verified across all new subcommands
+        def _run_human(*args: str) -> str:
+            env = os.environ.copy()
+            for k in list(env):
+                if k.startswith("MAO_"):
+                    del env[k]
+            env["PYTHONPATH"] = str(REPO_ROOT)
+            proc = subprocess.run(
+                [sys.executable, "-m", "mao", "--state-dir", str(self.state_dir), *args],
+                cwd=str(self.tmp_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"Human CLI failed for {args}: {proc.stderr}")
+            return proc.stdout
+
+        store = MaoStore(self.state_dir)
+        wrk = store.register_worker(
+            disp["dispatch_id"],
+            adapter="generic",
+            workdir=str(task_dir),
+            command=["/bin/true"],
+            log_file=str(task_dir / "human.log"),
+            status="running",
+        )
+        (task_dir / "human.log").write_text("hello human\n", encoding="utf-8")
+
+        self.assertIn("Recorded progress note", _run_human("task", "note", task["task_id"], "--note", "step A"))
+        self.assertIn("Recorded progress note", _run_human("dispatch", "note", disp["dispatch_id"], "--note", "step B"))
+        self.assertIn("Progress Note: step B", _run_human("task", "show", task["task_id"]))
+        self.assertIn("Progress Note: step B", _run_human("dispatch", "show", disp["dispatch_id"]))
+        self.assertIn("Replied to", _run_human("msg", "reply", ask_iso["question"]["question_id"], "--body", "Human reply"))
+        self.assertIn("answered", _run_human("msg", "questions", "--run", run_id))
+        self.assertIn("Warning:", _run_human("worker", "abandon", wrk["worker_id"], "--reason", "debug"))
+        self.assertIn("liveness=", _run_human("worker", "status", wrk["worker_id"]))
+        self.assertIn("LIVENESS", _run_human("worker", "list", "--run", run_id))
+        self.assertIn("cursor=0..", _run_human("worker", "read", wrk["worker_id"], "--cursor", "0", "--max-bytes", "64"))
+        self.assertIn("Reopened task", _run_human("task", "reopen", task["task_id"], "--notes", "again"))
+        self.assertIn("Created run", _run_human("run", "create", "--name", "Req Human", "--request-id", "req-hum-1"))
+        self.assertIn("Replayed run", _run_human("run", "create", "--name", "Req Human", "--request-id", "req-hum-1"))
+        self.assertIn("Request req-hum-1", _run_human("request", "show", "req-hum-1"))
+        self.assertIn("req-hum-1", _run_human("request", "list"))
+        self.assertIn("Stopped run", _run_human("run", "stop", run_id))
+        self.assertIn("Resumed run", _run_human("run", "resume", run_id))
+        self.assertIn("Completed run", _run_human("run", "complete", run_id, "--force"))
 
 
 if __name__ == "__main__":

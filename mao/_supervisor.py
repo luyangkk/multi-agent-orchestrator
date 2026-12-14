@@ -18,39 +18,13 @@ from mao.models import (
     DEFAULT_COORDINATOR_RECIPIENT,
     RECEIPT_OUTCOMES,
     TERMINAL_WORKER_STATUSES,
+    _is_proc_stat_dead,
+    is_pid_alive,
     utc_now_iso,
 )
 
 _POLL_INTERVAL_SEC = 0.2
 _TERMINATE_GRACE_SEC = 2.0
-
-
-def is_pid_alive(pid: int | None) -> bool:
-    """Return True if a live (non-zombie) POSIX process with the given PID currently exists."""
-    if pid is None or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-    # On Linux/procfs, a dead unreaped child (zombie 'Z') still answers kill(pid, 0).
-    stat_path = Path(f"/proc/{pid}/stat")
-    try:
-        if stat_path.is_file():
-            content = stat_path.read_text(encoding="utf-8", errors="replace")
-            rparen = content.rfind(")")
-            if rparen != -1:
-                fields = content[rparen + 2 :].split()
-                if fields and fields[0] == "Z":
-                    return False
-    except OSError:
-        pass
-    return True
 
 
 def _safe_getpgid(pid: int) -> int:
@@ -599,7 +573,27 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             )
         return 0
 
-    # Normal child exit before timeout: verify or auto-ingest completion receipt (local host).
+    # Normal child exit before timeout: atomically claim 'exited' FIRST so a concurrent
+    # stop/abandon/timeout cannot race receipt auto-ingestion or emit spurious escalations.
+    claimed_exit, current_after_exit = store.claim_worker_terminal(
+        worker_id,
+        "exited",
+        exit_code=rc,
+        ended_at=end_now,
+        termination_reason="normal_exit",
+        last_log_size=final_log_size,
+        last_result_size=final_result_size,
+    )
+    if not claimed_exit:
+        updates = {
+            "last_log_size": final_log_size,
+            "last_result_size": final_result_size,
+        }
+        if current_after_exit["exit_code"] is None and rc is not None:
+            updates["exit_code"] = rc
+        store.update_worker(worker_id, **updates)
+        return 0
+
     has_rcpt = ingest_receipt_file_if_present(
         store,
         worker_id=worker_id,
@@ -609,17 +603,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         receipt_file=receipt_file if host == "local" else None,
     )
 
-    claimed_exit, _ = store.claim_worker_terminal(
-        worker_id,
-        "exited",
-        exit_code=rc,
-        ended_at=end_now,
-        termination_reason="normal_exit",
-        last_log_size=final_log_size,
-        last_result_size=final_result_size,
-    )
-
-    if claimed_exit and not has_rcpt:
+    if not has_rcpt:
         _, disp_after = store.claim_dispatch_terminal(
             dispatch_id,
             "unverified",

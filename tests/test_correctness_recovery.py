@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -13,11 +15,13 @@ import time
 import unittest
 from unittest import mock
 
-from mao._supervisor import is_pid_alive, terminate_process_group
+from mao._supervisor import _is_proc_stat_dead, is_pid_alive, terminate_process_group
 from mao.db import MaoStore
 from mao.errors import ConflictError
 from mao.models import SCHEMA_VERSION, utc_now_iso
 from mao.worker import WorkerManager
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 _LEGACY_V0_STATEMENTS = (
@@ -179,6 +183,12 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         for pid in self._orphan_pids:
             if is_pid_alive(pid):
                 terminate_process_group(pid, pid, grace_sec=1.0)
+        for sup_proc in list(self.wm._spawned_supervisors.values()):
+            if sup_proc.poll() is None:
+                terminate_process_group(
+                    sup_proc.pid, os.getpgid(sup_proc.pid), grace_sec=1.0, proc=sup_proc
+                )
+        self.wm._reap_finished_supervisors()
         self._tmp.cleanup()
 
     def _brief(self, slug: str) -> tuple[Path, Path]:
@@ -592,6 +602,242 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         read_out = self.wm.read_worker(wrk["worker_id"])
         self.assertFalse(read_out["result_exists"])
         self.assertIsNone(read_out["result_size"])
+
+    # ------------------------------------------------------------------
+    # 6. Receipt fencing, open-gate run completion, /proc parser, macOS reap, concurrency
+    # ------------------------------------------------------------------
+
+    def test_record_receipt_fences_abandoned_stopped_timed_out_and_circuit_broken_but_allows_unverified(
+        self,
+    ) -> None:
+        run = self.store.create_run(name="Fence Run", run_id="run-fence")
+        d1_dir, b1 = self._brief("f-ab")
+        d2_dir, b2 = self._brief("f-down")
+        t1 = self.store.create_task(run["run_id"], "f-ab", str(b1), task_dir=str(d1_dir), task_id="F_AB")
+        t2 = self.store.create_task(
+            run["run_id"], "f-down", str(b2), task_dir=str(d2_dir), depends_on=["F_AB"], task_id="F_DOWN"
+        )
+
+        # 1. Abandoned worker -> receipt MUST be rejected and downstream MUST stay pending
+        disp_ab = self.store.create_dispatch(t1["task_id"])
+        w_ab = self.store.register_worker(
+            disp_ab["dispatch_id"],
+            adapter="generic",
+            workdir=str(d1_dir),
+            command=["/bin/true"],
+            log_file=str(d1_dir / "ab.log"),
+            status="running",
+        )
+        self.wm.abandon_worker(w_ab["worker_id"], reason="Fenced")
+        with self.assertRaises(ConflictError):
+            self.store.record_receipt(disp_ab["dispatch_id"], "succeeded", "Late abandoned report")
+        self.assertEqual(self.store.get_dispatch(disp_ab["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task("F_AB")["status"], "failed")
+        self.assertEqual(self.store.get_task("F_DOWN")["status"], "pending")
+
+        # 2. Stopped worker -> receipt MUST be rejected
+        d_st_dir, b_st = self._brief("f-stop")
+        t_st = self.store.create_task(run["run_id"], "f-stop", str(b_st), task_dir=str(d_st_dir))
+        disp_st = self.store.create_dispatch(t_st["task_id"])
+        w_st = self.store.register_worker(
+            disp_st["dispatch_id"],
+            adapter="generic",
+            workdir=str(d_st_dir),
+            command=["/bin/true"],
+            log_file=str(d_st_dir / "st.log"),
+            status="running",
+        )
+        self.wm.stop_worker(w_st["worker_id"], reason="Halted")
+        with self.assertRaises(ConflictError):
+            self.store.record_receipt(disp_st["dispatch_id"], "succeeded", "Late stopped report")
+        self.assertEqual(self.store.get_dispatch(disp_st["dispatch_id"])["status"], "stopped")
+
+        # 3. Circuit-broken dispatch -> receipt MUST be rejected
+        d_cb_dir, b_cb = self._brief("f-cb")
+        t_cb = self.store.create_task(run["run_id"], "f-cb", str(b_cb), task_dir=str(d_cb_dir))
+        disp_cb = self.store.create_dispatch(t_cb["task_id"])
+        self.store.claim_dispatch_terminal(disp_cb["dispatch_id"], "circuit_broken", last_failure="3 strikes")
+        with self.assertRaises(ConflictError):
+            self.store.record_receipt(disp_cb["dispatch_id"], "succeeded", "Late cb report")
+        self.assertEqual(self.store.get_dispatch(disp_cb["dispatch_id"])["status"], "circuit_broken")
+
+        # 4. Unverified current dispatch (e.g. remote SSH manual ingest) -> ALLOWED and resets failure_count
+        d_unv_dir, b_unv = self._brief("f-unv")
+        t_unv = self.store.create_task(run["run_id"], "f-unv", str(b_unv), task_dir=str(d_unv_dir))
+        disp_unv = self.store.create_dispatch(t_unv["task_id"])
+        self.store.register_worker(
+            disp_unv["dispatch_id"],
+            adapter="generic",
+            host="remote-box",
+            workdir="/remote",
+            command=["ssh", "remote-box", "true"],
+            log_file=str(d_unv_dir / "unv.log"),
+            status="exited",
+        )
+        self.store.claim_dispatch_terminal(
+            disp_unv["dispatch_id"], "unverified", last_failure="No local receipt", increment_failure=True
+        )
+        self.store.mark_task_failed_if_current(t_unv["task_id"], disp_unv["dispatch_id"])
+        rcpt_res = self.store.record_receipt(
+            disp_unv["dispatch_id"], "succeeded", "Manually ingested remote receipt"
+        )
+        self.assertEqual(rcpt_res["receipt"]["outcome"], "succeeded")
+        disp_after = self.store.get_dispatch(disp_unv["dispatch_id"])
+        self.assertEqual(disp_after["status"], "completed")
+        self.assertEqual(disp_after["failure_count"], 0)
+        self.assertIsNone(disp_after["last_failure"])
+        self.assertEqual(self.store.get_task(t_unv["task_id"])["status"], "completed")
+
+    def test_complete_run_rejects_open_gates_without_force_and_allows_with_force(self) -> None:
+        run = self.store.create_run(name="Open Gate Complete", run_id="run-open-gate")
+        t_dir, brief = self._brief("og")
+        t = self.store.create_task(run["run_id"], "og", str(brief), task_dir=str(t_dir))
+        disp = self.store.create_dispatch(t["task_id"])
+        self.store.create_gate(t["task_id"], "Still unresolved?")
+        # Settle task to failed while gate stays open
+        self.store.record_receipt(disp["dispatch_id"], "failed", "Failed while gated")
+        self.assertEqual(self.store.get_task(t["task_id"])["status"], "failed")
+
+        with self.assertRaises(ConflictError) as ctx:
+            self.store.complete_run(run["run_id"], force=False)
+        self.assertEqual(ctx.exception.details.get("open_gates"), 1)
+
+        completed = self.store.complete_run(run["run_id"], force=True)
+        self.assertEqual(completed["status"], "completed")
+
+    def test_proc_stat_zombie_parser_and_same_process_supervisor_reap_and_heartbeat_guard(self) -> None:
+        # Unit-test Linux /proc/<pid>/stat parsing (including spaces and nested parens in comm)
+        self.assertTrue(_is_proc_stat_dead("1234 (python3) Z 1 1234 1234 0 -1"))
+        self.assertTrue(_is_proc_stat_dead("1234 (worker (helper) 1) Z 1 1234 1234"))
+        self.assertTrue(_is_proc_stat_dead("1234 (exiting) X 1 1234"))
+        self.assertTrue(_is_proc_stat_dead("1234 (dead) x 1 1234"))
+        self.assertFalse(_is_proc_stat_dead("1234 (python3 (live)) S 1 1234 1234"))
+        self.assertFalse(_is_proc_stat_dead("1234 (running) R 1 1234"))
+        self.assertFalse(_is_proc_stat_dead("malformed-stat-line"))
+
+        # Same-process wait=False start + supervisor exit -> refresh_worker reaps supervisor Popen
+        run = self.store.create_run(name="Reap Run", run_id="run-reap")
+        t_dir, brief = self._brief("reap")
+        t = self.store.create_task(run["run_id"], "reap", str(brief), task_dir=str(t_dir))
+        started = self.wm.start_worker(
+            t["task_id"],
+            adapter="generic",
+            command_template=[sys.executable, "-c", "pass"],
+            timeout_sec=10,
+            wait=False,
+        )
+        wid = started["worker"]["worker_id"]
+        sup_pid = started["worker"]["supervisor_pid"]
+        self.assertIsNotNone(sup_pid)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st = self.wm.refresh_worker(wid)
+            if st["worker"]["status"] == "exited" and not is_pid_alive(sup_pid):
+                break
+            time.sleep(0.05)
+        self.assertFalse(is_pid_alive(sup_pid), "Supervisor process should be reaped, not zombie")
+
+        # allowed_from guard prevents passive heartbeat updates from mutating settled workers
+        with self.assertRaises(ConflictError):
+            self.store.update_worker(wid, allowed_from=("running", "stalled"), last_log_size=999)
+
+        # release_worker is idempotent and preserves original released_at
+        rel1 = self.wm.release_worker(wid)
+        rel2 = self.wm.release_worker(wid)
+        self.assertEqual(rel1["released_at"], rel2["released_at"])
+
+    def test_concurrent_check_stop_abandon_reply_and_atomic_idempotent_create_stress(self) -> None:
+        def _cli(*args: str) -> subprocess.CompletedProcess:
+            env = os.environ.copy()
+            for k in list(env):
+                if k.startswith("MAO_"):
+                    del env[k]
+            existing = env.get("PYTHONPATH", "")
+            parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+            if str(REPO_ROOT) not in parts:
+                parts.insert(0, str(REPO_ROOT))
+            env["PYTHONPATH"] = os.pathsep.join(parts)
+            return subprocess.run(
+                [sys.executable, "-m", "mao", "--json", "--state-dir", str(self.state_dir), *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+
+        # 1. 8 concurrent identical run create --request-id calls: all succeed with same run_id
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            create_results = list(
+                ex.map(
+                    lambda _: _cli(
+                        "run", "create", "--name", "Stress Atomic", "--request-id", "req-race-run"
+                    ),
+                    range(8),
+                )
+            )
+        for res in create_results:
+            self.assertEqual(res.returncode, 0, f"Concurrent idempotent create failed: {res.stderr}")
+        run_ids = {json.loads(res.stdout)["run_id"] for res in create_results}
+        self.assertEqual(len(run_ids), 1)
+        run_id = next(iter(run_ids))
+        self.assertEqual(len(self.store.list_runs()), 1)
+
+        # 2. 10 concurrent mao check calls on a stalled worker: zero failures, exactly 1 escalation
+        t_dir, brief = self._brief("stress-stall")
+        task = self.store.create_task(run_id, "stress-stall", str(brief), task_dir=str(t_dir))
+        started = self.wm.start_worker(
+            task["task_id"],
+            adapter="generic",
+            timeout_sec=20,
+            stall_timeout_sec=1,
+            command_template=[sys.executable, "-c", "import time; time.sleep(15)"],
+            wait=False,
+        )
+        wid = started["worker"]["worker_id"]
+        pid = started["worker"]["pid"]
+        if pid:
+            self._orphan_pids.append(pid)
+        time.sleep(1.3)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+            check_results = list(ex.map(lambda _: _cli("check", "--run", run_id), range(10)))
+        for res in check_results:
+            self.assertEqual(res.returncode, 0, f"Concurrent check failed: {res.stderr}")
+        stall_escs = [
+            m
+            for m in self.store.list_messages(run_id=run_id, kinds=["escalation"])
+            if "stalled" in m["subject"].lower()
+        ]
+        self.assertEqual(len(stall_escs), 1)
+
+        # 3. 6 concurrent stop/abandon calls on the same worker: zero failures, single terminal status
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            race_results = list(
+                ex.map(
+                    lambda i: _cli("worker", "stop" if i % 2 == 0 else "abandon", wid),
+                    range(6),
+                )
+            )
+        for res in race_results:
+            self.assertEqual(res.returncode, 0, f"Concurrent stop/abandon failed: {res.stderr}")
+        final_w = self.store.get_worker(wid)
+        self.assertIn(final_w["status"], ("stopped", "abandoned"))
+        info_msgs = self.store.list_messages(run_id=run_id, kinds=["info"])
+        self.assertEqual(len(info_msgs), 1)
+
+        # 4. 8 concurrent identical msg reply calls: zero failures, exactly 1 non-duplicate winner
+        q = self.store.ask_question(run_id, "Concurrent reply?")["question"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            rep_results = list(
+                ex.map(
+                    lambda _: _cli("msg", "reply", q["question_id"], "--body", "Same answer"),
+                    range(8),
+                )
+            )
+        for res in rep_results:
+            self.assertEqual(res.returncode, 0, f"Concurrent reply failed: {res.stderr}")
+        winners = [json.loads(r.stdout) for r in rep_results if not json.loads(r.stdout)["duplicate"]]
+        self.assertEqual(len(winners), 1)
 
 
 if __name__ == "__main__":

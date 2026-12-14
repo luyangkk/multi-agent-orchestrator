@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -115,6 +116,19 @@ def _resolve_env_arg(
     if required:
         raise ValidationError(f"Missing required {flag_name} (pass {flag_name} or set ${env_var})")
     return None
+
+
+def _validate_wait_params(timeout: float, poll_interval: float) -> None:
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValidationError(
+            "--timeout must be a non-negative finite number",
+            details={"timeout": timeout},
+        )
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
+        raise ValidationError(
+            "--poll-interval must be a positive finite number",
+            details={"poll_interval": poll_interval},
+        )
 
 
 def _write_receipt_file(path: Path, receipt: dict[str, Any]) -> None:
@@ -702,12 +716,13 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             _print_output(info, as_json=as_json, human_text=summary)
             return 0
         if action == "stop":
+            # Stop the run first to immediately fence out concurrent task/dispatch starts.
+            run = store.stop_run(args.run_id)
             stopped_workers: list[dict[str, Any]] = []
             if args.stop_workers:
                 for w in store.list_workers(run_id=args.run_id):
                     if w["status"] in ("starting", "running", "stalled"):
                         stopped_workers.append(wm.stop_worker(w["worker_id"], reason="Run stopped"))
-            run = store.stop_run(args.run_id)
             payload = {"run": run, "stopped_workers": stopped_workers}
             _print_output(
                 payload,
@@ -1013,38 +1028,130 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     dry_run=True,
                 )
                 replayed = False
-            else:
-                res, replayed = store.execute_idempotent(
-                    args.request_id,
-                    "worker.start",
-                    req_payload,
-                    lambda: wm.start_worker(
-                        task_id=args.task_id,
-                        adapter=args.agent,
-                        host=args.host,
-                        workdir=args.workdir,
-                        model=args.model,
-                        effort=args.effort,
-                        permission_mode=args.permission_mode,
-                        allowed_tools=allowed,
-                        disallowed_tools=disallowed,
-                        allow_interactive_tools=args.allow_interactive_tools,
-                        dangerously_skip_permissions=args.dangerously_skip_permissions,
-                        timeout_sec=args.timeout_sec,
-                        stall_timeout_sec=args.stall_timeout_sec,
-                        log_file=args.log_file,
-                        result_file=args.result_file,
-                        retry_of=args.retry_of,
-                        change_summary=args.changes,
-                        dispatch_id=args.dispatch_id,
-                        binary=args.binary,
-                        command_template=cmd_tokens if cmd_tokens else None,
-                        env_path=args.env_path,
-                        prompt_prefix=args.prompt_prefix,
-                        wait=args.wait,
-                        dry_run=False,
-                    ),
+            elif args.request_id is None:
+                res = wm.start_worker(
+                    task_id=args.task_id,
+                    adapter=args.agent,
+                    host=args.host,
+                    workdir=args.workdir,
+                    model=args.model,
+                    effort=args.effort,
+                    permission_mode=args.permission_mode,
+                    allowed_tools=allowed,
+                    disallowed_tools=disallowed,
+                    allow_interactive_tools=args.allow_interactive_tools,
+                    dangerously_skip_permissions=args.dangerously_skip_permissions,
+                    timeout_sec=args.timeout_sec,
+                    stall_timeout_sec=args.stall_timeout_sec,
+                    log_file=args.log_file,
+                    result_file=args.result_file,
+                    retry_of=args.retry_of,
+                    change_summary=args.changes,
+                    dispatch_id=args.dispatch_id,
+                    binary=args.binary,
+                    command_template=cmd_tokens if cmd_tokens else None,
+                    env_path=args.env_path,
+                    prompt_prefix=args.prompt_prefix,
+                    wait=args.wait,
+                    dry_run=False,
                 )
+                replayed = False
+            else:
+                req_state, cached_res = store.begin_mutation_receipt(
+                    args.request_id, "worker.start", req_payload
+                )
+                if req_state == "completed":
+                    assert cached_res is not None
+                    res = cached_res
+                    replayed = True
+                    if args.wait and isinstance(res.get("worker"), dict):
+                        wid = res["worker"].get("worker_id")
+                        if wid:
+                            res = wm.wait_worker(
+                                wid,
+                                timeout_sec=args.timeout_sec,
+                                launch_spec=res.get("launch_spec"),
+                            )
+                            store.complete_mutation_receipt(args.request_id, res)
+                else:
+                    replayed = False
+
+                    registered_info: dict[str, Any] = {}
+
+                    def _checkpoint_worker(
+                        wrk: dict[str, Any], disp: dict[str, Any], spec_dict: dict[str, Any]
+                    ) -> None:
+                        registered_info["worker_id"] = wrk["worker_id"]
+                        registered_info["dispatch_id"] = disp["dispatch_id"]
+                        registered_info["launch_spec"] = spec_dict
+                        store.checkpoint_mutation_receipt(
+                            args.request_id,
+                            {
+                                "_worker_id": wrk["worker_id"],
+                                "_dispatch_id": disp["dispatch_id"],
+                                "_launch_spec": spec_dict,
+                            },
+                        )
+
+                    try:
+                        # Launch without waiting first so the mutation receipt completes
+                        # immediately after spawn and survives Ctrl-C/SSH drops during --wait.
+                        res = wm.start_worker(
+                            task_id=args.task_id,
+                            adapter=args.agent,
+                            host=args.host,
+                            workdir=args.workdir,
+                            model=args.model,
+                            effort=args.effort,
+                            permission_mode=args.permission_mode,
+                            allowed_tools=allowed,
+                            disallowed_tools=disallowed,
+                            allow_interactive_tools=args.allow_interactive_tools,
+                            dangerously_skip_permissions=args.dangerously_skip_permissions,
+                            timeout_sec=args.timeout_sec,
+                            stall_timeout_sec=args.stall_timeout_sec,
+                            log_file=args.log_file,
+                            result_file=args.result_file,
+                            retry_of=args.retry_of,
+                            change_summary=args.changes,
+                            dispatch_id=args.dispatch_id,
+                            binary=args.binary,
+                            command_template=cmd_tokens if cmd_tokens else None,
+                            env_path=args.env_path,
+                            prompt_prefix=args.prompt_prefix,
+                            wait=False,
+                            dry_run=False,
+                            on_worker_registered=_checkpoint_worker,
+                        )
+                    except BaseException:
+                        wid_reg = registered_info.get("worker_id")
+                        if wid_reg:
+                            # If supervisor was already spawned and caller was interrupted
+                            # during startup handoff, complete the receipt instead of discarding it.
+                            wrk_now = store.get_worker(wid_reg)
+                            if wrk_now.get("termination_reason") == "spawn_failed":
+                                store.discard_mutation_receipt(args.request_id)
+                            else:
+                                disp_now = store.get_dispatch(registered_info["dispatch_id"])
+                                store.complete_mutation_receipt(
+                                    args.request_id,
+                                    {
+                                        "dispatch": disp_now,
+                                        "worker": wrk_now,
+                                        "launch_spec": registered_info.get("launch_spec"),
+                                    },
+                                )
+                        else:
+                            store.discard_mutation_receipt(args.request_id)
+                        raise
+                    store.complete_mutation_receipt(args.request_id, res)
+                    if args.wait:
+                        res = wm.wait_worker(
+                            res["worker"]["worker_id"],
+                            timeout_sec=args.timeout_sec,
+                            launch_spec=res.get("launch_spec"),
+                        )
+                        store.complete_mutation_receipt(args.request_id, res)
             if args.dry_run:
                 spec = res["launch_spec"]
                 _print_output(
@@ -1149,9 +1256,11 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
         if action == "send":
             resolved_run = _resolve_env_arg(args.run_id, "MAO_RUN_ID", "--run")
             assert resolved_run is not None
+            env_run = (os.environ.get("MAO_RUN_ID") or "").strip() or None
+            same_env_run = args.run_id is None or (env_run is not None and resolved_run == env_run)
             resolved_sender = (
                 args.sender
-                or os.environ.get("MAO_DISPATCH_ID")
+                or ((os.environ.get("MAO_DISPATCH_ID") or "").strip() if same_env_run else "")
                 or DEFAULT_COORDINATOR_RECIPIENT
             )
             body_text = _read_text_or_file(
@@ -1242,6 +1351,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             )
             return 0
         if action == "ask":
+            _validate_wait_params(args.timeout, args.poll_interval)
             has_new = args.question is not None or args.question_file is not None
             has_resume = args.resume is not None
             if has_new == has_resume:
@@ -1257,12 +1367,24 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             else:
                 resolved_run = _resolve_env_arg(args.run_id, "MAO_RUN_ID", "--run")
                 assert resolved_run is not None
-                resolved_dispatch = _resolve_env_arg(
-                    args.dispatch_id, "MAO_DISPATCH_ID", "--dispatch", required=False
+                env_run = (os.environ.get("MAO_RUN_ID") or "").strip() or None
+                env_task = (os.environ.get("MAO_TASK_ID") or "").strip() or None
+                same_env_run = args.run_id is None or (env_run is not None and resolved_run == env_run)
+                if args.task_id is not None and str(args.task_id).strip():
+                    resolved_task: str | None = str(args.task_id).strip()
+                elif same_env_run:
+                    resolved_task = env_task
+                else:
+                    resolved_task = None
+                same_env_task = args.task_id is None or (
+                    env_task is not None and resolved_task == env_task
                 )
-                resolved_task = _resolve_env_arg(
-                    args.task_id, "MAO_TASK_ID", "--task", required=False
-                )
+                if args.dispatch_id is not None and str(args.dispatch_id).strip():
+                    resolved_dispatch: str | None = str(args.dispatch_id).strip()
+                elif same_env_run and same_env_task:
+                    resolved_dispatch = (os.environ.get("MAO_DISPATCH_ID") or "").strip() or None
+                else:
+                    resolved_dispatch = None
                 resolved_asker = args.asker or resolved_dispatch or "worker"
                 q_text = _read_text_or_file(
                     args.question,
@@ -1370,6 +1492,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
 
     if group == "check":
+        _validate_wait_params(args.timeout, args.poll_interval)
         ack_ids = _parse_csv_list(args.ack)
         types = _parse_csv_list(args.types) if args.types else None
         deadline = time.monotonic() + max(0.0, args.timeout)
@@ -1559,18 +1682,36 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     f"Receipt dispatch_id mismatch: expected {args.dispatch_id}, found {file_dispatch}"
                 )
             outcome = raw.get("outcome")
+            if not isinstance(outcome, str) or outcome not in RECEIPT_OUTCOMES:
+                raise ValidationError(
+                    f"Receipt JSON 'outcome' must be one of {', '.join(RECEIPT_OUTCOMES)}"
+                )
             summary = raw.get("summary")
-            if not outcome or not summary:
-                raise ValidationError("Receipt JSON must include 'outcome' and 'summary'")
-            files = raw.get("files_changed") or []
-            if not isinstance(files, list):
-                raise ValidationError("'files_changed' in receipt JSON must be a list")
-            remaining = str(raw.get("remaining_work") or "")
+            if not isinstance(summary, str) or not summary.strip():
+                raise ValidationError("Receipt JSON must include a non-empty 'summary' string")
+            files_raw = raw.get("files_changed", [])
+            if files_raw is None:
+                files: list[str] = []
+            elif isinstance(files_raw, list) and all(
+                isinstance(x, str) and x.strip() for x in files_raw
+            ):
+                files = [x.strip() for x in files_raw]
+            else:
+                raise ValidationError(
+                    "'files_changed' in receipt JSON must be a list of non-empty strings"
+                )
+            remaining_raw = raw.get("remaining_work", "")
+            if remaining_raw is None:
+                remaining = ""
+            elif isinstance(remaining_raw, str):
+                remaining = remaining_raw
+            else:
+                raise ValidationError("'remaining_work' in receipt JSON must be a string")
             res = store.record_receipt(
                 dispatch_id=args.dispatch_id,
-                outcome=str(outcome),
-                summary=str(summary),
-                files_changed=[str(x) for x in files],
+                outcome=outcome,
+                summary=summary.strip(),
+                files_changed=files,
                 remaining_work=remaining,
             )
             _print_output(

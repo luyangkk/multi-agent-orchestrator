@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
+from pathlib import Path
 
 SCHEMA_VERSION = 2
 
@@ -81,3 +83,37 @@ def utc_now_iso() -> str:
 def utc_today_str() -> str:
     """Return current UTC date as YYYY-MM-DD."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _is_proc_stat_dead(stat_content: str) -> bool:
+    """Return True if Linux /proc/<pid>/stat content reports a zombie or dead process."""
+    rparen = stat_content.rfind(")")
+    if rparen == -1:
+        return False
+    fields = stat_content[rparen + 1 :].split()
+    return bool(fields) and fields[0] in ("Z", "X", "x")
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """Return True if a live (non-zombie) POSIX process with the given PID currently exists."""
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+    # On Linux/procfs, a dead unreaped child (zombie 'Z') still answers kill(pid, 0).
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        if stat_path.is_file():
+            content = stat_path.read_text(encoding="utf-8", errors="replace")
+            if _is_proc_stat_dead(content):
+                return False
+    except OSError:
+        pass
+    return True

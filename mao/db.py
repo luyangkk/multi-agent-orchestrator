@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
+import threading
 from typing import Any, Callable, Iterator
 
 from mao.errors import (
@@ -41,6 +43,7 @@ from mao.models import (
     TERMINAL_WORKER_STATUSES,
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
+    is_pid_alive,
     utc_now_iso,
     utc_today_str,
 )
@@ -304,10 +307,11 @@ def _harden_db_files(db_path: Path) -> None:
         return
     for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
         try:
-            if candidate.exists():
+            st = candidate.stat()
+            if stat.S_IMODE(st.st_mode) != 0o600:
                 os.chmod(candidate, 0o600)
         except OSError:
-            # Network filesystems may reject chmod; hardening must not prevent startup.
+            # Missing sidecar or network filesystem rejecting chmod; never prevent startup.
             pass
 
 
@@ -488,12 +492,17 @@ def _deserialize_question(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _deserialize_mutation_receipt(row: sqlite3.Row) -> dict[str, Any]:
+    response = (
+        json.loads(row["response_json"])
+        if row["state"] == "completed" and row["response_json"] is not None
+        else None
+    )
     return {
         "request_id": row["request_id"],
         "method": row["method"],
         "payload_hash": row["payload_hash"],
         "state": row["state"],
-        "response": json.loads(row["response_json"]) if row["response_json"] is not None else None,
+        "response": response,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -506,6 +515,7 @@ class MaoStore:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.state_dir / "state.db"
+        self._tx_local = threading.local()
         self._init_schema()
 
     def _open_connection(self, *, foreign_keys: bool = True) -> sqlite3.Connection:
@@ -586,6 +596,24 @@ class MaoStore:
                 conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
 
     def _init_schema(self) -> None:
+        # Fast path: avoid acquiring a SQLite write lock (BEGIN IMMEDIATE + DDL) on every
+        # CLI invocation once the database is already at SCHEMA_VERSION in WAL mode.
+        if self.db_path.is_file():
+            check_conn = self._open_connection(foreign_keys=True)
+            try:
+                version = int(check_conn.execute("PRAGMA user_version").fetchone()[0])
+                if version > SCHEMA_VERSION:
+                    raise MaoError(
+                        f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+                    )
+                if version == SCHEMA_VERSION:
+                    jmode = str(check_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                    if jmode == "wal":
+                        _harden_db_files(self.db_path)
+                        return
+            finally:
+                check_conn.close()
+
         # Open with foreign_keys OFF so table rebuild migrations can swap referenced tables safely.
         conn = self._open_connection(foreign_keys=False)
         try:
@@ -620,7 +648,34 @@ class MaoStore:
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        active_conn = getattr(self._tx_local, "conn", None)
+        if active_conn is not None:
+            active_write = bool(getattr(self._tx_local, "write", False))
+            if write and not active_write:
+                raise MaoError("Cannot open a write transaction inside a read-only transaction")
+            if not write:
+                yield active_conn
+                return
+            depth = int(getattr(self._tx_local, "depth", 1))
+            sp_name = f"mao_sp_{depth}"
+            self._tx_local.depth = depth + 1
+            active_conn.execute(f"SAVEPOINT {sp_name}")
+            try:
+                yield active_conn
+            except BaseException:
+                active_conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                active_conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                raise
+            else:
+                active_conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            finally:
+                self._tx_local.depth = depth
+            return
+
         conn = self._open_connection()
+        self._tx_local.conn = conn
+        self._tx_local.write = write
+        self._tx_local.depth = 1
         try:
             if write:
                 conn.execute("BEGIN IMMEDIATE")
@@ -634,6 +689,9 @@ class MaoStore:
                 if write and conn.in_transaction:
                     conn.execute("COMMIT")
         finally:
+            self._tx_local.conn = None
+            self._tx_local.write = False
+            self._tx_local.depth = 0
             conn.close()
 
     # ------------------------------------------------------------------
@@ -1205,6 +1263,17 @@ class MaoStore:
                         "(pass force=True to override).",
                         details={"unfinished_tasks": int(unfinished)},
                     )
+                open_gates = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM gates "
+                    "WHERE run_id = ? AND status = 'open'",
+                    (run_id,),
+                ).fetchone()["cnt"]
+                if open_gates > 0:
+                    raise ConflictError(
+                        f"Cannot complete run {run_id!r} with {open_gates} open gate(s) "
+                        "(resolve them or pass force=True to override).",
+                        details={"open_gates": int(open_gates)},
+                    )
             conn.execute(
                 "UPDATE runs SET status = 'completed', updated_at = ? WHERE run_id = ?",
                 (now, run_id),
@@ -1533,12 +1602,18 @@ class MaoStore:
                 )
             new_status = "pending" if self._unmet_dependencies(conn, task_id) else "ready"
             # Retire any unstarted 'created' dispatch on this task so the reopened series starts clean.
+            retired_rows = conn.execute(
+                "SELECT dispatch_id FROM dispatches WHERE task_id = ? AND status = 'created'",
+                (task_id,),
+            ).fetchall()
             conn.execute(
                 "UPDATE dispatches SET status = 'stopped', ended_at = COALESCE(ended_at, ?), "
                 "progress_note = NULL, progress_updated_at = NULL "
                 "WHERE task_id = ? AND status = 'created'",
                 (now, task_id),
             )
+            for retired in retired_rows:
+                self._close_questions_for_dispatch_conn(conn, retired["dispatch_id"], now=now)
             conn.execute(
                 "UPDATE tasks SET status = ?, pre_block_status = NULL, current_dispatch_id = NULL, "
                 "verification_status = 'unverified', verification_notes = NULL, updated_at = ? "
@@ -1773,12 +1848,18 @@ class MaoStore:
                         final_dispatch_id = f"{base_id}-{secrets.token_hex(4)}"
 
             # Retire any prior unstarted 'created' dispatch on this task when superseding it.
+            retired_rows = conn.execute(
+                "SELECT dispatch_id FROM dispatches WHERE task_id = ? AND status = 'created'",
+                (task_id,),
+            ).fetchall()
             conn.execute(
                 "UPDATE dispatches SET status = 'stopped', ended_at = COALESCE(ended_at, ?), "
                 "progress_note = NULL, progress_updated_at = NULL "
                 "WHERE task_id = ? AND status = 'created'",
                 (now, task_id),
             )
+            for retired in retired_rows:
+                self._close_questions_for_dispatch_conn(conn, retired["dispatch_id"], now=now)
 
             try:
                 conn.execute(
@@ -2086,7 +2167,13 @@ class MaoStore:
             ).fetchall()
             return [_deserialize_worker(r) for r in rows]
 
-    def update_worker(self, worker_id: str, **fields: Any) -> dict[str, Any]:
+    def update_worker(
+        self,
+        worker_id: str,
+        *,
+        allowed_from: tuple[str, ...] | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
         unknown = set(fields.keys()) - _ALLOWED_WORKER_UPDATE_FIELDS
         if unknown:
             raise ValidationError(
@@ -2104,6 +2191,15 @@ class MaoStore:
                 return _deserialize_worker(row)
 
             current_status = row["status"]
+            if allowed_from is not None and current_status not in allowed_from:
+                raise ConflictError(
+                    f"Worker {actual_worker_id!r} cannot be updated in status {current_status!r}",
+                    details={
+                        "worker_id": actual_worker_id,
+                        "status": current_status,
+                        "allowed_from": list(allowed_from),
+                    },
+                )
             if "status" in fields:
                 target_status = fields["status"]
                 allowed_targets = _LEGAL_WORKER_TRANSITIONS.get(current_status, frozenset())
@@ -2270,7 +2366,7 @@ class MaoStore:
                     f"(status={row['status']!r})"
                 )
             conn.execute(
-                "UPDATE workers SET status = 'released', released_at = ?, "
+                "UPDATE workers SET status = 'released', released_at = COALESCE(released_at, ?), "
                 "ended_at = COALESCE(ended_at, ?) WHERE worker_id = ?",
                 (now, now, row["worker_id"]),
             )
@@ -2459,6 +2555,12 @@ class MaoStore:
                 if disp_row["run_id"] != run_id:
                     raise ValidationError(
                         f"Dispatch {dispatch_id!r} belongs to run {disp_row['run_id']!r}, not {run_id!r}"
+                    )
+                if disp_row["status"] in TERMINAL_DISPATCH_STATUSES:
+                    raise ConflictError(
+                        f"Cannot ask a question on settled dispatch {dispatch_id!r} "
+                        f"(status={disp_row['status']!r})",
+                        details={"dispatch_id": dispatch_id, "status": disp_row["status"]},
                     )
                 if resolved_task_id is None:
                     resolved_task_id = disp_row["task_id"]
@@ -2876,6 +2978,33 @@ class MaoStore:
             ).fetchone():
                 raise ConflictError("Receipt already recorded for dispatch")
 
+            # Enforce terminal dispatch/worker fencing: abandoned, stopped, timed_out,
+            # failed, completed, and circuit_broken dispatches can never be overwritten
+            # by a late receipt. Only active ('created'/'running'/'stalled') dispatches
+            # or an 'unverified' dispatch awaiting manual receipt ingestion may record.
+            if dispatch_row["status"] in ("completed", "failed", "stopped", "circuit_broken"):
+                raise ConflictError(
+                    f"Cannot record receipt for settled dispatch {dispatch_id!r} "
+                    f"(status={dispatch_row['status']!r})",
+                    details={"dispatch_id": dispatch_id, "status": dispatch_row["status"]},
+                )
+
+            worker_row = conn.execute(
+                "SELECT worker_id, status FROM workers WHERE dispatch_id = ?", (dispatch_id,)
+            ).fetchone()
+            if worker_row is not None and worker_row["status"] in (
+                "stopped",
+                "timed_out",
+                "abandoned",
+            ):
+                raise ConflictError(
+                    f"Cannot record receipt for {worker_row['status']} worker {worker_row['worker_id']!r}",
+                    details={
+                        "worker_id": worker_row["worker_id"],
+                        "status": worker_row["status"],
+                    },
+                )
+
             receipt_id = f"rcpt-{dispatch_id}"
             try:
                 conn.execute(
@@ -2899,12 +3028,21 @@ class MaoStore:
                 raise ConflictError("Receipt already recorded for dispatch") from exc
 
             settled_status = "completed" if outcome == "succeeded" else "failed"
-            conn.execute(
-                "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
-                "progress_note = NULL, progress_updated_at = NULL "
-                "WHERE dispatch_id = ?",
-                (settled_status, now, dispatch_id),
-            )
+            if settled_status == "completed" and dispatch_row["status"] == "unverified":
+                conn.execute(
+                    "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
+                    "failure_count = 0, last_failure = NULL, "
+                    "progress_note = NULL, progress_updated_at = NULL "
+                    "WHERE dispatch_id = ?",
+                    (settled_status, now, dispatch_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
+                    "progress_note = NULL, progress_updated_at = NULL "
+                    "WHERE dispatch_id = ?",
+                    (settled_status, now, dispatch_id),
+                )
             self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             conn.execute(
                 "UPDATE tasks SET status = ?, pre_block_status = NULL, "
@@ -2913,9 +3051,6 @@ class MaoStore:
                 (settled_status, now, task_id),
             )
 
-            worker_row = conn.execute(
-                "SELECT worker_id FROM workers WHERE dispatch_id = ?", (dispatch_id,)
-            ).fetchone()
             sender = worker_row["worker_id"] if worker_row is not None else dispatch_id
 
             msg = self._send_message_conn(
@@ -3048,19 +3183,77 @@ class MaoStore:
         )
         return hashlib.sha256(encoded).hexdigest()
 
+    def _inspect_pending_receipt_conn(
+        self, conn: sqlite3.Connection, existing: sqlite3.Row
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Inspect a 'pending' mutation receipt to detect crashed owners vs active callers.
+
+        Returns:
+          ('alive', None) if an active owner still holds the slot (or owner is unknown),
+          ('recovered', response_dict) if the crashed owner already registered a worker,
+          ('reclaimed', None) if the crashed owner died before side effects and the row was deleted.
+        """
+        raw = existing["response_json"]
+        meta: dict[str, Any] = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except json.JSONDecodeError:
+                meta = {}
+
+        owner_pid = meta.get("_owner_pid")
+        if not isinstance(owner_pid, int) or isinstance(owner_pid, bool):
+            return "alive", None
+        if is_pid_alive(owner_pid):
+            return "alive", None
+
+        # Owner process is dead (e.g. SIGKILL mid-flight).
+        worker_id = meta.get("_worker_id")
+        if isinstance(worker_id, str) and worker_id:
+            w_row = conn.execute(
+                "SELECT * FROM workers WHERE worker_id = ?", (worker_id,)
+            ).fetchone()
+            if w_row is not None:
+                d_row = conn.execute(
+                    "SELECT * FROM dispatches WHERE dispatch_id = ?", (w_row["dispatch_id"],)
+                ).fetchone()
+                if d_row is not None:
+                    disp = self._hydrate_dispatch(conn, d_row)
+                    recovered: dict[str, Any] = {
+                        "dispatch": disp,
+                        "worker": _deserialize_worker(w_row),
+                        "launch_spec": meta.get("_launch_spec"),
+                    }
+                    now = utc_now_iso()
+                    conn.execute(
+                        "UPDATE mutation_receipts SET state = 'completed', response_json = ?, "
+                        "updated_at = ? WHERE request_id = ?",
+                        (json.dumps(recovered, sort_keys=True, default=str), now, existing["request_id"]),
+                    )
+                    return "recovered", recovered
+
+        conn.execute(
+            "DELETE FROM mutation_receipts WHERE request_id = ? AND state = 'pending'",
+            (existing["request_id"],),
+        )
+        return "reclaimed", None
+
     def begin_mutation_receipt(
         self, request_id: str, method: str, payload: dict[str, Any]
     ) -> tuple[str, dict[str, Any] | None]:
         """Claim a mutation idempotency slot.
 
         Returns ('started', None) if newly claimed, or ('completed', cached_response) if
-        replaying an identical completed request. Raises ConflictError on payload mismatch
-        or concurrent in-flight duplicate.
+        replaying an identical completed (or crash-recovered) request. Raises ConflictError
+        on payload mismatch or live concurrent duplicate.
         """
         req_clean = _require_non_empty_str(request_id, "request_id")
         method_clean = _require_non_empty_str(method, "method")
         payload_hash = self._hash_mutation_payload(payload)
         now = utc_now_iso()
+        pending_meta = json.dumps({"_owner_pid": os.getpid()}, sort_keys=True)
 
         with self._connect(write=True) as conn:
             existing = conn.execute(
@@ -3083,17 +3276,37 @@ class MaoStore:
                         else {}
                     )
                     return "completed", cached
-                raise ConflictError(
-                    f"Mutation request {req_clean!r} is already in progress.",
-                    details={"reason": "request_pending", "request_id": req_clean},
-                )
+                disp_state, recovered = self._inspect_pending_receipt_conn(conn, existing)
+                if disp_state == "recovered":
+                    assert recovered is not None
+                    return "completed", recovered
+                if disp_state == "alive":
+                    raise ConflictError(
+                        f"Mutation request {req_clean!r} is already in progress.",
+                        details={"reason": "request_pending", "request_id": req_clean},
+                    )
             conn.execute(
                 "INSERT INTO mutation_receipts "
-                "(request_id, method, payload_hash, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, 'pending', ?, ?)",
-                (req_clean, method_clean, payload_hash, now, now),
+                "(request_id, method, payload_hash, state, response_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'pending', ?, ?, ?)",
+                (req_clean, method_clean, payload_hash, pending_meta, now, now),
             )
             return "started", None
+
+    def checkpoint_mutation_receipt(
+        self, request_id: str, checkpoint: dict[str, Any]
+    ) -> None:
+        """Persist crash-recovery metadata on an in-flight 'pending' mutation receipt."""
+        req_clean = _require_non_empty_str(request_id, "request_id")
+        meta = dict(checkpoint)
+        meta["_owner_pid"] = os.getpid()
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            conn.execute(
+                "UPDATE mutation_receipts SET response_json = ?, updated_at = ? "
+                "WHERE request_id = ? AND state = 'pending'",
+                (json.dumps(meta, sort_keys=True, default=str), now, req_clean),
+            )
 
     def complete_mutation_receipt(
         self, request_id: str, response: dict[str, Any]
@@ -3127,21 +3340,80 @@ class MaoStore:
         method: str,
         payload: dict[str, Any],
         fn: Callable[[], dict[str, Any]],
+        *,
+        atomic: bool = True,
     ) -> tuple[dict[str, Any], bool]:
-        """Run fn() once per (request_id, method, payload); replay stored JSON on repeat."""
+        """Run fn() once per (request_id, method, payload); replay stored JSON on repeat.
+
+        When atomic=True (default, suitable for pure SQLite mutations), the idempotency check,
+        fn() write, and completed mutation receipt commit in a single BEGIN IMMEDIATE transaction
+        so crashes or SIGKILL can never leave stuck 'pending' rows or unrecorded duplicates.
+        """
         if request_id is None:
             return fn(), False
-        state, cached = self.begin_mutation_receipt(request_id, method, payload)
-        if state == "completed":
-            assert cached is not None
-            return cached, True
-        try:
+        if not atomic:
+            state, cached = self.begin_mutation_receipt(request_id, method, payload)
+            if state == "completed":
+                assert cached is not None
+                return cached, True
+            try:
+                result = fn()
+            except BaseException:
+                self.discard_mutation_receipt(request_id)
+                raise
+            self.complete_mutation_receipt(request_id, result)
+            return result, False
+
+        req_clean = _require_non_empty_str(request_id, "request_id")
+        method_clean = _require_non_empty_str(method, "method")
+        payload_hash = self._hash_mutation_payload(payload)
+        with self._connect(write=True) as conn:
+            existing = conn.execute(
+                "SELECT * FROM mutation_receipts WHERE request_id = ?", (req_clean,)
+            ).fetchone()
+            if existing is not None:
+                if existing["method"] != method_clean or existing["payload_hash"] != payload_hash:
+                    raise ConflictError(
+                        f"Mutation request {req_clean!r} was already used with different method or input.",
+                        details={
+                            "reason": "request_mismatch",
+                            "request_id": req_clean,
+                            "recorded_method": existing["method"],
+                        },
+                    )
+                if existing["state"] == "completed":
+                    cached = (
+                        json.loads(existing["response_json"])
+                        if existing["response_json"] is not None
+                        else {}
+                    )
+                    return cached, True
+                disp_state, recovered = self._inspect_pending_receipt_conn(conn, existing)
+                if disp_state == "recovered":
+                    assert recovered is not None
+                    return recovered, True
+                if disp_state == "alive":
+                    raise ConflictError(
+                        f"Mutation request {req_clean!r} is already in progress.",
+                        details={"reason": "request_pending", "request_id": req_clean},
+                    )
+
             result = fn()
-        except BaseException:
-            self.discard_mutation_receipt(request_id)
-            raise
-        self.complete_mutation_receipt(request_id, result)
-        return result, False
+            now = utc_now_iso()
+            conn.execute(
+                "INSERT INTO mutation_receipts "
+                "(request_id, method, payload_hash, state, response_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'completed', ?, ?, ?)",
+                (
+                    req_clean,
+                    method_clean,
+                    payload_hash,
+                    json.dumps(result, sort_keys=True, default=str),
+                    now,
+                    now,
+                ),
+            )
+            return result, False
 
     def get_mutation_receipt(self, request_id: str) -> dict[str, Any]:
         req_clean = _require_non_empty_str(request_id, "request_id")

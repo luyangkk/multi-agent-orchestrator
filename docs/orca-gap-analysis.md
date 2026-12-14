@@ -2,7 +2,7 @@
 
 - **Orca baseline studied**: `stablyai/orca` commit `8c923958` (SQLite schema v56), cloned outside this repository for source-only study; zero Orca code copied or vendored.
 - **`mao` baseline evaluated**: `multi-agent-orchestrator` commit `21c8a54` (Python 3.9+ stdlib, SQLite WAL, 32 unit/E2E tests).
-- **`mao` post-pass state**: Implemented in logical commits `637d188`, `b15485a`, and `783005a` (SQLite schema v2, 52 passing unit/E2E tests).
+- **`mao` post-pass state**: Implemented across logical commits `637d188`–`0e8c43d`, `fc98a4c`, and the hardening follow-up pass (SQLite schema v2, 61 passing unit/E2E tests).
 - **Target domain for `mao`**: Zero-dependency, headless, SSH-first CLI orchestration driven by a coordinator agent (Muse) or operator over local macOS/Ubuntu workspaces and non-interactive SSH hosts.
 
 ---
@@ -136,7 +136,7 @@ Ordered strictly by **known dispatch blocker + correctness/robustness first, the
 | 9 | **F6**: Mutation idempotency (`--request-id` + `request show`/`list`) | Robustness / Semantics | M | **Implemented** (`783005a`: `mao/db.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
 | 10 | **F7 + F8**: Cursor-based `worker read` (`--cursor`, `--max-bytes`), `--body-file`/`--summary-file`, `check --limit`, `MAO_*` env fallbacks | Ergonomics / Scale | S | **Implemented** (`783005a`: `mao/db.py`, `mao/worker.py`, `mao/cli.py`; `tests/test_orca_semantics.py`) |
 
-All 10 prioritized backlog items (C1–C7 and F1–F8) were implemented and verified across 52 unit and end-to-end tests (`python3 -m unittest discover -s tests -v`).
+All 10 prioritized backlog items (C1–C7 and F1–F8) plus review hardening (terminal-dispatch/worker receipt fencing, atomic single-transaction mutation idempotency & `--wait` SIGINT/crash recovery, UTF-8 lossless cursor pagination, env-fallback isolation, open-gate run completion guard, exit-claim-before-ingest ordering, and multi-process concurrency stress coverage) were implemented and verified across 61 unit and end-to-end tests (`python3 -W error -m unittest discover -s tests -v`).
 
 ---
 
