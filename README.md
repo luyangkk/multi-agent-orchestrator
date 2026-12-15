@@ -1,5 +1,7 @@
 # Multi-Agent Orchestrator (`mao`)
 
+[![CI](https://github.com/luyangkk/multi-agent-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/luyangkk/multi-agent-orchestrator/actions/workflows/ci.yml) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 A zero-dependency Python 3 headless orchestration CLI and coordinator skill for dispatching coding and research agents (**Claude Code**, **Antigravity CLI `agy`**, and **`generic`/Codex** templates) across local and SSH-connected macOS/Ubuntu machines — with DAG tasks, decision gates, acceptance contracts, evidence-based agent routing, and verifiable receipts.
 
 ## Core Features
