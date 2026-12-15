@@ -153,7 +153,8 @@ _WORKERS_TABLE_SQL = """
         last_result_size INTEGER NOT NULL DEFAULT 0,
         started_at TEXT,
         ended_at TEXT,
-        released_at TEXT
+        released_at TEXT,
+        created_at TEXT
     )
 """
 
@@ -289,6 +290,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_dispatches_run ON dispatches(run_id)",
     "CREATE INDEX IF NOT EXISTS idx_workers_run_status ON workers(run_id, status)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_one_active_per_task ON workers(task_id) WHERE status IN ('starting', 'running', 'stalled')",
     "CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(run_id, recipient, acked_at)",
     "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id)",
     "CREATE INDEX IF NOT EXISTS idx_gates_task_status ON gates(task_id, status)",
@@ -411,6 +413,7 @@ def _deserialize_worker(row: sqlite3.Row) -> dict[str, Any]:
         "started_at": row["started_at"],
         "ended_at": row["ended_at"],
         "released_at": row["released_at"],
+        "created_at": row["created_at"] if "created_at" in keys else None,
     }
 
 
@@ -595,6 +598,18 @@ class MaoStore:
             if "reply_to" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
 
+    def _migrate_v2_to_v3(self, conn: sqlite3.Connection) -> None:
+        """Upgrade a schema v2 database to schema v3 without data loss."""
+        if self._table_exists(conn, "workers"):
+            wrk_cols = self._table_columns(conn, "workers")
+            if "created_at" not in wrk_cols:
+                conn.execute("ALTER TABLE workers ADD COLUMN created_at TEXT")
+            conn.execute(
+                "UPDATE workers SET created_at = ("
+                "  SELECT d.created_at FROM dispatches d WHERE d.dispatch_id = workers.dispatch_id"
+                ") WHERE created_at IS NULL"
+            )
+
     def _init_schema(self) -> None:
         # Fast path: avoid acquiring a SQLite write lock (BEGIN IMMEDIATE + DDL) on every
         # CLI invocation once the database is already at SCHEMA_VERSION in WAL mode.
@@ -626,8 +641,10 @@ class MaoStore:
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
                 has_existing_tables = self._table_exists(conn, "runs")
-                if has_existing_tables and version < SCHEMA_VERSION:
+                if has_existing_tables and version < 2:
                     self._migrate_v0_to_v2(conn)
+                if has_existing_tables and version < 3:
+                    self._migrate_v2_to_v3(conn)
                 for stmt in _SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 if version < SCHEMA_VERSION:
@@ -1711,6 +1728,7 @@ class MaoStore:
         retry_of: str | None = None,
         change_summary: str = "",
         dispatch_id: str | None = None,
+        allow_supersede_created: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(change_summary, str):
             raise ValidationError("change_summary must be a string")
@@ -1758,6 +1776,22 @@ class MaoStore:
                     f"({active_worker['worker_id']}, status={active_worker['status']})",
                     details={"worker_id": active_worker["worker_id"]},
                 )
+
+            if not allow_supersede_created:
+                existing_created = conn.execute(
+                    "SELECT dispatch_id FROM dispatches "
+                    "WHERE task_id = ? AND status = 'created' LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if existing_created is not None:
+                    raise ConflictError(
+                        f"Task {task_id!r} already has an unstarted dispatch "
+                        f"({existing_created['dispatch_id']})",
+                        details={
+                            "task_id": task_id,
+                            "dispatch_id": existing_created["dispatch_id"],
+                        },
+                    )
 
             max_attempt_row = conn.execute(
                 "SELECT COALESCE(MAX(attempt), 0) AS max_attempt "
@@ -2077,6 +2111,23 @@ class MaoStore:
 
         with self._connect(write=True) as conn:
             dispatch_row = self._get_dispatch_row(conn, dispatch_id)
+            task_row = self._get_task_row(conn, dispatch_row["task_id"])
+
+            if dispatch_row["status"] != "created":
+                raise ConflictError(
+                    f"Cannot register worker for dispatch {dispatch_id!r} in status "
+                    f"{dispatch_row['status']!r}",
+                    details={"dispatch_id": dispatch_id, "status": dispatch_row["status"]},
+                )
+            if task_row["current_dispatch_id"] != dispatch_id:
+                raise ConflictError(
+                    f"Cannot register worker for stale dispatch {dispatch_id!r} "
+                    f"(current dispatch is {task_row['current_dispatch_id']!r})",
+                    details={
+                        "dispatch_id": dispatch_id,
+                        "current_dispatch_id": task_row["current_dispatch_id"],
+                    },
+                )
 
             if conn.execute(
                 "SELECT 1 FROM workers WHERE worker_id = ? OR dispatch_id = ?",
@@ -2087,14 +2138,31 @@ class MaoStore:
                     f"or worker_id {final_worker_id!r}"
                 )
 
+            if status in _ACTIVE_WORKER_STATUSES:
+                existing_active = conn.execute(
+                    "SELECT worker_id, status FROM workers "
+                    "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                    (dispatch_row["task_id"],),
+                ).fetchone()
+                if existing_active is not None:
+                    raise ConflictError(
+                        f"Task {dispatch_row['task_id']!r} already has an active worker "
+                        f"({existing_active['worker_id']}, status={existing_active['status']})",
+                        details={
+                            "task_id": dispatch_row["task_id"],
+                            "worker_id": existing_active["worker_id"],
+                        },
+                    )
+
             try:
                 conn.execute(
                     "INSERT INTO workers "
                     "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
                     "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
                     "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
-                    "pid, pgid, supervisor_pid, log_file, result_file, status, last_heartbeat_at, started_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "pid, pgid, supervisor_pid, log_file, result_file, status, last_heartbeat_at, "
+                    "started_at, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         final_worker_id,
                         dispatch_id,
@@ -2121,11 +2189,12 @@ class MaoStore:
                         status,
                         last_heartbeat_at,
                         started_at,
+                        now,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ConflictError(
-                    f"Worker already registered for dispatch {dispatch_id!r}"
+                    f"Worker registration conflict for task {dispatch_row['task_id']!r} / dispatch {dispatch_id!r}"
                 ) from exc
 
             if status == "running":
@@ -2136,11 +2205,34 @@ class MaoStore:
                 )
                 conn.execute(
                     "UPDATE tasks SET status = 'running', updated_at = ? "
-                    "WHERE task_id = ? AND status IN ('dispatched', 'ready')",
-                    (now, dispatch_row["task_id"]),
+                    "WHERE task_id = ? AND current_dispatch_id = ? AND status IN ('dispatched', 'ready')",
+                    (now, dispatch_row["task_id"], dispatch_id),
                 )
 
             return _deserialize_worker(self._get_worker_row(conn, final_worker_id))
+
+    def start_dispatch_and_worker(
+        self,
+        task_id: str,
+        *,
+        build_worker_kwargs: Callable[[dict[str, Any]], dict[str, Any]],
+        retry_of: str | None = None,
+        change_summary: str = "",
+        dispatch_id: str | None = None,
+        allow_supersede_created: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Atomically create a dispatch and register its worker in one write transaction."""
+        with self._connect(write=True):
+            dispatch = self.create_dispatch(
+                task_id=task_id,
+                retry_of=retry_of,
+                change_summary=change_summary,
+                dispatch_id=dispatch_id,
+                allow_supersede_created=allow_supersede_created,
+            )
+            worker_kwargs = build_worker_kwargs(dispatch)
+            worker = self.register_worker(dispatch["dispatch_id"], **worker_kwargs)
+            return dispatch, worker
 
     def get_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
         with self._connect(write=False) as conn:
@@ -2166,6 +2258,46 @@ class MaoStore:
                 tuple(params),
             ).fetchall()
             return [_deserialize_worker(r) for r in rows]
+
+    def list_workers_needing_refresh(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Return active workers plus terminal workers whose dispatch is still nonterminal."""
+        clauses = [
+            "(w.status IN ('starting', 'running', 'stalled') "
+            "OR d.status IN ('created', 'running', 'stalled'))"
+        ]
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("w.run_id = ?")
+            params.append(run_id)
+        where = " AND ".join(clauses)
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                "SELECT w.* FROM workers w "
+                "JOIN dispatches d ON d.dispatch_id = w.dispatch_id "
+                f"WHERE {where} ORDER BY w.rowid ASC",
+                tuple(params),
+            ).fetchall()
+            return [_deserialize_worker(r) for r in rows]
+
+    def record_supervisor_pid(
+        self, worker_or_dispatch_id: str, supervisor_pid: int
+    ) -> dict[str, Any]:
+        """Persist supervisor_pid if not already recorded (race-safe COALESCE)."""
+        if (
+            not isinstance(supervisor_pid, int)
+            or isinstance(supervisor_pid, bool)
+            or supervisor_pid <= 0
+        ):
+            raise ValidationError("supervisor_pid must be a positive integer")
+        with self._connect(write=True) as conn:
+            row = self._get_worker_row(conn, worker_or_dispatch_id)
+            actual_worker_id = row["worker_id"]
+            conn.execute(
+                "UPDATE workers SET supervisor_pid = COALESCE(supervisor_pid, ?) "
+                "WHERE worker_id = ?",
+                (supervisor_pid, actual_worker_id),
+            )
+            return _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
 
     def update_worker(
         self,
@@ -2255,6 +2387,7 @@ class MaoStore:
         *,
         pid: int,
         pgid: int,
+        supervisor_pid: int | None = None,
         started_at: str | None = None,
         last_log_size: int = 0,
         last_result_size: int = 0,
@@ -2266,12 +2399,36 @@ class MaoStore:
             actual_worker_id = row["worker_id"]
             if row["status"] != "starting":
                 return False, _deserialize_worker(row)
+            disp_row = self._get_dispatch_row(conn, row["dispatch_id"])
+            task_row = self._get_task_row(conn, row["task_id"])
+            if (
+                disp_row["status"] in TERMINAL_DISPATCH_STATUSES
+                or task_row["current_dispatch_id"] != row["dispatch_id"]
+            ):
+                conn.execute(
+                    "UPDATE workers SET status = 'stopped', ended_at = COALESCE(ended_at, ?), "
+                    "termination_reason = COALESCE(termination_reason, 'dispatch_settled'), "
+                    "supervisor_pid = COALESCE(supervisor_pid, ?) "
+                    "WHERE worker_id = ? AND status = 'starting'",
+                    (now, supervisor_pid, actual_worker_id),
+                )
+                return False, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
             cur = conn.execute(
                 "UPDATE workers SET status = 'running', pid = ?, pgid = ?, "
+                "supervisor_pid = COALESCE(supervisor_pid, ?), "
                 "started_at = COALESCE(started_at, ?), last_heartbeat_at = ?, "
                 "last_log_size = ?, last_result_size = ? "
                 "WHERE worker_id = ? AND status = 'starting'",
-                (pid, pgid, now, now, last_log_size, last_result_size, actual_worker_id),
+                (
+                    pid,
+                    pgid,
+                    supervisor_pid,
+                    now,
+                    now,
+                    last_log_size,
+                    last_result_size,
+                    actual_worker_id,
+                ),
             )
             claimed = cur.rowcount == 1
             if claimed:
@@ -2283,8 +2440,8 @@ class MaoStore:
                 )
                 conn.execute(
                     "UPDATE tasks SET status = 'running', updated_at = ? "
-                    "WHERE task_id = ? AND status IN ('dispatched', 'ready')",
-                    (now, row["task_id"]),
+                    "WHERE task_id = ? AND current_dispatch_id = ? AND status IN ('dispatched', 'ready')",
+                    (now, row["task_id"], row["dispatch_id"]),
                 )
             return claimed, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
 
@@ -2293,6 +2450,18 @@ class MaoStore:
         with self._connect(write=True) as conn:
             row = self._get_worker_row(conn, worker_id)
             actual_worker_id = row["worker_id"]
+            disp_row = self._get_dispatch_row(conn, row["dispatch_id"])
+            if disp_row["status"] in TERMINAL_DISPATCH_STATUSES:
+                return False, _deserialize_worker(row)
+            has_rcpt = (
+                conn.execute(
+                    "SELECT 1 FROM receipts WHERE dispatch_id = ? LIMIT 1",
+                    (row["dispatch_id"],),
+                ).fetchone()
+                is not None
+            )
+            if has_rcpt:
+                return False, _deserialize_worker(row)
             cur = conn.execute(
                 "UPDATE workers SET status = 'stalled', stalled_alerted = 1 "
                 "WHERE worker_id = ? AND status IN ('running', 'stalled') AND stalled_alerted = 0",
@@ -2355,6 +2524,93 @@ class MaoStore:
             )
             claimed = cur.rowcount == 1
             return claimed, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+
+    def settle_worker_and_dispatch(
+        self,
+        worker_or_dispatch_id: str,
+        worker_status: str,
+        *,
+        dispatch_status: str | None = None,
+        allowed_from: tuple[str, ...] = ACTIVE_WORKER_STATUSES,
+        exit_code: int | None = None,
+        ended_at: str | None = None,
+        termination_reason: str | None = None,
+        last_log_size: int | None = None,
+        last_result_size: int | None = None,
+        last_failure: str | None = None,
+        increment_failure: bool = False,
+        circuit_break_threshold: int = DEFAULT_CIRCUIT_BREAK_FAILURES,
+        mark_task_failed: bool = True,
+        task_only_if_statuses: tuple[str, ...] | None = None,
+        respect_open_gates: bool = True,
+        skip_dispatch_if_receipt: bool = False,
+        message_builder: Callable[
+            [dict[str, Any], dict[str, Any], bool], dict[str, Any] | None
+        ]
+        | None = None,
+    ) -> dict[str, Any]:
+        """Atomically settle worker, dispatch, task, questions, and optional message in one transaction."""
+        now = ended_at or utc_now_iso()
+        with self._connect(write=True) as conn:
+            claimed_worker, worker = self.claim_worker_terminal(
+                worker_or_dispatch_id,
+                worker_status,
+                exit_code=exit_code,
+                ended_at=now,
+                termination_reason=termination_reason,
+                last_log_size=last_log_size,
+                last_result_size=last_result_size,
+                allowed_from=allowed_from,
+            )
+            dispatch_id = worker["dispatch_id"]
+            has_rcpt = self.has_receipt(dispatch_id)
+            if not claimed_worker:
+                return {
+                    "claimed_worker": False,
+                    "claimed_dispatch": False,
+                    "task_failed": False,
+                    "has_receipt": has_rcpt,
+                    "worker": worker,
+                    "dispatch": self.get_dispatch(dispatch_id),
+                    "message": None,
+                }
+
+            claimed_dispatch = False
+            task_failed = False
+            if dispatch_status is not None and not (skip_dispatch_if_receipt and has_rcpt):
+                claimed_dispatch, dispatch = self.claim_dispatch_terminal(
+                    dispatch_id,
+                    dispatch_status,
+                    ended_at=now,
+                    last_failure=last_failure,
+                    increment_failure=increment_failure,
+                    circuit_break_threshold=circuit_break_threshold,
+                )
+                if mark_task_failed and claimed_dispatch:
+                    task_failed = self.mark_task_failed_if_current(
+                        worker["task_id"],
+                        dispatch_id,
+                        only_if_statuses=task_only_if_statuses,
+                        respect_open_gates=respect_open_gates,
+                    )
+            else:
+                dispatch = self.get_dispatch(dispatch_id)
+
+            message: dict[str, Any] | None = None
+            if message_builder is not None:
+                msg_kwargs = message_builder(worker, dispatch, has_rcpt)
+                if msg_kwargs is not None:
+                    message = self._send_message_conn(conn, worker["run_id"], **msg_kwargs)
+
+            return {
+                "claimed_worker": True,
+                "claimed_dispatch": claimed_dispatch,
+                "task_failed": task_failed,
+                "has_receipt": has_rcpt,
+                "worker": worker,
+                "dispatch": dispatch,
+                "message": message,
+            }
 
     def release_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
         now = utc_now_iso()

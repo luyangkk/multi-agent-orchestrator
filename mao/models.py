@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 RUN_STATUSES = ("active", "stopped", "completed")
 TASK_STATUSES = (
@@ -71,6 +71,7 @@ ADAPTER_NAMES = ("claude", "agy", "generic")
 
 DEFAULT_TIMEOUT_SEC = 1800
 DEFAULT_STALL_TIMEOUT_SEC = 300
+DEFAULT_STARTUP_GRACE_SEC = 30
 DEFAULT_CIRCUIT_BREAK_FAILURES = 3
 DEFAULT_COORDINATOR_RECIPIENT = "coordinator"
 
