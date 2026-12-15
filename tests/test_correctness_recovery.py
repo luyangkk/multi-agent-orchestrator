@@ -269,6 +269,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         wrk = migrated.get_worker("wrk-d-v0")
         self.assertIsNone(wrk["supervisor_pid"])
         self.assertIsNone(wrk["termination_reason"])
+        self.assertEqual(wrk["created_at"], now)
         self.assertEqual(migrated.get_receipt("d-v0")["summary"], "All done")
         msgs = migrated.list_messages(run_id="run-v0")
         self.assertEqual(len(msgs), 1)
@@ -838,6 +839,740 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"Concurrent reply failed: {res.stderr}")
         winners = [json.loads(r.stdout) for r in rep_results if not json.loads(r.stdout)["duplicate"]]
         self.assertEqual(len(winners), 1)
+
+    # ------------------------------------------------------------------
+    # 7. Batch 1 regressions: v2->v3 migration, F-02, F-03, F-04, A-01, A-03
+    # ------------------------------------------------------------------
+
+    def _spawn_detached_sleeper(self, seconds: int = 30) -> int:
+        spawner = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import subprocess, sys; "
+                    f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({seconds})'], "
+                    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+                    "start_new_session=True); "
+                    "print(p.pid)"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        pid = int(spawner.stdout.strip())
+        self._orphan_pids.append(pid)
+        return pid
+
+    def test_v2_to_v3_migration_backfills_worker_created_at_and_enforces_active_index(self) -> None:
+        v2_dir = self.tmp_dir / "v2-state"
+        v2_dir.mkdir(parents=True, exist_ok=True)
+        db_path = v2_dir / "state.db"
+        now = "2026-01-15T12:00:00Z"
+
+        # Construct a genuine schema v2 database (without workers.created_at or active unique index).
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, name TEXT NOT NULL, objective TEXT NOT NULL DEFAULT '', "
+            "status TEXT NOT NULL CHECK(status IN ('active','stopped','completed')), metadata_json TEXT NOT NULL DEFAULT '{}', "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE tasks (task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), "
+            "slug TEXT NOT NULL, title TEXT NOT NULL, brief_path TEXT NOT NULL, task_dir TEXT NOT NULL, "
+            "result_file TEXT, status TEXT NOT NULL CHECK(status IN ('pending','ready','dispatched','running','completed','failed','blocked')), "
+            "pre_block_status TEXT, current_dispatch_id TEXT, "
+            "verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK(verification_status IN ('unverified','verified','internal-only')), "
+            "verification_notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, slug))"
+        )
+        conn.execute(
+            "CREATE TABLE task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(task_id), "
+            "depends_on_task_id TEXT NOT NULL REFERENCES tasks(task_id), PRIMARY KEY (task_id, depends_on_task_id))"
+        )
+        conn.execute(
+            "CREATE TABLE dispatches (dispatch_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(task_id), "
+            "run_id TEXT NOT NULL REFERENCES runs(run_id), attempt INTEGER NOT NULL, "
+            "retry_of TEXT REFERENCES dispatches(dispatch_id), change_summary TEXT NOT NULL DEFAULT '', "
+            "task_dir TEXT NOT NULL, brief_path TEXT NOT NULL, "
+            "status TEXT NOT NULL CHECK(status IN ('created','running','completed','failed','stopped','stalled','unverified','circuit_broken')), "
+            "failure_count INTEGER NOT NULL DEFAULT 0, last_failure TEXT, progress_note TEXT, progress_updated_at TEXT, "
+            "created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE workers (worker_id TEXT PRIMARY KEY, dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id), "
+            "task_id TEXT NOT NULL REFERENCES tasks(task_id), run_id TEXT NOT NULL REFERENCES runs(run_id), "
+            "adapter TEXT NOT NULL CHECK(adapter IN ('claude','agy','generic')), host TEXT NOT NULL DEFAULT 'local', "
+            "workdir TEXT NOT NULL, model TEXT, effort TEXT, permission_mode TEXT, "
+            "allowed_tools_json TEXT NOT NULL DEFAULT '[]', disallowed_tools_json TEXT NOT NULL DEFAULT '[]', "
+            "skip_permissions INTEGER NOT NULL DEFAULT 0, timeout_sec INTEGER NOT NULL, stall_timeout_sec INTEGER NOT NULL, "
+            "command_json TEXT NOT NULL, prompt_prefix TEXT, pid INTEGER, pgid INTEGER, supervisor_pid INTEGER, "
+            "log_file TEXT NOT NULL, result_file TEXT, "
+            "status TEXT NOT NULL CHECK(status IN ('starting','running','exited','stopped','timed_out','stalled','released','abandoned')), "
+            "exit_code INTEGER, termination_reason TEXT, stalled_alerted INTEGER NOT NULL DEFAULT 0, "
+            "last_heartbeat_at TEXT, last_log_size INTEGER NOT NULL DEFAULT 0, last_result_size INTEGER NOT NULL DEFAULT 0, "
+            "started_at TEXT, ended_at TEXT, released_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO runs VALUES ('run-v2', 'V2', 'Goal', 'active', '{}', ?, ?)", (now, now)
+        )
+        conn.execute(
+            "INSERT INTO tasks VALUES ('t-v2', 'run-v2', 'v2', 'V2 Task', '/tmp/TASK.md', '/tmp', NULL, "
+            "'running', NULL, 'd-v2-1', 'unverified', NULL, ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO dispatches VALUES ('d-v2-1', 't-v2', 'run-v2', 1, NULL, '', '/tmp', '/tmp/TASK.md', "
+            "'running', 0, NULL, NULL, NULL, ?, ?, NULL)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO workers VALUES ('wrk-d-v2-1', 'd-v2-1', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
+            "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"echo\"]', NULL, 1234, 1234, 5678, "
+            "'/tmp/w.log', NULL, 'running', NULL, NULL, 0, ?, 0, 0, ?, NULL, NULL)",
+            (now, now),
+        )
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+        conn.close()
+
+        migrated = MaoStore(v2_dir)
+        check_conn = sqlite3.connect(str(db_path))
+        self.assertEqual(check_conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual(check_conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        idx_row = check_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_workers_one_active_per_task'"
+        ).fetchone()
+        self.assertIsNotNone(idx_row)
+
+        # Backfilled created_at matches dispatches.created_at
+        w1 = migrated.get_worker("wrk-d-v2-1")
+        self.assertEqual(w1["created_at"], now)
+
+        # Partial unique index physically blocks inserting a second active worker for the same task
+        check_conn.execute(
+            "INSERT INTO dispatches VALUES ('d-v2-2', 't-v2', 'run-v2', 2, 'd-v2-1', '', '/tmp', '/tmp/TASK.md', "
+            "'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
+            (now,),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            check_conn.execute(
+                "INSERT INTO workers VALUES ('wrk-d-v2-2', 'd-v2-2', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
+                "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"echo\"]', NULL, NULL, NULL, NULL, "
+                "'/tmp/w2.log', NULL, 'starting', NULL, NULL, 0, NULL, 0, 0, NULL, NULL, NULL, ?)",
+                (now,),
+            )
+        # Multiple terminal workers for the same task are still allowed by the partial index
+        check_conn.execute(
+            "INSERT INTO workers VALUES ('wrk-d-v2-2', 'd-v2-2', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
+            "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"echo\"]', NULL, NULL, NULL, NULL, "
+            "'/tmp/w2.log', NULL, 'exited', 0, 'normal_exit', 0, NULL, 0, 0, NULL, ?, NULL, ?)",
+            (now, now),
+        )
+        check_conn.commit()
+        check_conn.close()
+
+    def test_f02_atomic_start_claim_guards_and_concurrent_worker_start_race(self) -> None:
+        run = self.store.create_run(name="F02 Run", run_id="run-f02")
+        t1_dir, b1 = self._brief("f02-unit")
+        t1 = self.store.create_task(run["run_id"], "f02-unit", str(b1), task_dir=str(t1_dir))
+
+        # 1. allow_supersede_created=False refuses superseding an unstarted 'created' dispatch
+        d1 = self.store.create_dispatch(t1["task_id"])
+        with self.assertRaises(ConflictError):
+            self.store.create_dispatch(t1["task_id"], allow_supersede_created=False)
+
+        # 2. Superseding d1 marks d1 'stopped'; register_worker MUST reject stopped/stale d1
+        d2 = self.store.create_dispatch(t1["task_id"])
+        self.assertEqual(self.store.get_dispatch(d1["dispatch_id"])["status"], "stopped")
+        with self.assertRaises(ConflictError):
+            self.store.register_worker(
+                d1["dispatch_id"],
+                adapter="generic",
+                workdir=str(t1_dir),
+                command=["/bin/true"],
+                log_file=str(t1_dir / "d1.log"),
+                status="starting",
+            )
+
+        # 3. claim_worker_running refuses a 'starting' worker if its dispatch was settled/superseded
+        w2 = self.store.register_worker(
+            d2["dispatch_id"],
+            adapter="generic",
+            workdir=str(t1_dir),
+            command=["/bin/true"],
+            log_file=str(t1_dir / "d2.log"),
+            status="starting",
+        )
+        self.store.claim_dispatch_terminal(d2["dispatch_id"], "stopped", last_failure="Superseded")
+        self.store.mark_task_failed_if_current(t1["task_id"], d2["dispatch_id"])
+        claimed_run, w2_after = self.store.claim_worker_running(w2["worker_id"], pid=99991, pgid=99991)
+        self.assertFalse(claimed_run)
+        self.assertEqual(w2_after["status"], "stopped")
+        self.assertEqual(w2_after["termination_reason"], "dispatch_settled")
+        self.assertEqual(self.store.get_task(t1["task_id"])["status"], "failed")
+
+        # 4. Multi-process concurrent `mao worker start` race: both without and with post-create_dispatch delay
+        shim_dir = self.tmp_dir / "race_shim"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        (shim_dir / "sitecustomize.py").write_text(
+            "import time\n"
+            "from mao.db import MaoStore\n"
+            "_orig_create = MaoStore.create_dispatch\n"
+            "def _delayed_create(self, *args, **kwargs):\n"
+            "    res = _orig_create(self, *args, **kwargs)\n"
+            "    time.sleep(0.15)\n"
+            "    return res\n"
+            "MaoStore.create_dispatch = _delayed_create\n",
+            encoding="utf-8",
+        )
+
+        for slug, use_shim in (("f02-race-direct", False), ("f02-race-delayed", True)):
+            with self.subTest(slug=slug, use_shim=use_shim):
+                t_race_dir, b_race = self._brief(slug)
+                t_race = self.store.create_task(
+                    run["run_id"], slug, str(b_race), task_dir=str(t_race_dir)
+                )
+
+                def _launch_cli(_idx: int, tid: str = t_race["task_id"], shim: bool = use_shim) -> subprocess.CompletedProcess:
+                    env = os.environ.copy()
+                    for k in list(env):
+                        if k.startswith("MAO_"):
+                            del env[k]
+                    py_parts = [str(shim_dir), str(REPO_ROOT)] if shim else [str(REPO_ROOT)]
+                    env["PYTHONPATH"] = os.pathsep.join(py_parts)
+                    return subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "mao",
+                            "--json",
+                            "--state-dir",
+                            str(self.state_dir),
+                            "worker",
+                            "start",
+                            "--task",
+                            tid,
+                            "--agent",
+                            "generic",
+                            "--timeout",
+                            "10",
+                            "--",
+                            sys.executable,
+                            "-c",
+                            "import time; time.sleep(5)",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=15,
+                    )
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    results = list(ex.map(_launch_cli, range(4)))
+
+                successes = [r for r in results if r.returncode == 0]
+                conflicts = [r for r in results if r.returncode == 5]
+                self.assertEqual(
+                    len(successes),
+                    1,
+                    f"Expected exactly 1 winning worker start; rcs={[r.returncode for r in results]}, "
+                    f"stderrs={[r.stderr for r in results]}",
+                )
+                self.assertEqual(len(conflicts), 3)
+
+                dispatches = self.store.list_dispatches(task_id=t_race["task_id"])
+                workers = [
+                    w
+                    for w in self.store.list_workers(run_id=run["run_id"])
+                    if w["task_id"] == t_race["task_id"]
+                ]
+                self.assertEqual(len(dispatches), 1)
+                self.assertEqual(len(workers), 1)
+                self.assertNotEqual(dispatches[0]["status"], "stopped")
+                self.assertIn(workers[0]["status"], ("starting", "running"))
+                # Clean up winning worker
+                self.wm.stop_worker(workers[0]["worker_id"], reason="Test cleanup")
+
+    def test_f03_crash_injection_reconciles_stranded_workers_idempotently(self) -> None:
+        run = self.store.create_run(name="F03 Stranded", run_id="run-f03")
+
+        def _make_running_worker(slug: str) -> tuple[Path, dict, dict, dict, dict]:
+            t_dir, brief = self._brief(slug)
+            task = self.store.create_task(run["run_id"], slug, str(brief), task_dir=str(t_dir))
+            disp = self.store.create_dispatch(task["task_id"])
+            wrk = self.store.register_worker(
+                disp["dispatch_id"],
+                adapter="generic",
+                workdir=str(t_dir),
+                command=["/bin/true"],
+                log_file=str(t_dir / f"{slug}.log"),
+                status="running",
+            )
+            q = self.store.ask_question(
+                run["run_id"],
+                f"Question on {slug}?",
+                asker=wrk["worker_id"],
+                dispatch_id=disp["dispatch_id"],
+            )["question"]
+            return t_dir, task, disp, wrk, q
+
+        # (a) Stranded 'exited' without receipt -> refresh_worker settles unverified + 1 escalation
+        _, t_ex, d_ex, w_ex, q_ex = _make_running_worker("f03-exited")
+        self.store.claim_worker_terminal(
+            w_ex["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
+        )
+        self.assertEqual(self.store.get_dispatch(d_ex["dispatch_id"])["status"], "running")
+        self.wm.refresh_worker(w_ex["worker_id"])
+        self.wm.refresh_worker(w_ex["worker_id"])
+        self.assertEqual(self.store.get_dispatch(d_ex["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_ex["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_question(q_ex["question_id"])["status"], "closed")
+        escs_ex = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+            if m["dispatch_id"] == d_ex["dispatch_id"]
+        ]
+        self.assertEqual(len(escs_ex), 1)
+
+        # (b) Stranded 'exited' WITH valid receipt file -> refresh_active_workers ingests receipt
+        t_rc_dir, t_rc, d_rc, w_rc, q_rc = _make_running_worker("f03-exited-rcpt")
+        rcpt_path = t_rc_dir / f"{d_rc['dispatch_id']}.receipt.json"
+        rcpt_path.write_text(
+            json.dumps(
+                {
+                    "dispatch_id": d_rc["dispatch_id"],
+                    "outcome": "succeeded",
+                    "summary": "Recovered receipt after crash",
+                    "files_changed": [],
+                    "remaining_work": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.claim_worker_terminal(
+            w_rc["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
+        )
+        self.wm.refresh_active_workers(run_id=run["run_id"])
+        self.wm.refresh_active_workers(run_id=run["run_id"])
+        self.assertEqual(self.store.get_dispatch(d_rc["dispatch_id"])["status"], "completed")
+        self.assertEqual(self.store.get_task(t_rc["task_id"])["status"], "completed")
+        self.assertEqual(self.store.get_question(q_rc["question_id"])["status"], "closed")
+        done_rc = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["worker_done"])
+            if m["dispatch_id"] == d_rc["dispatch_id"]
+        ]
+        self.assertEqual(len(done_rc), 1)
+
+        # (c) Stranded 'stopped' -> retried stop_worker settles dispatch='stopped' + 1 info message
+        _, t_st, d_st, w_st, q_st = _make_running_worker("f03-stopped")
+        self.store.claim_worker_terminal(
+            w_st["worker_id"], "stopped", termination_reason="stopped_by_coordinator"
+        )
+        self.wm.stop_worker(w_st["worker_id"], reason="Retry stop after crash")
+        self.wm.stop_worker(w_st["worker_id"], reason="Third stop")
+        self.assertEqual(self.store.get_dispatch(d_st["dispatch_id"])["status"], "stopped")
+        self.assertEqual(self.store.get_task(t_st["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_question(q_st["question_id"])["status"], "closed")
+        info_st = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
+            if m["dispatch_id"] == d_st["dispatch_id"]
+        ]
+        self.assertEqual(len(info_st), 1)
+
+        # (d) Stranded 'abandoned' -> retried abandon_worker settles dispatch='failed' + 1 info message
+        _, t_ab, d_ab, w_ab, q_ab = _make_running_worker("f03-abandoned")
+        self.store.claim_worker_terminal(
+            w_ab["worker_id"], "abandoned", termination_reason="abandoned"
+        )
+        ab1 = self.wm.abandon_worker(w_ab["worker_id"], reason="Retry abandon after crash")
+        ab2 = self.wm.abandon_worker(w_ab["worker_id"], reason="Third abandon")
+        self.assertFalse(ab1["already_settled"])
+        self.assertTrue(ab2["already_settled"])
+        self.assertEqual(self.store.get_dispatch(d_ab["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_ab["dispatch_id"])["failure_count"], 0)
+        self.assertEqual(self.store.get_task(t_ab["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_question(q_ab["question_id"])["status"], "closed")
+        info_ab = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
+            if m["dispatch_id"] == d_ab["dispatch_id"]
+        ]
+        self.assertEqual(len(info_ab), 1)
+
+        # (e) Stranded 'timed_out' -> refresh_active_workers settles dispatch='failed' + 1 escalation
+        _, t_to, d_to, w_to, q_to = _make_running_worker("f03-timed-out")
+        self.store.claim_worker_terminal(
+            w_to["worker_id"], "timed_out", termination_reason="timeout"
+        )
+        self.wm.refresh_active_workers(run_id=run["run_id"])
+        self.wm.refresh_worker(w_to["worker_id"])
+        self.assertEqual(self.store.get_dispatch(d_to["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_to["dispatch_id"])["failure_count"], 1)
+        self.assertEqual(self.store.get_task(t_to["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_question(q_to["question_id"])["status"], "closed")
+        escs_to = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+            if m["dispatch_id"] == d_to["dispatch_id"]
+        ]
+        self.assertEqual(len(escs_to), 1)
+
+        # (f) Interrupting stop_worker DURING terminate_process_group still leaves DB atomically settled
+        t_int_dir, b_int = self._brief("f03-stop-interrupt")
+        t_int = self.store.create_task(run["run_id"], "f03-stop-interrupt", str(b_int), task_dir=str(t_int_dir))
+        d_int = self.store.create_dispatch(t_int["task_id"])
+        sleeper_pid = self._spawn_detached_sleeper(30)
+        w_int = self.store.register_worker(
+            d_int["dispatch_id"],
+            adapter="generic",
+            workdir=str(t_int_dir),
+            command=["python3", "-c", "sleep"],
+            log_file=str(t_int_dir / "int.log"),
+            pid=sleeper_pid,
+            pgid=sleeper_pid,
+            status="running",
+        )
+        q_int = self.store.ask_question(
+            run["run_id"], "Will this close?", asker=w_int["worker_id"], dispatch_id=d_int["dispatch_id"]
+        )["question"]
+
+        with mock.patch("mao.worker.terminate_process_group", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.wm.stop_worker(w_int["worker_id"], reason="Interrupted stop")
+
+        # Even though terminate_process_group was interrupted, DB is ALREADY completely settled!
+        self.assertEqual(self.store.get_worker(w_int["worker_id"])["status"], "stopped")
+        self.assertEqual(self.store.get_dispatch(d_int["dispatch_id"])["status"], "stopped")
+        self.assertEqual(self.store.get_task(t_int["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_question(q_int["question_id"])["status"], "closed")
+        info_int_before = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
+            if m["dispatch_id"] == d_int["dispatch_id"]
+        ]
+        self.assertEqual(len(info_int_before), 1)
+
+        # Retrying stop_worker kills the surviving process without emitting duplicate info messages
+        self.wm.stop_worker(w_int["worker_id"], reason="Finish kill")
+        self.assertFalse(is_pid_alive(sleeper_pid))
+        info_int_after = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
+            if m["dispatch_id"] == d_int["dispatch_id"]
+        ]
+        self.assertEqual(len(info_int_after), 1)
+
+        # (g) Concurrent reconcilers + wait_worker on a stranded worker settle cleanly with 1 escalation
+        _, t_conc, d_conc, w_conc, _ = _make_running_worker("f03-concurrent")
+        self.store.claim_worker_terminal(
+            w_conc["worker_id"], "exited", exit_code=1, termination_reason="normal_exit"
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            list(
+                ex.map(
+                    lambda _: WorkerManager(MaoStore(self.state_dir)).refresh_worker(w_conc["worker_id"]),
+                    range(6),
+                )
+            )
+        waited = self.wm.wait_worker(w_conc["worker_id"], timeout_sec=5)
+        self.assertEqual(waited["dispatch"]["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_conc["task_id"])["status"], "failed")
+        escs_conc = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+            if m["dispatch_id"] == d_conc["dispatch_id"]
+        ]
+        self.assertEqual(len(escs_conc), 1)
+
+    def test_f04_orphan_timeout_ingests_receipt_file_and_respects_cli_receipt(self) -> None:
+        run = self.store.create_run(name="F04 Orphan Receipt", run_id="run-f04")
+
+        # Case A: File-based receipt on disk before orphan hits hard timeout
+        t_dir, brief = self._brief("f04-file")
+        t_down_dir, b_down = self._brief("f04-down")
+        t_up = self.store.create_task(run["run_id"], "f04-file", str(brief), task_dir=str(t_dir))
+        t_down = self.store.create_task(
+            run["run_id"], "f04-down", str(b_down), task_dir=str(t_down_dir), depends_on=[t_up["task_id"]]
+        )
+        disp = self.store.create_dispatch(t_up["task_id"])
+        orphan_pid = self._spawn_detached_sleeper(30)
+        dead_sup = self._dead_pid()
+        wrk = self.store.register_worker(
+            disp["dispatch_id"],
+            adapter="generic",
+            workdir=str(t_dir),
+            command=["python3", "-c", "sleep"],
+            log_file=str(t_dir / "f04.log"),
+            timeout_sec=1,
+            stall_timeout_sec=60,
+            pid=orphan_pid,
+            pgid=orphan_pid,
+            supervisor_pid=dead_sup,
+            status="running",
+        )
+        self.store.update_worker(wrk["worker_id"], started_at="2020-01-01T00:00:00Z")
+
+        receipt_file = t_dir / f"{disp['dispatch_id']}.receipt.json"
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "dispatch_id": disp["dispatch_id"],
+                    "outcome": "succeeded",
+                    "summary": "Completed before lingering",
+                    "files_changed": [],
+                    "remaining_work": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        res = self.wm.refresh_worker(wrk["worker_id"])
+        self.assertEqual(res["worker"]["status"], "timed_out")
+        self.assertFalse(res["pid_alive"])
+        self.assertFalse(is_pid_alive(orphan_pid))
+        self.assertTrue(res["has_receipt"])
+        disp_after = self.store.get_dispatch(disp["dispatch_id"])
+        self.assertEqual(disp_after["status"], "completed")
+        self.assertEqual(disp_after["failure_count"], 0)
+        self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "completed")
+        self.assertEqual(self.store.get_task(t_down["task_id"])["status"], "ready")
+        escs = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+            if m["dispatch_id"] == disp["dispatch_id"]
+        ]
+        self.assertEqual(len(escs), 1)
+        self.assertEqual(escs[0]["subject"], "Worker timed out after recording receipt")
+
+        # Case B: Receipt already recorded via CLI before orphan hits hard timeout
+        t2_dir, b2 = self._brief("f04-cli")
+        t2 = self.store.create_task(run["run_id"], "f04-cli", str(b2), task_dir=str(t2_dir))
+        d2 = self.store.create_dispatch(t2["task_id"])
+        orphan_pid2 = self._spawn_detached_sleeper(30)
+        w2 = self.store.register_worker(
+            d2["dispatch_id"],
+            adapter="generic",
+            workdir=str(t2_dir),
+            command=["python3", "-c", "sleep"],
+            log_file=str(t2_dir / "f04-cli.log"),
+            timeout_sec=1,
+            stall_timeout_sec=60,
+            pid=orphan_pid2,
+            pgid=orphan_pid2,
+            supervisor_pid=dead_sup,
+            status="running",
+        )
+        self.store.record_receipt(d2["dispatch_id"], "succeeded", "Recorded via CLI")
+        self.store.update_worker(w2["worker_id"], started_at="2020-01-01T00:00:00Z")
+
+        res2 = self.wm.refresh_worker(w2["worker_id"])
+        self.assertEqual(res2["worker"]["status"], "timed_out")
+        self.assertFalse(is_pid_alive(orphan_pid2))
+        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["status"], "completed")
+        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["failure_count"], 0)
+        escs2 = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+            if m["dispatch_id"] == d2["dispatch_id"]
+        ]
+        self.assertEqual(len(escs2), 1)
+        self.assertEqual(escs2[0]["subject"], "Worker timed out after recording receipt")
+
+    def test_a01_supervisor_self_records_pid_and_recovers_wedged_starting_workers(self) -> None:
+        run = self.store.create_run(name="A01 Supervisor PID", run_id="run-a01")
+
+        # Case A: Even if parent crashes before recording supervisor_pid, supervisor self-records os.getpid()
+        t_self_dir, b_self = self._brief("a01-self")
+        t_self = self.store.create_task(run["run_id"], "a01-self", str(b_self), task_dir=str(t_self_dir))
+        with mock.patch.object(
+            self.store,
+            "record_supervisor_pid",
+            side_effect=lambda wid, _pid: self.store.get_worker(wid),
+        ):
+            started = self.wm.start_worker(
+                t_self["task_id"],
+                adapter="generic",
+                timeout_sec=10,
+                command_template=[sys.executable, "-c", "import time; time.sleep(5)"],
+                wait=False,
+            )
+        wid_self = started["worker"]["worker_id"]
+        deadline = time.monotonic() + 5.0
+        w_seen = started["worker"]
+        while time.monotonic() < deadline:
+            w_seen = self.store.get_worker(wid_self)
+            if w_seen["supervisor_pid"] is not None and w_seen["status"] == "running":
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(w_seen["supervisor_pid"], "Supervisor must self-record its own PID")
+        self.assertEqual(w_seen["status"], "running")
+        self.wm.stop_worker(wid_self, reason="Cleanup")
+
+        # Case B: Wedged 'starting' worker with supervisor_pid=None recovers after startup grace
+        t_null_dir, b_null = self._brief("a01-null")
+        t_null = self.store.create_task(run["run_id"], "a01-null", str(b_null), task_dir=str(t_null_dir))
+        d_null = self.store.create_dispatch(t_null["task_id"])
+        w_null = self.store.register_worker(
+            d_null["dispatch_id"],
+            adapter="generic",
+            workdir=str(t_null_dir),
+            command=["/bin/true"],
+            log_file=str(t_null_dir / "null.log"),
+            supervisor_pid=None,
+            status="starting",
+        )
+        specs_dir = self.state_dir / "specs"
+        specs_dir.mkdir(parents=True, exist_ok=True)
+        stale_spec = specs_dir / f"{w_null['worker_id']}.json"
+        stale_spec.write_text("{}", encoding="utf-8")
+
+        # Inside grace window: remains 'starting' (no false positive)
+        res_early = self.wm.refresh_worker(w_null["worker_id"])
+        self.assertEqual(res_early["worker"]["status"], "starting")
+        self.assertTrue(stale_spec.exists())
+
+        # Past startup grace (>30s): recovered cleanly
+        conn = sqlite3.connect(str(self.state_dir / "state.db"))
+        conn.execute(
+            "UPDATE workers SET created_at = '2020-01-01T00:00:00Z' WHERE worker_id = ?",
+            (w_null["worker_id"],),
+        )
+        conn.commit()
+        conn.close()
+
+        res_late = self.wm.refresh_worker(w_null["worker_id"])
+        self.assertEqual(res_late["worker"]["status"], "exited")
+        self.assertEqual(res_late["worker"]["termination_reason"], "startup_timeout")
+        self.assertFalse(stale_spec.exists())
+        self.assertEqual(self.store.get_dispatch(d_null["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task(t_null["task_id"])["status"], "failed")
+        # Task is no longer wedged and can be re-dispatched or reopened
+        reopened = self.store.reopen_task(t_null["task_id"], notes="Recovered from null supervisor")
+        self.assertEqual(reopened["status"], "ready")
+
+        # Case C: Hung live supervisor stuck in 'starting' past grace is settled and terminated
+        t_hung_dir, b_hung = self._brief("a01-hung")
+        t_hung = self.store.create_task(run["run_id"], "a01-hung", str(b_hung), task_dir=str(t_hung_dir))
+        d_hung = self.store.create_dispatch(t_hung["task_id"])
+        hung_sup_pid = self._spawn_detached_sleeper(30)
+        w_hung = self.store.register_worker(
+            d_hung["dispatch_id"],
+            adapter="generic",
+            workdir=str(t_hung_dir),
+            command=["/bin/true"],
+            log_file=str(t_hung_dir / "hung.log"),
+            supervisor_pid=hung_sup_pid,
+            status="starting",
+        )
+        conn = sqlite3.connect(str(self.state_dir / "state.db"))
+        conn.execute(
+            "UPDATE workers SET created_at = '2020-01-01T00:00:00Z' WHERE worker_id = ?",
+            (w_hung["worker_id"],),
+        )
+        conn.commit()
+        conn.close()
+
+        res_hung = self.wm.refresh_worker(w_hung["worker_id"])
+        self.assertEqual(res_hung["worker"]["status"], "exited")
+        self.assertEqual(res_hung["worker"]["termination_reason"], "startup_timeout")
+        self.assertFalse(is_pid_alive(hung_sup_pid))
+        self.assertEqual(self.store.get_dispatch(d_hung["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task(t_hung["task_id"])["status"], "failed")
+
+        # Case D: Legacy running orphan with supervisor_pid=None past hard timeout is also recovered
+        t_leg_dir, b_leg = self._brief("a01-legacy-orphan")
+        t_leg = self.store.create_task(run["run_id"], "a01-legacy-orphan", str(b_leg), task_dir=str(t_leg_dir))
+        d_leg = self.store.create_dispatch(t_leg["task_id"])
+        leg_pid = self._spawn_detached_sleeper(30)
+        w_leg = self.store.register_worker(
+            d_leg["dispatch_id"],
+            adapter="generic",
+            workdir=str(t_leg_dir),
+            command=["python3", "-c", "sleep"],
+            log_file=str(t_leg_dir / "leg.log"),
+            timeout_sec=1,
+            stall_timeout_sec=60,
+            pid=leg_pid,
+            pgid=leg_pid,
+            supervisor_pid=None,
+            status="running",
+        )
+        self.store.update_worker(w_leg["worker_id"], started_at="2020-01-01T00:00:00Z")
+        res_leg = self.wm.refresh_worker(w_leg["worker_id"])
+        self.assertEqual(res_leg["worker"]["status"], "timed_out")
+        self.assertFalse(is_pid_alive(leg_pid))
+        self.assertEqual(self.store.get_dispatch(d_leg["dispatch_id"])["status"], "failed")
+
+    def test_a03_settled_dispatch_skips_stall_escalations(self) -> None:
+        run = self.store.create_run(name="A03 Stall After Receipt", run_id="run-a03")
+        t_dir, brief = self._brief("a03-linger")
+        task = self.store.create_task(run["run_id"], "a03-linger", str(brief), task_dir=str(t_dir))
+        disp = self.store.create_dispatch(task["task_id"])
+        wrk = self.store.register_worker(
+            disp["dispatch_id"],
+            adapter="generic",
+            workdir=str(t_dir),
+            command=["python3", "-c", "sleep"],
+            log_file=str(t_dir / "a03.log"),
+            timeout_sec=600,
+            stall_timeout_sec=1,
+            pid=os.getpid(),
+            pgid=os.getpgrp(),
+            supervisor_pid=os.getpid(),
+            status="running",
+        )
+        # Worker records a CLI receipt, settling dispatch/task while process lingers quietly
+        self.store.record_receipt(disp["dispatch_id"], "succeeded", "All work complete")
+        self.store.update_worker(wrk["worker_id"], last_heartbeat_at="2020-01-01T00:00:00Z")
+
+        refreshed = self.wm.refresh_worker(wrk["worker_id"])
+        self.assertFalse(refreshed["stalled"])
+        self.assertEqual(refreshed["worker"]["status"], "running")
+        self.assertTrue(refreshed["has_receipt"])
+        self.assertEqual(
+            self.store.list_messages(run_id=run["run_id"], kinds=["escalation"]),
+            [],
+        )
+
+        # Direct claim_worker_stall also refuses on a settled dispatch
+        newly_alerted, still_running = self.store.claim_worker_stall(wrk["worker_id"])
+        self.assertFalse(newly_alerted)
+        self.assertEqual(still_running["status"], "running")
+
+        # Worker that stalled BEFORE recording its receipt clears back to running once receipt is recorded
+        t2_dir, b2 = self._brief("a03-pre-stalled")
+        t2 = self.store.create_task(run["run_id"], "a03-pre-stalled", str(b2), task_dir=str(t2_dir))
+        d2 = self.store.create_dispatch(t2["task_id"])
+        w2 = self.store.register_worker(
+            d2["dispatch_id"],
+            adapter="generic",
+            workdir=str(t2_dir),
+            command=["python3", "-c", "sleep"],
+            log_file=str(t2_dir / "a03-2.log"),
+            timeout_sec=600,
+            stall_timeout_sec=1,
+            pid=os.getpid(),
+            pgid=os.getpgrp(),
+            supervisor_pid=os.getpid(),
+            status="running",
+        )
+        stalled_ok, _ = self.store.claim_worker_stall(w2["worker_id"])
+        self.assertTrue(stalled_ok)
+        self.store.record_receipt(d2["dispatch_id"], "succeeded", "Recovered and finished")
+        self.store.update_worker(w2["worker_id"], last_heartbeat_at="2020-01-01T00:00:00Z")
+
+        ref2 = self.wm.refresh_worker(w2["worker_id"])
+        self.assertFalse(ref2["stalled"])
+        self.assertEqual(ref2["worker"]["status"], "running")
+        self.assertEqual(
+            self.store.list_messages(run_id=run["run_id"], kinds=["escalation"]),
+            [],
+        )
 
 
 if __name__ == "__main__":
