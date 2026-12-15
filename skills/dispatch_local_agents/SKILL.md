@@ -124,3 +124,33 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
   dispatch/task IDs are validated (no path traversal); `--json` covers
   argparse/OS/SQLite errors with a structured envelope; `worker start --wait`
   reports deadline expiry via exit code + `wait_timed_out` flag.
+
+## mao v6 semantics (2026-12-15 P0 fix cycle, head df2f7cf, 131 tests)
+
+- Dispatch IDs carry a unique launch suffix; receipts are bound to the launch
+  identity and pre-existing receipt files at launch are refused (no stale
+  receipt adoption across runs/state dirs).
+- Receipt ingestion is malformed-input-proof: invalid UTF-8 / oversized /
+  partial receipts escalate as ValidationError and can never disable hard
+  timeout settlement or wedge `mao check`.
+- DAG provenance: a dispatch snapshots upstream current_dispatch_id; late
+  receipts after upstream reopen/add-dependency cannot complete downstream
+  tasks; reopen invalidates stale downstream dispatches.
+- Process lifecycle: logical settlement is separate from physical PGID exit
+  (`termination_pending`/`exit_confirmed_at`); termination escalates to
+  SIGKILL while any PGID member survives (local + remote Python fallback);
+  remote timeout 124 / SSH 255 are `unverifiable`, not exited; starting a
+  retry while the prior worker is live/unverifiable is blocked unless
+  `--override-prior-worker` is passed explicitly; child launch is
+  pipe-synchronized so a supervisor crash before PID claim cannot leave an
+  untimed live agent.
+- Cross-OS SSH: default remote log goes to local `<state_dir>/logs/`;
+  remote `~/` paths are preserved for remote expansion.
+- Schema migrations verify completeness and repair missing columns in place
+  (v2/v4/v5 and bricked v6 DBs open without data loss);
+  `mao db recover-upgrade` handles legacy duplicate-active-worker stores.
+- Below-P0 items intentionally not fixed (Lu, 2026-12-15): P0-05 ambiguous
+  dispatch ID prefixes, P0-07 verification-status reset on retry, P0-09
+  abbreviated CLI options, P0-10 state-path symlinks, P0-11 credentials in
+  generic command argv persisting in state. Guardrails: never pass secrets
+  inline in generic commands; use full option names.
