@@ -193,6 +193,132 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         self.assertIsNone(d4["retry_of"])
         self.assertEqual(d4["failure_count"], 0)
 
+    def test_reopen_task_guards_active_and_completed_downstream_dependents(self) -> None:
+        # Build DAG: A -> B -> C and A -> D
+        a_dir, a_brief = self._brief("reopen-a")
+        b_dir, b_brief = self._brief("reopen-b")
+        c_dir, c_brief = self._brief("reopen-c")
+        d_dir, d_brief = self._brief("reopen-d")
+        self.store.create_task(self.run["run_id"], "reopen-a", str(a_brief), task_dir=str(a_dir), task_id="RA")
+        self.store.create_task(
+            self.run["run_id"], "reopen-b", str(b_brief), task_dir=str(b_dir), depends_on=["RA"], task_id="RB"
+        )
+        self.store.create_task(
+            self.run["run_id"], "reopen-c", str(c_brief), task_dir=str(c_dir), depends_on=["RB"], task_id="RC"
+        )
+        self.store.create_task(
+            self.run["run_id"], "reopen-d", str(d_brief), task_dir=str(d_dir), depends_on=["RA"], task_id="RD"
+        )
+
+        # Complete RA -> RB and RD become ready, RC stays pending
+        da = self.store.create_dispatch("RA")
+        self.store.record_receipt(da["dispatch_id"], "succeeded", "RA done")
+        self.assertEqual(self.store.get_task("RB")["status"], "ready")
+        self.assertEqual(self.store.get_task("RD")["status"], "ready")
+
+        # 1. Direct dispatched dependent (no worker yet) -> reopen MUST raise ConflictError
+        db = self.store.create_dispatch("RB")
+        with self.assertRaises(ConflictError) as ctx_disp:
+            self.store.reopen_task("RA")
+        self.assertIn("RB", ctx_disp.exception.details.get("active_dependents", []))
+        with self.assertRaises(ConflictError):
+            self.store.reopen_task("RA", cascade=True)
+        self.assertEqual(self.store.get_task("RA")["status"], "completed")
+
+        # 2. Direct running dependent -> reopen MUST raise ConflictError (even with cascade=True)
+        wb = self.store.register_worker(
+            db["dispatch_id"],
+            adapter="generic",
+            workdir=str(b_dir),
+            command=["/bin/true"],
+            log_file=str(b_dir / "rb.log"),
+            status="running",
+        )
+        with self.assertRaises(ConflictError) as ctx_run:
+            self.store.reopen_task("RA")
+        self.assertIn("RB", ctx_run.exception.details.get("active_dependents", []))
+        with self.assertRaises(ConflictError):
+            self.store.reopen_task("RA", cascade=True)
+
+        # Settle RB to completed -> RC becomes ready
+        self.store.claim_worker_terminal(wb["worker_id"], "exited", exit_code=0, termination_reason="normal_exit")
+        self.store.record_receipt(db["dispatch_id"], "succeeded", "RB done")
+        self.store.verify_task("RB", "verified", notes="Checked RB")
+        self.assertEqual(self.store.get_task("RC")["status"], "ready")
+
+        # 3. Transitive active dependent RC -> reopen(RA) MUST raise ConflictError (even with cascade=True)
+        dc = self.store.create_dispatch("RC")
+        wc = self.store.register_worker(
+            dc["dispatch_id"],
+            adapter="generic",
+            workdir=str(c_dir),
+            command=["/bin/true"],
+            log_file=str(c_dir / "rc.log"),
+            status="running",
+        )
+        with self.assertRaises(ConflictError) as ctx_trans:
+            self.store.reopen_task("RA")
+        self.assertIn("RC", ctx_trans.exception.details.get("active_dependents", []))
+        with self.assertRaises(ConflictError):
+            self.store.reopen_task("RA", cascade=True)
+
+        # Stop RC's worker -> RC becomes failed, RB is completed, RD is ready
+        self.wm.stop_worker(wc["worker_id"], reason="Halt downstream")
+        self.assertEqual(self.store.get_task("RC")["status"], "failed")
+
+        # 4. Already-completed dependent RB -> reopen(RA) without cascade raises ConflictError
+        with self.assertRaises(ConflictError) as ctx_comp:
+            self.store.reopen_task("RA")
+        self.assertIn("RB", ctx_comp.exception.details.get("completed_dependents", []))
+        self.assertEqual(self.store.get_task("RA")["status"], "completed")
+        self.assertEqual(self.store.get_task("RB")["status"], "completed")
+        self.assertEqual(self.store.get_task("RD")["status"], "ready")
+
+        # 5. Reopen with cascade=True reopens RA, resets RB (completed) and RC (failed),
+        #    demotes RD (ready) to pending, and records affected dependents in info message payload.
+        reopened = self.store.reopen_task("RA", notes="Revise RA deliverable", cascade=True)
+        self.assertEqual(reopened["status"], "ready")
+        self.assertIsNone(reopened["current_dispatch_id"])
+
+        rb_after = self.store.get_task("RB")
+        self.assertEqual(rb_after["status"], "pending")
+        self.assertIsNone(rb_after["current_dispatch_id"])
+        self.assertEqual(rb_after["verification_status"], "unverified")
+
+        rc_after = self.store.get_task("RC")
+        self.assertEqual(rc_after["status"], "pending")
+        self.assertIsNone(rc_after["current_dispatch_id"])
+
+        rd_after = self.store.get_task("RD")
+        self.assertEqual(rd_after["status"], "pending")
+
+        info_msgs = self.store.list_messages(run_id=self.run["run_id"], kinds=["info"])
+        reopen_msg = [m for m in info_msgs if m["task_id"] == "RA"][-1]
+        self.assertTrue(reopen_msg["payload"]["cascade"])
+        self.assertEqual(reopen_msg["payload"]["demoted_dependents"], ["RD"])
+        self.assertEqual(reopen_msg["payload"]["reopened_dependents"], ["RB", "RC"])
+
+        # 6. Complete RA -> RB -> RC is ready, RD is ready; cascade reopens RB and demotes transitive ready RC & RD
+        da2 = self.store.create_dispatch("RA")
+        self.store.record_receipt(da2["dispatch_id"], "succeeded", "RA v2")
+        db2 = self.store.create_dispatch("RB")
+        self.assertIsNone(db2["retry_of"])
+        self.store.record_receipt(db2["dispatch_id"], "succeeded", "RB v2")
+        self.assertEqual(self.store.get_task("RC")["status"], "ready")
+        self.assertEqual(self.store.get_task("RD")["status"], "ready")
+
+        self.store.reopen_task("RA", notes="Revise again", cascade=True)
+        self.assertEqual(self.store.get_task("RA")["status"], "ready")
+        self.assertEqual(self.store.get_task("RB")["status"], "pending")
+        self.assertEqual(self.store.get_task("RC")["status"], "pending")
+        self.assertEqual(self.store.get_task("RD")["status"], "pending")
+        reopen_msg2 = [
+            m for m in self.store.list_messages(run_id=self.run["run_id"], kinds=["info"])
+            if m["task_id"] == "RA"
+        ][-1]
+        self.assertEqual(reopen_msg2["payload"]["reopened_dependents"], ["RB"])
+        self.assertEqual(set(reopen_msg2["payload"]["demoted_dependents"]), {"RC", "RD"})
+
     # ------------------------------------------------------------------
     # 2. Worker abandon, 3-state liveness, and next_action
     # ------------------------------------------------------------------
@@ -1122,6 +1248,53 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         self.assertIn("Stopped run", _run_human("run", "stop", run_id))
         self.assertIn("Resumed run", _run_human("run", "resume", run_id))
         self.assertIn("Completed run", _run_human("run", "complete", run_id, "--force"))
+
+    def test_cli_task_reopen_downstream_guard_and_cascade(self) -> None:
+        _, run, _, _ = self._run_mao("run", "create", "--name", "Reopen Cascade CLI")
+        assert run is not None
+        run_id = run["run_id"]
+        for slug in ("up", "down"):
+            tdir = self.tasks_dir / slug
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "TASK.md").write_text(f"# {slug}\n", encoding="utf-8")
+
+        _, t_up, _, _ = self._run_mao(
+            "task", "create", "--run", run_id, "--slug", "up",
+            "--brief", str(self.tasks_dir / "up" / "TASK.md"), "--id", "CLI-UP",
+        )
+        _, t_down, _, _ = self._run_mao(
+            "task", "create", "--run", run_id, "--slug", "down",
+            "--brief", str(self.tasks_dir / "down" / "TASK.md"),
+            "--depends-on", "CLI-UP", "--id", "CLI-DOWN",
+        )
+        assert t_up is not None and t_down is not None
+
+        _, d_up, _, _ = self._run_mao("dispatch", "create", "--task", "CLI-UP")
+        assert d_up is not None
+        self._run_mao("receipt", "record", "--dispatch", d_up["dispatch_id"], "--outcome", "succeeded", "--summary", "Up ok")
+
+        _, d_down, _, _ = self._run_mao("dispatch", "create", "--task", "CLI-DOWN")
+        assert d_down is not None
+        # Dispatched downstream blocks reopen (exit 5 = conflict)
+        rc_act, err_act, _, _ = self._run_mao("task", "reopen", "CLI-UP", "--cascade", expect_ok=False)
+        self.assertEqual(rc_act, 5)
+        assert err_act is not None
+        self.assertEqual(err_act["error"]["code"], "conflict")
+
+        # Complete downstream -> plain reopen rejected (exit 5), --cascade succeeds and resets downstream
+        self._run_mao("receipt", "record", "--dispatch", d_down["dispatch_id"], "--outcome", "succeeded", "--summary", "Down ok")
+        rc_comp, err_comp, _, _ = self._run_mao("task", "reopen", "CLI-UP", expect_ok=False)
+        self.assertEqual(rc_comp, 5)
+        assert err_comp is not None
+        self.assertEqual(err_comp["error"]["code"], "conflict")
+
+        _, reopened, _, _ = self._run_mao("task", "reopen", "CLI-UP", "--cascade", "--notes", "Redo chain")
+        assert reopened is not None
+        self.assertEqual(reopened["status"], "ready")
+        _, down_after, _, _ = self._run_mao("task", "show", "CLI-DOWN")
+        assert down_after is not None
+        self.assertEqual(down_after["status"], "pending")
+        self.assertIsNone(down_after["current_dispatch_id"])
 
 
 if __name__ == "__main__":

@@ -310,6 +310,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_task_reopen.add_argument("task_id", help="Task ID.")
     p_task_reopen.add_argument("--notes", default="", help="Reason for reopening.")
     p_task_reopen.add_argument("--by", dest="reopened_by", default="coordinator", help="Actor reopening task.")
+    p_task_reopen.add_argument(
+        "--cascade",
+        action="store_true",
+        default=False,
+        help="Also reopen/demote completed or failed downstream dependents back to pending (active dependents are still rejected).",
+    )
 
     p_task_note = task_sub.add_parser(
         "note",
@@ -848,7 +854,10 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
         if action == "reopen":
             task = store.reopen_task(
-                args.task_id, notes=args.notes, reopened_by=args.reopened_by
+                args.task_id,
+                notes=args.notes,
+                reopened_by=args.reopened_by,
+                cascade=args.cascade,
             )
             _print_output(
                 task,

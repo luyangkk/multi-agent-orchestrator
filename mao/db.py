@@ -958,6 +958,26 @@ class MaoStore:
         ).fetchall()
         return [r["gate_id"] for r in rows]
 
+    def _downstream_dependents_conn(self, conn: sqlite3.Connection, task_id: str) -> list[str]:
+        """Return all direct and transitive downstream dependent task IDs in deterministic BFS order."""
+        visited: set[str] = set()
+        order: list[str] = []
+        queue: list[str] = [task_id]
+        while queue:
+            curr = queue.pop(0)
+            rows = conn.execute(
+                "SELECT task_id FROM task_dependencies "
+                "WHERE depends_on_task_id = ? ORDER BY task_id ASC",
+                (curr,),
+            ).fetchall()
+            for r in rows:
+                dep_id = r["task_id"]
+                if dep_id not in visited:
+                    visited.add(dep_id)
+                    order.append(dep_id)
+                    queue.append(dep_id)
+        return order
+
     def _recompute_readiness_conn(self, conn: sqlite3.Connection, run_id: str) -> list[str]:
         self._get_run_row(conn, run_id)
         pending_rows = conn.execute(
@@ -1595,6 +1615,7 @@ class MaoStore:
         *,
         notes: str = "",
         reopened_by: str = DEFAULT_COORDINATOR_RECIPIENT,
+        cascade: bool = False,
     ) -> dict[str, Any]:
         """Explicitly reopen a failed/circuit-broken/completed task to start a fresh retry series."""
         reopened_by_clean = _require_non_empty_str(reopened_by, "reopened_by")
@@ -1627,6 +1648,77 @@ class MaoStore:
                     f"Cannot reopen task {task_id!r} while open gate(s) exist",
                     details={"open_gate_ids": open_gates},
                 )
+
+            downstream_ids = self._downstream_dependents_conn(conn, task_id)
+            dep_status: dict[str, str] = {}
+            if downstream_ids:
+                placeholders = ",".join("?" for _ in downstream_ids)
+                dep_rows = conn.execute(
+                    f"SELECT task_id, status FROM tasks WHERE task_id IN ({placeholders})",
+                    tuple(downstream_ids),
+                ).fetchall()
+                dep_status = {r["task_id"]: r["status"] for r in dep_rows}
+
+                active_worker_tasks = {
+                    r["task_id"]
+                    for r in conn.execute(
+                        f"SELECT DISTINCT task_id FROM workers "
+                        f"WHERE task_id IN ({placeholders}) "
+                        f"AND status IN ('starting', 'running', 'stalled')",
+                        tuple(downstream_ids),
+                    ).fetchall()
+                }
+                nonterminal_dispatch_tasks = {
+                    r["task_id"]
+                    for r in conn.execute(
+                        f"SELECT DISTINCT task_id FROM dispatches "
+                        f"WHERE task_id IN ({placeholders}) "
+                        f"AND status IN ('created', 'running', 'stalled')",
+                        tuple(downstream_ids),
+                    ).fetchall()
+                }
+                active_dependents = [
+                    did
+                    for did in downstream_ids
+                    if dep_status.get(did) in ("dispatched", "running")
+                    or did in active_worker_tasks
+                    or did in nonterminal_dispatch_tasks
+                ]
+                if active_dependents:
+                    raise ConflictError(
+                        f"Cannot reopen task {task_id!r} while downstream dependent(s) are active: "
+                        f"{', '.join(active_dependents)}; stop or settle them first.",
+                        details={"task_id": task_id, "active_dependents": active_dependents},
+                    )
+
+                completed_dependents = [
+                    did for did in downstream_ids if dep_status.get(did) == "completed"
+                ]
+                if completed_dependents and not cascade:
+                    raise ConflictError(
+                        f"Cannot reopen task {task_id!r} while downstream dependent(s) are already "
+                        f"completed: {', '.join(completed_dependents)} "
+                        "(pass cascade=True / --cascade to reopen them too).",
+                        details={"task_id": task_id, "completed_dependents": completed_dependents},
+                    )
+
+                if cascade:
+                    cascade_open_gates: dict[str, list[str]] = {}
+                    for did in downstream_ids:
+                        if dep_status.get(did) in ("completed", "failed"):
+                            og = self._open_gate_ids(conn, did)
+                            if og:
+                                cascade_open_gates[did] = og
+                    if cascade_open_gates:
+                        raise BlockedError(
+                            f"Cannot cascade reopen from {task_id!r} while downstream dependent(s) "
+                            "have open gate(s)",
+                            details={
+                                "task_id": task_id,
+                                "downstream_open_gates": cascade_open_gates,
+                            },
+                        )
+
             new_status = "pending" if self._unmet_dependencies(conn, task_id) else "ready"
             # Retire any unstarted 'created' dispatch on this task so the reopened series starts clean.
             retired_rows = conn.execute(
@@ -1647,16 +1739,40 @@ class MaoStore:
                 "WHERE task_id = ?",
                 (new_status, now, task_id),
             )
-            # If reopening a previously completed task, demote any unstarted 'ready' dependents
-            # back to 'pending' so DAG readiness stays consistent.
-            if task_row["status"] == "completed":
-                conn.execute(
-                    "UPDATE tasks SET status = 'pending', updated_at = ? "
-                    "WHERE status = 'ready' AND task_id IN ("
-                    "  SELECT task_id FROM task_dependencies WHERE depends_on_task_id = ?"
-                    ")",
-                    (now, task_id),
-                )
+
+            # Demote unstarted 'ready' dependents (and cascade-reopen completed/failed dependents
+            # when cascade=True) so DAG readiness and verification state stay consistent.
+            demoted_dependents: list[str] = []
+            reopened_dependents: list[str] = []
+            if downstream_ids:
+                if cascade:
+                    for did in downstream_ids:
+                        st = dep_status.get(did)
+                        if st in ("completed", "failed"):
+                            conn.execute(
+                                "UPDATE tasks SET status = 'pending', pre_block_status = NULL, "
+                                "current_dispatch_id = NULL, verification_status = 'unverified', "
+                                "verification_notes = NULL, updated_at = ? WHERE task_id = ?",
+                                (now, did),
+                            )
+                            reopened_dependents.append(did)
+                        elif st == "ready":
+                            conn.execute(
+                                "UPDATE tasks SET status = 'pending', updated_at = ? "
+                                "WHERE task_id = ?",
+                                (now, did),
+                            )
+                            demoted_dependents.append(did)
+                else:
+                    for did in downstream_ids:
+                        if dep_status.get(did) == "ready" and self._unmet_dependencies(conn, did):
+                            conn.execute(
+                                "UPDATE tasks SET status = 'pending', updated_at = ? "
+                                "WHERE task_id = ?",
+                                (now, did),
+                            )
+                            demoted_dependents.append(did)
+
             self._send_message_conn(
                 conn,
                 task_row["run_id"],
@@ -1671,6 +1787,9 @@ class MaoStore:
                     "previous_status": task_row["status"],
                     "status": new_status,
                     "notes": notes,
+                    "cascade": bool(cascade),
+                    "demoted_dependents": demoted_dependents,
+                    "reopened_dependents": reopened_dependents,
                 },
             )
             return self._hydrate_task(conn, self._get_task_row(conn, task_id))
