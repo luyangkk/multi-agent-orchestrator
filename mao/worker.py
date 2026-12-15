@@ -13,9 +13,11 @@ import time
 from typing import Any, Callable
 
 from mao._supervisor import (
+    _safe_getpgid,
     ingest_receipt_file_if_present,
     is_pid_alive,
-    mark_task_failed_if_current,
+    reconcile_stranded_worker,
+    settle_exited_worker,
     terminate_process_group,
 )
 from mao.adapters import render_launch_spec
@@ -25,6 +27,7 @@ from mao.models import (
     ACTIVE_WORKER_STATUSES,
     DEFAULT_COORDINATOR_RECIPIENT,
     DEFAULT_STALL_TIMEOUT_SEC,
+    DEFAULT_STARTUP_GRACE_SEC,
     DEFAULT_TIMEOUT_SEC,
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
@@ -35,6 +38,7 @@ from mao.models import (
 _SETTLED_DISPATCH_STATUSES = TERMINAL_DISPATCH_STATUSES
 _STARTUP_HANDOFF_TIMEOUT_SEC = 3.0
 _STARTUP_POLL_INTERVAL_SEC = 0.05
+_STARTUP_GRACE_SEC = DEFAULT_STARTUP_GRACE_SEC
 _SUPERVISOR_FINALIZE_WAIT_SEC = 0.3
 _WAIT_POLL_INTERVAL_SEC = 0.1
 _STOP_GRACE_SEC = 2.0
@@ -273,9 +277,9 @@ class WorkerManager:
                 "launch_spec": preview_spec.to_dict(),
             }
 
-        # Refresh any existing active/stalled workers for this task and guard against live stalled workers.
-        for existing in self.store.list_workers(run_id=task["run_id"]):
-            if existing["task_id"] == task_id and existing["status"] in ACTIVE_WORKER_STATUSES:
+        # Refresh any existing active/stalled or stranded workers for this task and guard against live workers.
+        for existing in self.store.list_workers_needing_refresh(run_id=task["run_id"]):
+            if existing["task_id"] == task_id:
                 refreshed = self.refresh_worker(existing["worker_id"])
                 if refreshed["worker"]["status"] in ACTIVE_WORKER_STATUSES:
                     raise ConflictError(
@@ -285,68 +289,77 @@ class WorkerManager:
                         details={"worker_id": refreshed["worker"]["worker_id"]},
                     )
 
-        dispatch = self.store.create_dispatch(
+        spec_holder: list[Any] = []
+        log_file_holder: list[str] = []
+
+        def _build_worker_kwargs(disp: dict[str, Any]) -> dict[str, Any]:
+            real_disp_id = disp["dispatch_id"]
+            rendered = render_launch_spec(
+                adapter=adapter,
+                brief_path=task["brief_path"],
+                dispatch_id=real_disp_id,
+                task_id=task["task_id"],
+                run_id=task["run_id"],
+                task_dir=task["task_dir"],
+                workdir=effective_workdir,
+                state_dir=str(self.store.state_dir),
+                host=host,
+                result_file=effective_result_file,
+                retry_of=disp["retry_of"],
+                change_summary=change_summary,
+                model=model,
+                effort=effort,
+                permission_mode=permission_mode,
+                allowed_tools=allowed_tools,
+                disallowed_tools=disallowed_tools,
+                allow_interactive_tools=allow_interactive_tools,
+                dangerously_skip_permissions=dangerously_skip_permissions,
+                timeout_sec=timeout_sec,
+                binary=binary,
+                command_template=command_template,
+                env_path=env_path,
+                validate_brief_exists=False,
+                open_gates=open_gates,
+                prompt_prefix=prompt_prefix,
+            )
+            eff_log = (
+                log_file.strip()
+                if log_file is not None and log_file.strip()
+                else str(Path(task["task_dir"]) / f"{real_disp_id}.log")
+            )
+            spec_holder.append(rendered)
+            log_file_holder.append(eff_log)
+            return {
+                "adapter": rendered.adapter,
+                "host": rendered.host,
+                "workdir": rendered.workdir,
+                "model": model,
+                "effort": effort,
+                "permission_mode": rendered.permission_mode,
+                "allowed_tools": rendered.allowed_tools,
+                "disallowed_tools": rendered.disallowed_tools,
+                "skip_permissions": rendered.skip_permissions,
+                "timeout_sec": timeout_sec,
+                "stall_timeout_sec": stall_timeout_sec,
+                "command": rendered.exec_command,
+                "prompt_prefix": rendered.prompt_prefix,
+                "log_file": eff_log,
+                "result_file": effective_result_file,
+                "status": "starting",
+            }
+
+        # Atomically claim dispatch and register worker in one BEGIN IMMEDIATE transaction
+        # so concurrent worker starts cannot launch duplicate agents behind a superseded dispatch.
+        dispatch, worker = self.store.start_dispatch_and_worker(
             task_id=task_id,
+            build_worker_kwargs=_build_worker_kwargs,
             retry_of=retry_of,
             change_summary=change_summary,
             dispatch_id=dispatch_id,
         )
         real_dispatch_id = dispatch["dispatch_id"]
-
-        spec = render_launch_spec(
-            adapter=adapter,
-            brief_path=task["brief_path"],
-            dispatch_id=real_dispatch_id,
-            task_id=task["task_id"],
-            run_id=task["run_id"],
-            task_dir=task["task_dir"],
-            workdir=effective_workdir,
-            state_dir=str(self.store.state_dir),
-            host=host,
-            result_file=effective_result_file,
-            retry_of=dispatch["retry_of"],
-            change_summary=change_summary,
-            model=model,
-            effort=effort,
-            permission_mode=permission_mode,
-            allowed_tools=allowed_tools,
-            disallowed_tools=disallowed_tools,
-            allow_interactive_tools=allow_interactive_tools,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            timeout_sec=timeout_sec,
-            binary=binary,
-            command_template=command_template,
-            env_path=env_path,
-            validate_brief_exists=True,
-            open_gates=open_gates,
-            prompt_prefix=prompt_prefix,
-        )
-
-        effective_log_file = (
-            log_file.strip()
-            if log_file is not None and log_file.strip()
-            else str(Path(task["task_dir"]) / f"{real_dispatch_id}.log")
-        )
-
-        worker = self.store.register_worker(
-            real_dispatch_id,
-            adapter=spec.adapter,
-            host=spec.host,
-            workdir=spec.workdir,
-            model=model,
-            effort=effort,
-            permission_mode=spec.permission_mode,
-            allowed_tools=spec.allowed_tools,
-            disallowed_tools=spec.disallowed_tools,
-            skip_permissions=spec.skip_permissions,
-            timeout_sec=timeout_sec,
-            stall_timeout_sec=stall_timeout_sec,
-            command=spec.exec_command,
-            prompt_prefix=spec.prompt_prefix,
-            log_file=effective_log_file,
-            result_file=effective_result_file,
-            status="starting",
-        )
+        spec = spec_holder[0]
+        effective_log_file = log_file_holder[0]
         if on_worker_registered is not None:
             on_worker_registered(worker, dispatch, spec.to_dict())
 
@@ -398,49 +411,51 @@ class WorkerManager:
             except OSError:
                 pass
             now = utc_now_iso()
-            claimed, _ = self.store.claim_worker_terminal(
-                worker["worker_id"],
-                "exited",
-                exit_code=126,
-                ended_at=now,
-                termination_reason="spawn_failed",
-                allowed_from=("starting",),
-            )
-            if claimed:
-                self.store.claim_dispatch_terminal(
-                    real_dispatch_id,
-                    "failed",
-                    ended_at=now,
-                    last_failure=f"Failed to launch supervisor: {exc}",
-                    increment_failure=True,
+
+            def _launch_fail_msg(
+                _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
+            ) -> dict[str, Any]:
+                cb_note = (
+                    f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                    if disp_after["status"] == "circuit_broken"
+                    else ""
                 )
-                mark_task_failed_if_current(
-                    self.store, task_id=task["task_id"], dispatch_id=real_dispatch_id
-                )
-                self.store.send_message(
-                    task["run_id"],
-                    "escalation",
-                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                    sender=worker["worker_id"],
-                    task_id=task["task_id"],
-                    dispatch_id=real_dispatch_id,
-                    subject="Worker supervisor failed to launch",
-                    body=(
+                return {
+                    "kind": "escalation",
+                    "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                    "sender": worker["worker_id"],
+                    "task_id": task["task_id"],
+                    "dispatch_id": real_dispatch_id,
+                    "subject": "Worker supervisor failed to launch",
+                    "body": (
                         f"Failed to launch supervisor for worker {worker['worker_id']} "
-                        f"(dispatch {real_dispatch_id}): {exc}"
+                        f"(dispatch {real_dispatch_id}): {exc}.{cb_note}"
                     ),
-                    payload={
+                    "payload": {
                         "worker_id": worker["worker_id"],
                         "dispatch_id": real_dispatch_id,
                         "error": str(exc),
+                        "failure_count": disp_after["failure_count"],
+                        "circuit_broken": disp_after["status"] == "circuit_broken",
                     },
-                )
+                }
+
+            self.store.settle_worker_and_dispatch(
+                worker["worker_id"],
+                "exited",
+                dispatch_status="failed",
+                allowed_from=("starting",),
+                exit_code=126,
+                ended_at=now,
+                termination_reason="spawn_failed",
+                last_failure=f"Failed to launch supervisor: {exc}",
+                increment_failure=True,
+                message_builder=_launch_fail_msg,
+            )
             raise
 
         self._spawned_supervisors[worker["worker_id"]] = supervisor_proc
-        worker = self.store.update_worker(
-            worker["worker_id"], supervisor_pid=supervisor_proc.pid
-        )
+        worker = self.store.record_supervisor_pid(worker["worker_id"], supervisor_proc.pid)
 
         # Wait briefly until supervisor transitions the worker out of 'starting' and records pid.
         handoff_deadline = time.monotonic() + _STARTUP_HANDOFF_TIMEOUT_SEC
@@ -459,43 +474,49 @@ class WorkerManager:
             except OSError:
                 pass
             now = utc_now_iso()
-            claimed, worker = self.store.claim_worker_terminal(
-                worker["worker_id"],
-                "exited",
-                exit_code=supervisor_proc.returncode,
-                ended_at=now,
-                termination_reason="supervisor_crashed",
-                allowed_from=("starting",),
-            )
-            if claimed:
-                self.store.claim_dispatch_terminal(
-                    real_dispatch_id,
-                    "failed",
-                    ended_at=now,
-                    last_failure=f"Supervisor exited with code {supervisor_proc.returncode} before starting worker",
-                    increment_failure=True,
+            sup_rc = supervisor_proc.returncode
+
+            def _early_sup_crash_msg(
+                _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
+            ) -> dict[str, Any]:
+                cb_note = (
+                    f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                    if disp_after["status"] == "circuit_broken"
+                    else ""
                 )
-                mark_task_failed_if_current(
-                    self.store, task_id=task["task_id"], dispatch_id=real_dispatch_id
-                )
-                self.store.send_message(
-                    task["run_id"],
-                    "escalation",
-                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                    sender=worker["worker_id"],
-                    task_id=task["task_id"],
-                    dispatch_id=real_dispatch_id,
-                    subject="Worker supervisor exited before starting worker",
-                    body=(
+                return {
+                    "kind": "escalation",
+                    "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                    "sender": worker["worker_id"],
+                    "task_id": task["task_id"],
+                    "dispatch_id": real_dispatch_id,
+                    "subject": "Worker supervisor exited before starting worker",
+                    "body": (
                         f"Supervisor for worker {worker['worker_id']} exited with code "
-                        f"{supervisor_proc.returncode} before launching the child process."
+                        f"{sup_rc} before launching the child process.{cb_note}"
                     ),
-                    payload={
+                    "payload": {
                         "worker_id": worker["worker_id"],
                         "dispatch_id": real_dispatch_id,
-                        "exit_code": supervisor_proc.returncode,
+                        "exit_code": sup_rc,
+                        "failure_count": disp_after["failure_count"],
+                        "circuit_broken": disp_after["status"] == "circuit_broken",
                     },
-                )
+                }
+
+            settled_early = self.store.settle_worker_and_dispatch(
+                worker["worker_id"],
+                "exited",
+                dispatch_status="failed",
+                allowed_from=("starting",),
+                exit_code=sup_rc,
+                ended_at=now,
+                termination_reason="supervisor_crashed",
+                last_failure=f"Supervisor exited with code {sup_rc} before starting worker",
+                increment_failure=True,
+                message_builder=_early_sup_crash_msg,
+            )
+            worker = settled_early["worker"]
 
         self._reap_finished_supervisors()
 
@@ -555,6 +576,21 @@ class WorkerManager:
             result["launch_spec"] = launch_spec
         return result
 
+    def reconcile_stranded_worker(
+        self,
+        worker_or_dispatch_id: str,
+        *,
+        stop_reason: str | None = None,
+        abandon_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently settle any nonterminal dispatch owned by a terminal worker."""
+        return reconcile_stranded_worker(
+            self.store,
+            worker_or_dispatch_id,
+            stop_reason=stop_reason,
+            abandon_reason=abandon_reason,
+        )
+
     def refresh_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
         """Inspect PID/supervisor liveness, crash/timeout recovery, passive heartbeats, and stalls."""
         self._reap_finished_supervisors()
@@ -577,56 +613,181 @@ class WorkerManager:
         sup_alive = is_pid_alive(sup_pid)
         stalled = False
 
-        # Crash recovery: supervisor died while worker was still in 'starting'.
-        if worker["status"] == "starting" and sup_pid is not None and not sup_alive:
-            worker = self.store.get_worker(worker_id)
-            pid_alive = is_pid_alive(worker.get("pid"))
-            if worker["status"] == "starting":
-                spec_path = Path(self.store.state_dir) / "specs" / f"{worker_id}.json"
-                try:
-                    spec_path.unlink()
-                except OSError:
-                    pass
-                now = utc_now_iso()
-                claimed, worker = self.store.claim_worker_terminal(
-                    worker_id,
-                    "exited",
-                    ended_at=now,
-                    termination_reason="supervisor_crashed",
-                    last_log_size=log_size,
-                    last_result_size=result_size_db,
-                    allowed_from=("starting",),
+        # Crash recovery: finish settling any terminal worker whose dispatch was stranded nonterminal.
+        if worker["status"] in TERMINAL_WORKER_STATUSES:
+            rec = reconcile_stranded_worker(self.store, worker_id)
+            worker = rec["worker"]
+            if (
+                rec["reconciled"]
+                and worker["status"] == "timed_out"
+                and is_local
+                and is_pid_alive(worker.get("pid"))
+                and (
+                    worker.get("supervisor_pid") is None
+                    or not is_pid_alive(worker.get("supervisor_pid"))
                 )
-                if claimed:
-                    self.store.claim_dispatch_terminal(
-                        dispatch_id,
-                        "failed",
+            ):
+                terminate_process_group(
+                    worker.get("pid"),
+                    worker.get("pgid"),
+                    grace_sec=_STOP_GRACE_SEC,
+                )
+
+        # Crash recovery: stuck 'starting' worker (dead supervisor, missing supervisor_pid, or hung startup).
+        elif worker["status"] == "starting":
+            if sup_pid is not None and not sup_alive:
+                worker = self.store.get_worker(worker_id)
+                pid_alive = is_pid_alive(worker.get("pid"))
+                if worker["status"] == "starting":
+                    spec_path = Path(self.store.state_dir) / "specs" / f"{worker_id}.json"
+                    try:
+                        spec_path.unlink()
+                    except OSError:
+                        pass
+                    now = utc_now_iso()
+
+                    def _sup_crash_msg(
+                        _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
+                    ) -> dict[str, Any]:
+                        cb_note = (
+                            f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                            if disp_after["status"] == "circuit_broken"
+                            else ""
+                        )
+                        return {
+                            "kind": "escalation",
+                            "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                            "sender": worker_id,
+                            "task_id": worker["task_id"],
+                            "dispatch_id": dispatch_id,
+                            "subject": "Worker supervisor crashed before start",
+                            "body": (
+                                f"Supervisor (pid={sup_pid}) for worker {worker_id} "
+                                f"(dispatch {dispatch_id}) is no longer alive while worker remained "
+                                f"in 'starting' state. Dispatch and task marked failed.{cb_note}"
+                            ),
+                            "payload": {
+                                "worker_id": worker_id,
+                                "dispatch_id": dispatch_id,
+                                "supervisor_pid": sup_pid,
+                                "failure_count": disp_after["failure_count"],
+                                "circuit_broken": disp_after["status"] == "circuit_broken",
+                            },
+                        }
+
+                    settled = self.store.settle_worker_and_dispatch(
+                        worker_id,
+                        "exited",
+                        dispatch_status="failed",
+                        allowed_from=("starting",),
                         ended_at=now,
+                        termination_reason="supervisor_crashed",
+                        last_log_size=log_size,
+                        last_result_size=result_size_db,
                         last_failure="Worker supervisor crashed before child started",
                         increment_failure=True,
+                        message_builder=_sup_crash_msg,
                     )
-                    mark_task_failed_if_current(
-                        self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
-                    )
-                    self.store.send_message(
-                        worker["run_id"],
-                        "escalation",
-                        recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                        sender=worker_id,
-                        task_id=worker["task_id"],
-                        dispatch_id=dispatch_id,
-                        subject="Worker supervisor crashed before start",
-                        body=(
-                            f"Supervisor (pid={sup_pid}) for worker {worker_id} "
-                            f"(dispatch {dispatch_id}) is no longer alive while worker remained "
-                            f"in 'starting' state. Dispatch and task marked failed."
-                        ),
-                        payload={
-                            "worker_id": worker_id,
-                            "dispatch_id": dispatch_id,
-                            "supervisor_pid": sup_pid,
-                        },
-                    )
+                    worker = settled["worker"]
+            else:
+                created_epoch = _parse_iso_epoch(worker.get("created_at"))
+                if created_epoch is None:
+                    disp_for_start = self.store.get_dispatch(dispatch_id)
+                    created_epoch = _parse_iso_epoch(disp_for_start.get("created_at"))
+                if (
+                    created_epoch is not None
+                    and (time.time() - created_epoch) > _STARTUP_GRACE_SEC
+                ):
+                    worker = self.store.get_worker(worker_id)
+                    if worker["status"] == "starting":
+                        cur_sup_pid = worker.get("supervisor_pid")
+                        cur_sup_alive = is_pid_alive(cur_sup_pid)
+                        spec_path = Path(self.store.state_dir) / "specs" / f"{worker_id}.json"
+                        try:
+                            spec_path.unlink()
+                        except OSError:
+                            pass
+                        now = utc_now_iso()
+                        if cur_sup_pid is not None and not cur_sup_alive:
+                            term_reason = "supervisor_crashed"
+                            last_fail = "Worker supervisor crashed before child started"
+                            subj = "Worker supervisor crashed before start"
+                            body_prefix = (
+                                f"Supervisor (pid={cur_sup_pid}) for worker {worker_id} "
+                                f"(dispatch {dispatch_id}) is no longer alive while worker remained "
+                                f"in 'starting' state. Dispatch and task marked failed."
+                            )
+                        else:
+                            term_reason = "startup_timeout"
+                            subj = "Worker failed to start (startup timeout)"
+                            if cur_sup_pid is None:
+                                last_fail = (
+                                    f"Worker remained in 'starting' without supervisor_pid "
+                                    f"for over {_STARTUP_GRACE_SEC}s"
+                                )
+                                body_prefix = (
+                                    f"Worker {worker_id} (dispatch {dispatch_id}) remained in 'starting' "
+                                    f"with no supervisor_pid past startup grace ({_STARTUP_GRACE_SEC}s). "
+                                    f"Dispatch and task marked failed."
+                                )
+                            else:
+                                last_fail = (
+                                    f"Worker supervisor (pid={cur_sup_pid}) remained hung in 'starting' "
+                                    f"for over {_STARTUP_GRACE_SEC}s"
+                                )
+                                body_prefix = (
+                                    f"Supervisor (pid={cur_sup_pid}) for worker {worker_id} "
+                                    f"(dispatch {dispatch_id}) remained hung in 'starting' past startup "
+                                    f"grace ({_STARTUP_GRACE_SEC}s) and was terminated. Dispatch and task marked failed."
+                                )
+
+                        def _startup_grace_msg(
+                            _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
+                        ) -> dict[str, Any]:
+                            cb_note = (
+                                f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                                if disp_after["status"] == "circuit_broken"
+                                else ""
+                            )
+                            return {
+                                "kind": "escalation",
+                                "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                                "sender": worker_id,
+                                "task_id": worker["task_id"],
+                                "dispatch_id": dispatch_id,
+                                "subject": subj,
+                                "body": f"{body_prefix}{cb_note}",
+                                "payload": {
+                                    "worker_id": worker_id,
+                                    "dispatch_id": dispatch_id,
+                                    "supervisor_pid": cur_sup_pid,
+                                    "startup_grace_sec": _STARTUP_GRACE_SEC,
+                                    "failure_count": disp_after["failure_count"],
+                                    "circuit_broken": disp_after["status"] == "circuit_broken",
+                                },
+                            }
+
+                        settled = self.store.settle_worker_and_dispatch(
+                            worker_id,
+                            "exited",
+                            dispatch_status="failed",
+                            allowed_from=("starting",),
+                            ended_at=now,
+                            termination_reason=term_reason,
+                            last_log_size=log_size,
+                            last_result_size=result_size_db,
+                            last_failure=last_fail,
+                            increment_failure=True,
+                            message_builder=_startup_grace_msg,
+                        )
+                        worker = settled["worker"]
+                        if settled["claimed_worker"] and cur_sup_pid is not None and cur_sup_alive:
+                            sup_pgid = _safe_getpgid(cur_sup_pid)
+                            terminate_process_group(
+                                cur_sup_pid,
+                                sup_pgid if sup_pgid == cur_sup_pid else None,
+                                grace_sec=_STOP_GRACE_SEC,
+                            )
 
         # Dead child handling: defer to live supervisor so it records exit_code & ingests receipts cleanly.
         elif (
@@ -658,127 +819,92 @@ class WorkerManager:
                 and not pid_alive
                 and (worker.get("supervisor_pid") is None or not sup_alive)
             ):
-                now = utc_now_iso()
-                # Claim 'exited' FIRST so concurrent refresh_worker calls cannot double-ingest
-                # receipts or emit duplicate invalid-receipt / unverified escalations.
-                claimed, worker = self.store.claim_worker_terminal(
-                    worker_id,
-                    "exited",
-                    ended_at=now,
+                disp = self.store.get_dispatch(dispatch_id)
+                receipt_file = (
+                    str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
+                    if is_local
+                    else None
+                )
+                exited_res = settle_exited_worker(
+                    self.store,
+                    worker_id=worker_id,
+                    ended_at=utc_now_iso(),
                     termination_reason="process_lost",
                     last_log_size=log_size,
                     last_result_size=result_size_db,
+                    receipt_file=receipt_file,
                     allowed_from=("running", "stalled"),
                 )
-                if claimed:
-                    disp = self.store.get_dispatch(dispatch_id)
-                    receipt_file = (
-                        str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
-                        if is_local
-                        else None
-                    )
-                    has_rcpt = ingest_receipt_file_if_present(
-                        self.store,
-                        worker_id=worker_id,
-                        dispatch_id=dispatch_id,
-                        task_id=worker["task_id"],
-                        run_id=worker["run_id"],
-                        receipt_file=receipt_file,
-                    )
-                    if not has_rcpt:
-                        _, disp_after = self.store.claim_dispatch_terminal(
-                            dispatch_id,
-                            "unverified",
-                            ended_at=now,
-                            last_failure="Worker process exited without completion receipt",
-                            increment_failure=True,
-                        )
-                        mark_task_failed_if_current(
-                            self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
-                        )
-                        cb_note = (
-                            f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
-                            if disp_after["status"] == "circuit_broken"
-                            else ""
-                        )
-                        self.store.send_message(
-                            worker["run_id"],
-                            "escalation",
-                            recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                            sender=worker_id,
-                            task_id=worker["task_id"],
-                            dispatch_id=dispatch_id,
-                            subject="Worker exited without completion receipt (unverified)",
-                            body=(
-                                f"Worker {worker_id} (dispatch {dispatch_id}) is no longer alive "
-                                f"and exited without recording a completion receipt. Dispatch marked "
-                                f"{disp_after['status']} and task marked failed.{cb_note} Log: {worker['log_file']}"
-                            ),
-                            payload={
-                                "worker_id": worker_id,
-                                "dispatch_id": dispatch_id,
-                                "log_file": worker["log_file"],
-                                "failure_count": disp_after["failure_count"],
-                                "circuit_broken": disp_after["status"] == "circuit_broken",
-                            },
-                        )
+                worker = exited_res["worker"]
 
-        # Orphaned child past hard timeout (supervisor died while child kept running).
+        # Orphaned child past hard timeout (supervisor died or missing while child kept running).
         elif (
             worker["status"] in ("running", "stalled")
             and pid_alive
-            and sup_pid is not None
-            and not sup_alive
+            and (sup_pid is None or not sup_alive)
             and _parse_iso_epoch(worker.get("started_at")) is not None
             and (time.time() - (_parse_iso_epoch(worker.get("started_at")) or time.time()))
             > int(worker["timeout_sec"])
         ):
             now = utc_now_iso()
-            claimed_to, worker = self.store.claim_worker_terminal(
-                worker_id,
-                "timed_out",
-                ended_at=now,
-                termination_reason="timeout",
-                last_log_size=log_size,
-                last_result_size=result_size_db,
-                allowed_from=("running", "stalled"),
+            disp = self.store.get_dispatch(dispatch_id)
+            receipt_file = (
+                str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
+                if is_local
+                else None
             )
-            if claimed_to:
-                terminate_process_group(
-                    worker.get("pid"),
-                    worker.get("pgid"),
-                    grace_sec=_STOP_GRACE_SEC,
-                )
-                pid_alive = is_pid_alive(worker.get("pid"))
-                _, disp_after = self.store.claim_dispatch_terminal(
-                    dispatch_id,
-                    "failed",
-                    ended_at=now,
-                    last_failure=f"Worker exceeded timeout of {worker['timeout_sec']}s (recovered after supervisor exit)",
-                    increment_failure=True,
-                )
-                mark_task_failed_if_current(
-                    self.store, task_id=worker["task_id"], dispatch_id=dispatch_id
-                )
+            # Ingest any already-written receipt BEFORE claiming 'timed_out', since
+            # record_receipt fences timed_out workers.
+            timeout_receipt_ingested = ingest_receipt_file_if_present(
+                self.store,
+                worker_id=worker_id,
+                dispatch_id=dispatch_id,
+                task_id=worker["task_id"],
+                run_id=worker["run_id"],
+                receipt_file=receipt_file,
+            )
+
+            def _orphan_timeout_msg(
+                _wrk: dict[str, Any], disp_after: dict[str, Any], has_rcpt: bool
+            ) -> dict[str, Any]:
+                if timeout_receipt_ingested or has_rcpt:
+                    return {
+                        "kind": "escalation",
+                        "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                        "sender": worker_id,
+                        "task_id": worker["task_id"],
+                        "dispatch_id": dispatch_id,
+                        "subject": "Worker timed out after recording receipt",
+                        "body": (
+                            f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
+                            f"{worker['timeout_sec']}s after its supervisor exited, but had already "
+                            f"recorded a completion receipt, which was ingested. Log: {worker['log_file']}"
+                        ),
+                        "payload": {
+                            "worker_id": worker_id,
+                            "dispatch_id": dispatch_id,
+                            "timeout_sec": int(worker["timeout_sec"]),
+                            "log_file": worker["log_file"],
+                        },
+                    }
                 cb_note = (
                     f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
                     if disp_after["status"] == "circuit_broken"
                     else ""
                 )
-                self.store.send_message(
-                    worker["run_id"],
-                    "escalation",
-                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                    sender=worker_id,
-                    task_id=worker["task_id"],
-                    dispatch_id=dispatch_id,
-                    subject="Worker timed out",
-                    body=(
+                return {
+                    "kind": "escalation",
+                    "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                    "sender": worker_id,
+                    "task_id": worker["task_id"],
+                    "dispatch_id": dispatch_id,
+                    "subject": "Worker timed out",
+                    "body": (
                         f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
                         f"{worker['timeout_sec']}s after its supervisor exited and was terminated.{cb_note} "
                         f"Log: {worker['log_file']}"
                     ),
-                    payload={
+                    "payload": {
                         "worker_id": worker_id,
                         "dispatch_id": dispatch_id,
                         "timeout_sec": int(worker["timeout_sec"]),
@@ -786,121 +912,168 @@ class WorkerManager:
                         "failure_count": disp_after["failure_count"],
                         "circuit_broken": disp_after["status"] == "circuit_broken",
                     },
+                }
+
+            settled_to = self.store.settle_worker_and_dispatch(
+                worker_id,
+                "timed_out",
+                dispatch_status="failed",
+                allowed_from=("running", "stalled"),
+                ended_at=now,
+                termination_reason="timeout",
+                last_log_size=log_size,
+                last_result_size=result_size_db,
+                last_failure=(
+                    f"Worker exceeded timeout of {worker['timeout_sec']}s "
+                    "(recovered after supervisor exit)"
+                ),
+                increment_failure=True,
+                skip_dispatch_if_receipt=True,
+                message_builder=_orphan_timeout_msg,
+            )
+            worker = settled_to["worker"]
+            if settled_to["claimed_worker"]:
+                terminate_process_group(
+                    worker.get("pid"),
+                    worker.get("pgid"),
+                    grace_sec=_STOP_GRACE_SEC,
                 )
+                pid_alive = is_pid_alive(worker.get("pid"))
 
         elif worker["status"] in ("running", "stalled"):
-            now_epoch = time.time()
-            last_hb_epoch = (
-                _parse_iso_epoch(worker.get("last_heartbeat_at"))
-                or _parse_iso_epoch(worker.get("started_at"))
-                or now_epoch
+            disp_curr = self.store.get_dispatch(dispatch_id)
+            dispatch_settled = (
+                disp_curr["status"] in TERMINAL_DISPATCH_STATUSES
+                or self.store.has_receipt(dispatch_id)
             )
-            started_epoch = _parse_iso_epoch(worker.get("started_at")) or last_hb_epoch
-
-            prev_log_size = int(worker.get("last_log_size") or 0)
-            prev_result_size = int(worker.get("last_result_size") or 0)
-
-            baseline_mtime_epoch = max(last_hb_epoch, started_epoch)
-            log_grew = log_exists and log_size > prev_log_size
-            result_grew = (
-                result_exists
-                and result_size_opt is not None
-                and result_size_opt > prev_result_size
-            )
-            log_touched = (
-                log_exists
-                and log_size > 0
-                and log_mtime is not None
-                and log_mtime >= baseline_mtime_epoch + 1.0
-            )
-            result_touched = (
-                result_exists
-                and result_mtime is not None
-                and result_mtime >= baseline_mtime_epoch + 1.0
-            )
-
-            progressed = log_grew or result_grew or log_touched or result_touched
-            if progressed:
-                activity_mtimes: list[float] = []
-                if (log_grew or log_touched) and log_mtime is not None:
-                    activity_mtimes.append(log_mtime)
-                if (result_grew or result_touched) and result_mtime is not None:
-                    activity_mtimes.append(result_mtime)
-                activity_epoch = (
-                    min(now_epoch, max(activity_mtimes)) if activity_mtimes else now_epoch
+            if dispatch_settled:
+                stalled = False
+                if worker["status"] == "stalled":
+                    try:
+                        worker = self.store.update_worker(
+                            worker_id,
+                            allowed_from=("running", "stalled"),
+                            status="running",
+                            stalled_alerted=0,
+                        )
+                    except ConflictError:
+                        worker = self.store.get_worker(worker_id)
+            else:
+                now_epoch = time.time()
+                last_hb_epoch = (
+                    _parse_iso_epoch(worker.get("last_heartbeat_at"))
+                    or _parse_iso_epoch(worker.get("started_at"))
+                    or now_epoch
                 )
-                hb_epoch = max(last_hb_epoch, activity_epoch)
-                updates: dict[str, Any] = {
-                    "last_heartbeat_at": _epoch_to_iso(hb_epoch),
-                    "last_log_size": log_size,
-                    "last_result_size": result_size_db,
-                }
-                if now_epoch - hb_epoch <= int(worker["stall_timeout_sec"]):
-                    updates["stalled_alerted"] = 0
-                    if worker["status"] == "stalled":
-                        updates["status"] = "running"
-                try:
-                    worker = self.store.update_worker(
-                        worker_id, allowed_from=("running", "stalled"), **updates
+                started_epoch = _parse_iso_epoch(worker.get("started_at")) or last_hb_epoch
+
+                prev_log_size = int(worker.get("last_log_size") or 0)
+                prev_result_size = int(worker.get("last_result_size") or 0)
+
+                baseline_mtime_epoch = max(last_hb_epoch, started_epoch)
+                log_grew = log_exists and log_size > prev_log_size
+                result_grew = (
+                    result_exists
+                    and result_size_opt is not None
+                    and result_size_opt > prev_result_size
+                )
+                log_touched = (
+                    log_exists
+                    and log_size > 0
+                    and log_mtime is not None
+                    and log_mtime >= baseline_mtime_epoch + 1.0
+                )
+                result_touched = (
+                    result_exists
+                    and result_mtime is not None
+                    and result_mtime >= baseline_mtime_epoch + 1.0
+                )
+
+                progressed = log_grew or result_grew or log_touched or result_touched
+                if progressed:
+                    activity_mtimes: list[float] = []
+                    if (log_grew or log_touched) and log_mtime is not None:
+                        activity_mtimes.append(log_mtime)
+                    if (result_grew or result_touched) and result_mtime is not None:
+                        activity_mtimes.append(result_mtime)
+                    activity_epoch = (
+                        min(now_epoch, max(activity_mtimes)) if activity_mtimes else now_epoch
                     )
-                    if updates.get("status") == "running":
-                        disp = self.store.get_dispatch(dispatch_id)
-                        if disp["status"] == "stalled":
-                            self.store.update_dispatch_status(dispatch_id, "running")
-                    last_hb_epoch = hb_epoch
-                except ConflictError:
-                    worker = self.store.get_worker(worker_id)
-
-            if worker["status"] in ("running", "stalled"):
-                # Preserve subsecond precision when a file mtime lies in the same whole second as last_hb.
-                eff_hb_epoch = last_hb_epoch
-                for mt in (log_mtime, result_mtime):
-                    if mt is not None and last_hb_epoch <= mt < last_hb_epoch + 1.0:
-                        eff_hb_epoch = max(eff_hb_epoch, mt)
-
-                elapsed = now_epoch - eff_hb_epoch
-                stall_limit = int(worker["stall_timeout_sec"])
-                if elapsed > stall_limit:
-                    stalled = True
-                    if not worker["stalled_alerted"] or worker["status"] != "stalled":
-                        newly_alerted, worker = self.store.claim_worker_stall(worker_id)
-                        if newly_alerted:
-                            self.store.send_message(
-                                worker["run_id"],
-                                "escalation",
-                                recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                                sender=worker_id,
-                                task_id=worker["task_id"],
-                                dispatch_id=dispatch_id,
-                                subject=f"Worker {worker_id} stalled",
-                                body=(
-                                    f"Worker {worker_id} (dispatch {dispatch_id}) has shown no "
-                                    f"log or result activity for {int(elapsed)}s "
-                                    f"(stall threshold: {stall_limit}s). Log: {worker['log_file']}"
-                                ),
-                                payload={
-                                    "worker_id": worker_id,
-                                    "dispatch_id": dispatch_id,
-                                    "elapsed_sec": round(elapsed, 1),
-                                    "stall_timeout_sec": stall_limit,
-                                    "log_file": worker["log_file"],
-                                },
-                            )
-                else:
-                    stalled = False
-                    if worker["status"] == "stalled":
-                        try:
-                            worker = self.store.update_worker(
-                                worker_id,
-                                allowed_from=("running", "stalled"),
-                                status="running",
-                                stalled_alerted=0,
-                            )
+                    hb_epoch = max(last_hb_epoch, activity_epoch)
+                    updates: dict[str, Any] = {
+                        "last_heartbeat_at": _epoch_to_iso(hb_epoch),
+                        "last_log_size": log_size,
+                        "last_result_size": result_size_db,
+                    }
+                    if now_epoch - hb_epoch <= int(worker["stall_timeout_sec"]):
+                        updates["stalled_alerted"] = 0
+                        if worker["status"] == "stalled":
+                            updates["status"] = "running"
+                    try:
+                        worker = self.store.update_worker(
+                            worker_id, allowed_from=("running", "stalled"), **updates
+                        )
+                        if updates.get("status") == "running":
                             disp = self.store.get_dispatch(dispatch_id)
                             if disp["status"] == "stalled":
                                 self.store.update_dispatch_status(dispatch_id, "running")
-                        except ConflictError:
-                            worker = self.store.get_worker(worker_id)
+                        last_hb_epoch = hb_epoch
+                    except ConflictError:
+                        worker = self.store.get_worker(worker_id)
+
+                if worker["status"] in ("running", "stalled"):
+                    # Preserve subsecond precision when a file mtime lies in the same whole second as last_hb.
+                    eff_hb_epoch = last_hb_epoch
+                    for mt in (log_mtime, result_mtime):
+                        if mt is not None and last_hb_epoch <= mt < last_hb_epoch + 1.0:
+                            eff_hb_epoch = max(eff_hb_epoch, mt)
+
+                    elapsed = now_epoch - eff_hb_epoch
+                    stall_limit = int(worker["stall_timeout_sec"])
+                    if elapsed > stall_limit:
+                        if not worker["stalled_alerted"] or worker["status"] != "stalled":
+                            newly_alerted, worker = self.store.claim_worker_stall(worker_id)
+                            if newly_alerted:
+                                self.store.send_message(
+                                    worker["run_id"],
+                                    "escalation",
+                                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                                    sender=worker_id,
+                                    task_id=worker["task_id"],
+                                    dispatch_id=dispatch_id,
+                                    subject=f"Worker {worker_id} stalled",
+                                    body=(
+                                        f"Worker {worker_id} (dispatch {dispatch_id}) has shown no "
+                                        f"log or result activity for {int(elapsed)}s "
+                                        f"(stall threshold: {stall_limit}s). Log: {worker['log_file']}"
+                                    ),
+                                    payload={
+                                        "worker_id": worker_id,
+                                        "dispatch_id": dispatch_id,
+                                        "elapsed_sec": round(elapsed, 1),
+                                        "stall_timeout_sec": stall_limit,
+                                        "log_file": worker["log_file"],
+                                    },
+                                )
+                        stalled = worker["status"] == "stalled"
+                    else:
+                        stalled = False
+                        if worker["status"] == "stalled":
+                            try:
+                                worker = self.store.update_worker(
+                                    worker_id,
+                                    allowed_from=("running", "stalled"),
+                                    status="running",
+                                    stalled_alerted=0,
+                                )
+                                disp = self.store.get_dispatch(dispatch_id)
+                                if disp["status"] == "stalled":
+                                    self.store.update_dispatch_status(dispatch_id, "running")
+                            except ConflictError:
+                                worker = self.store.get_worker(worker_id)
+
+        if worker["status"] in TERMINAL_WORKER_STATUSES:
+            worker = reconcile_stranded_worker(self.store, worker_id)["worker"]
 
         has_receipt = self.store.has_receipt(dispatch_id)
         self._reap_finished_supervisors()
@@ -924,12 +1097,11 @@ class WorkerManager:
         }
 
     def refresh_active_workers(self, run_id: str | None = None) -> list[dict[str, Any]]:
-        """Refresh all starting, running, and stalled workers (optionally filtered by run_id)."""
-        workers = self.store.list_workers(run_id=run_id)
+        """Refresh active workers and reconcile any terminal workers with nonterminal dispatches."""
+        workers = self.store.list_workers_needing_refresh(run_id=run_id)
         results: list[dict[str, Any]] = []
         for w in workers:
-            if w["status"] in ACTIVE_WORKER_STATUSES:
-                results.append(self.refresh_worker(w["worker_id"]))
+            results.append(self.refresh_worker(w["worker_id"]))
         return results
 
     def read_worker(
@@ -1029,27 +1201,57 @@ class WorkerManager:
         now = utc_now_iso()
 
         if worker["status"] in TERMINAL_WORKER_STATUSES:
-            # Never overwrite an already-settled status (exited/timed_out/released/abandoned).
+            # Never overwrite an already-settled status (exited/timed_out/released/abandoned),
+            # but finish any stranded nonterminal dispatch settlement idempotently.
+            rec = reconcile_stranded_worker(self.store, worker_id, stop_reason=reason)
+            worker = rec["worker"]
             if worker["status"] == "stopped" and is_pid_alive(worker.get("pid")):
                 terminate_process_group(
                     worker.get("pid"),
                     worker.get("pgid"),
                     grace_sec=_STOP_GRACE_SEC,
                 )
-            return worker
+            return self.store.get_worker(worker_id)
 
-        # Atomically claim 'stopped' BEFORE signalling processes so supervisor observes 'stopped'
-        # and cannot resurrect 'starting' -> 'running' or emit an unverified escalation.
-        claimed, worker = self.store.claim_worker_terminal(
+        # Atomically settle worker + dispatch + task + questions + info message BEFORE
+        # signalling processes so a Ctrl-C / SIGKILL during terminate_process_group cannot
+        # strand the dispatch/task and the supervisor observes 'stopped' immediately.
+        def _stop_info_msg(
+            _wrk: dict[str, Any], _disp: dict[str, Any], _has_rcpt: bool
+        ) -> dict[str, Any]:
+            return {
+                "kind": "info",
+                "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                "sender": "coordinator",
+                "task_id": worker["task_id"],
+                "dispatch_id": dispatch_id,
+                "subject": f"Worker {worker_id} stopped",
+                "body": reason,
+                "payload": {
+                    "worker_id": worker_id,
+                    "dispatch_id": dispatch_id,
+                    "reason": reason,
+                },
+            }
+
+        settled = self.store.settle_worker_and_dispatch(
             worker_id,
             "stopped",
+            dispatch_status="stopped",
+            allowed_from=ACTIVE_WORKER_STATUSES,
             ended_at=worker["ended_at"] or now,
             termination_reason="stopped_by_coordinator",
-            allowed_from=ACTIVE_WORKER_STATUSES,
+            last_failure=reason,
+            task_only_if_statuses=("running", "dispatched"),
+            respect_open_gates=True,
+            message_builder=_stop_info_msg,
         )
-        if not claimed:
-            # Worker settled concurrently (e.g. exited or timed_out); preserve its terminal status.
-            return worker
+        worker = settled["worker"]
+        if not settled["claimed_worker"]:
+            # Worker settled concurrently (e.g. exited or timed_out); preserve its terminal status
+            # and reconcile its dispatch if stranded.
+            reconcile_stranded_worker(self.store, worker_id, stop_reason=reason)
+            return self.store.get_worker(worker_id)
 
         terminate_process_group(
             worker.get("pid"),
@@ -1068,37 +1270,6 @@ class WorkerManager:
                     os.kill(sup_pid, signal.SIGTERM)
                 except OSError:
                     pass
-
-        self.store.claim_dispatch_terminal(
-            dispatch_id,
-            "stopped",
-            ended_at=now,
-            last_failure=reason,
-        )
-
-        mark_task_failed_if_current(
-            self.store,
-            task_id=worker["task_id"],
-            dispatch_id=dispatch_id,
-            only_if_statuses=("running", "dispatched"),
-            respect_open_gates=True,
-        )
-
-        self.store.send_message(
-            worker["run_id"],
-            "info",
-            recipient=DEFAULT_COORDINATOR_RECIPIENT,
-            sender="coordinator",
-            task_id=worker["task_id"],
-            dispatch_id=dispatch_id,
-            subject=f"Worker {worker_id} stopped",
-            body=reason,
-            payload={
-                "worker_id": worker_id,
-                "dispatch_id": dispatch_id,
-                "reason": reason,
-            },
-        )
 
         return self.store.get_worker(worker_id)
 
@@ -1120,61 +1291,65 @@ class WorkerManager:
         )
 
         if worker["status"] in TERMINAL_WORKER_STATUSES:
+            rec = reconcile_stranded_worker(self.store, worker_id, abandon_reason=reason)
+            worker = rec["worker"]
+            disp = rec["dispatch"]
+            reconciled_abandon = bool(rec["reconciled"]) and worker["status"] == "abandoned"
             return {
                 "worker": worker,
-                "dispatch": self.store.get_dispatch(dispatch_id),
-                "already_settled": True,
-                "warning": warning if worker["status"] == "abandoned" else f"Worker already settled ({worker['status']}).",
+                "dispatch": disp,
+                "already_settled": not reconciled_abandon,
+                "warning": (
+                    warning
+                    if worker["status"] == "abandoned"
+                    else f"Worker already settled ({worker['status']})."
+                ),
             }
 
-        claimed, worker = self.store.claim_worker_terminal(
+        def _abandon_info_msg(
+            _wrk: dict[str, Any], _disp: dict[str, Any], _has_rcpt: bool
+        ) -> dict[str, Any]:
+            return {
+                "kind": "info",
+                "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                "sender": "coordinator",
+                "task_id": worker["task_id"],
+                "dispatch_id": dispatch_id,
+                "subject": f"Worker {worker_id} abandoned",
+                "body": f"{reason}\nWarning: {warning}",
+                "payload": {
+                    "worker_id": worker_id,
+                    "dispatch_id": dispatch_id,
+                    "reason": reason,
+                    "warning": warning,
+                },
+            }
+
+        settled = self.store.settle_worker_and_dispatch(
             worker_id,
             "abandoned",
+            dispatch_status="failed",
+            allowed_from=ACTIVE_WORKER_STATUSES,
             ended_at=worker["ended_at"] or now,
             termination_reason="abandoned",
-            allowed_from=ACTIVE_WORKER_STATUSES,
-        )
-        if not claimed:
-            return {
-                "worker": worker,
-                "dispatch": self.store.get_dispatch(dispatch_id),
-                "already_settled": True,
-                "warning": f"Worker settled concurrently ({worker['status']}).",
-            }
-
-        _, disp = self.store.claim_dispatch_terminal(
-            dispatch_id,
-            "failed",
-            ended_at=now,
             last_failure=f"Abandoned: {reason}",
             increment_failure=False,
-        )
-        mark_task_failed_if_current(
-            self.store,
-            task_id=worker["task_id"],
-            dispatch_id=dispatch_id,
-            only_if_statuses=("running", "dispatched"),
+            task_only_if_statuses=("running", "dispatched"),
             respect_open_gates=True,
+            message_builder=_abandon_info_msg,
         )
-        self.store.send_message(
-            worker["run_id"],
-            "info",
-            recipient=DEFAULT_COORDINATOR_RECIPIENT,
-            sender="coordinator",
-            task_id=worker["task_id"],
-            dispatch_id=dispatch_id,
-            subject=f"Worker {worker_id} abandoned",
-            body=f"{reason}\nWarning: {warning}",
-            payload={
-                "worker_id": worker_id,
-                "dispatch_id": dispatch_id,
-                "reason": reason,
-                "warning": warning,
-            },
-        )
+        if not settled["claimed_worker"]:
+            rec = reconcile_stranded_worker(self.store, worker_id, abandon_reason=reason)
+            return {
+                "worker": rec["worker"],
+                "dispatch": rec["dispatch"],
+                "already_settled": True,
+                "warning": f"Worker settled concurrently ({rec['worker']['status']}).",
+            }
+
         return {
-            "worker": self.store.get_worker(worker_id),
-            "dispatch": disp,
+            "worker": settled["worker"],
+            "dispatch": settled["dispatch"],
             "already_settled": False,
             "warning": warning,
         }
