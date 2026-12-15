@@ -1650,6 +1650,60 @@ class MaoStore:
         ).fetchall()
         return [r["depends_on_task_id"] for r in rows]
 
+    def _upstream_dispatch_snapshot_conn(
+        self, conn: sqlite3.Connection, task_id: str
+    ) -> dict[str, str | None]:
+        """Return sorted {depends_on_task_id: current_dispatch_id} snapshot for direct dependencies."""
+        rows = conn.execute(
+            "SELECT td.depends_on_task_id, dep.current_dispatch_id "
+            "FROM task_dependencies td "
+            "JOIN tasks dep ON dep.task_id = td.depends_on_task_id "
+            "WHERE td.task_id = ? "
+            "ORDER BY td.depends_on_task_id ASC",
+            (task_id,),
+        ).fetchall()
+        return {str(r["depends_on_task_id"]): r["current_dispatch_id"] for r in rows}
+
+    def _has_ingestable_dispatch_conn(
+        self, conn: sqlite3.Connection, task_row: sqlite3.Row
+    ) -> sqlite3.Row | None:
+        """Return task's current dispatch row if it is active or eligible for receipt ingestion."""
+        curr_disp_id = task_row["current_dispatch_id"]
+        if curr_disp_id is None:
+            return None
+        disp_row = conn.execute(
+            "SELECT dispatch_id, task_id, status FROM dispatches WHERE dispatch_id = ?",
+            (curr_disp_id,),
+        ).fetchone()
+        if disp_row is None:
+            return None
+        if conn.execute(
+            "SELECT 1 FROM receipts WHERE dispatch_id = ? LIMIT 1",
+            (curr_disp_id,),
+        ).fetchone():
+            return None
+        worker_row = conn.execute(
+            "SELECT worker_id, host, status, termination_reason FROM workers WHERE dispatch_id = ?",
+            (curr_disp_id,),
+        ).fetchone()
+        if worker_row is not None and worker_row["status"] in (
+            "stopped",
+            "timed_out",
+            "abandoned",
+        ):
+            return None
+        if disp_row["status"] in ("created", "running", "stalled", "unverified"):
+            return disp_row
+        if (
+            disp_row["status"] == "circuit_broken"
+            and worker_row is not None
+            and worker_row["host"] != "local"
+            and worker_row["status"] in ("exited", "released")
+            and worker_row["termination_reason"] == "normal_exit"
+        ):
+            return disp_row
+        return None
+
     def _open_gate_ids(self, conn: sqlite3.Connection, task_id: str) -> list[str]:
         rows = conn.execute(
             "SELECT gate_id FROM gates "
@@ -2218,6 +2272,39 @@ class MaoStore:
                     f"Cannot add dependency to task {task_id!r} in status {task_row['status']!r}",
                     details={"task_id": task_id, "status": task_row["status"]},
                 )
+            active_worker = conn.execute(
+                "SELECT worker_id, status FROM workers "
+                "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if active_worker is not None:
+                raise ConflictError(
+                    f"Cannot add dependency to task {task_id!r} while worker "
+                    f"{active_worker['worker_id']!r} is active (status={active_worker['status']!r})",
+                    details={
+                        "task_id": task_id,
+                        "worker_id": active_worker["worker_id"],
+                        "worker_status": active_worker["status"],
+                    },
+                )
+            ingestable_disp = self._has_ingestable_dispatch_conn(conn, task_row)
+            if ingestable_disp is None:
+                ingestable_disp = conn.execute(
+                    "SELECT dispatch_id, task_id, status FROM dispatches "
+                    "WHERE task_id = ? AND status IN ('created', 'running', 'stalled') LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+            if ingestable_disp is not None:
+                raise ConflictError(
+                    f"Cannot add dependency to task {task_id!r} while dispatch "
+                    f"{ingestable_disp['dispatch_id']!r} is {ingestable_disp['status']!r} "
+                    "(settle or reopen the task before modifying its dependencies).",
+                    details={
+                        "task_id": task_id,
+                        "dispatch_id": ingestable_disp["dispatch_id"],
+                        "dispatch_status": ingestable_disp["status"],
+                    },
+                )
             self._check_cycle_from(conn, task_id, depends_on_task_id)
 
             conn.execute(
@@ -2396,13 +2483,15 @@ class MaoStore:
 
             downstream_ids = self._downstream_dependents_conn(conn, task_id)
             dep_status: dict[str, str] = {}
+            ingestable_downstream: dict[str, str] = {}
             if downstream_ids:
                 placeholders = ",".join("?" for _ in downstream_ids)
                 dep_rows = conn.execute(
-                    f"SELECT task_id, status FROM tasks WHERE task_id IN ({placeholders})",
+                    f"SELECT task_id, status, current_dispatch_id FROM tasks WHERE task_id IN ({placeholders})",
                     tuple(downstream_ids),
                 ).fetchall()
                 dep_status = {r["task_id"]: r["status"] for r in dep_rows}
+                dep_row_by_id = {r["task_id"]: r for r in dep_rows}
 
                 active_worker_tasks = {
                     r["task_id"]
@@ -2435,6 +2524,13 @@ class MaoStore:
                         f"{', '.join(active_dependents)}; stop or settle them first.",
                         details={"task_id": task_id, "active_dependents": active_dependents},
                     )
+
+                for did in downstream_ids:
+                    d_row = dep_row_by_id.get(did)
+                    if d_row is not None:
+                        ing = self._has_ingestable_dispatch_conn(conn, d_row)
+                        if ing is not None:
+                            ingestable_downstream[did] = str(ing["dispatch_id"])
 
                 completed_dependents = [
                     did for did in downstream_ids if dep_status.get(did) == "completed"
@@ -2485,14 +2581,18 @@ class MaoStore:
                 (new_status, now, task_id),
             )
 
-            # Demote unstarted 'ready' dependents (and cascade-reopen completed/failed dependents
-            # when cascade=True) so DAG readiness and verification state stay consistent.
+            # Demote unstarted 'ready' dependents, invalidate any downstream ingestible
+            # (e.g. unverified) dispatches so stale receipts can never settle against reopened
+            # inputs, and cascade-reopen completed/failed dependents when cascade=True.
             demoted_dependents: list[str] = []
             reopened_dependents: list[str] = []
+            invalidated_dependents: list[str] = []
+            invalidated_dispatches: list[str] = []
             if downstream_ids:
                 if cascade:
                     for did in downstream_ids:
                         st = dep_status.get(did)
+                        inv_disp = ingestable_downstream.get(did)
                         if st in ("completed", "failed"):
                             conn.execute(
                                 "UPDATE tasks SET status = 'pending', pre_block_status = NULL, "
@@ -2501,16 +2601,73 @@ class MaoStore:
                                 (now, did),
                             )
                             reopened_dependents.append(did)
-                        elif st == "ready":
+                            if inv_disp is not None:
+                                self._close_questions_for_dispatch_conn(conn, inv_disp, now=now)
+                                invalidated_dependents.append(did)
+                                invalidated_dispatches.append(inv_disp)
+                        elif st == "blocked" and inv_disp is not None:
+                            self._close_questions_for_dispatch_conn(conn, inv_disp, now=now)
                             conn.execute(
-                                "UPDATE tasks SET status = 'pending', updated_at = ? "
-                                "WHERE task_id = ?",
+                                "UPDATE tasks SET pre_block_status = 'pending', "
+                                "current_dispatch_id = NULL, verification_status = 'unverified', "
+                                "verification_notes = NULL, updated_at = ? WHERE task_id = ?",
                                 (now, did),
                             )
+                            invalidated_dependents.append(did)
+                            invalidated_dispatches.append(inv_disp)
+                        elif st == "ready":
+                            if inv_disp is not None:
+                                self._close_questions_for_dispatch_conn(conn, inv_disp, now=now)
+                                conn.execute(
+                                    "UPDATE tasks SET status = 'pending', current_dispatch_id = NULL, "
+                                    "verification_status = 'unverified', verification_notes = NULL, "
+                                    "updated_at = ? WHERE task_id = ?",
+                                    (now, did),
+                                )
+                                invalidated_dependents.append(did)
+                                invalidated_dispatches.append(inv_disp)
+                            else:
+                                conn.execute(
+                                    "UPDATE tasks SET status = 'pending', updated_at = ? "
+                                    "WHERE task_id = ?",
+                                    (now, did),
+                                )
                             demoted_dependents.append(did)
+                        elif inv_disp is not None:
+                            self._close_questions_for_dispatch_conn(conn, inv_disp, now=now)
+                            conn.execute(
+                                "UPDATE tasks SET current_dispatch_id = NULL, "
+                                "verification_status = 'unverified', verification_notes = NULL, "
+                                "updated_at = ? WHERE task_id = ?",
+                                (now, did),
+                            )
+                            invalidated_dependents.append(did)
+                            invalidated_dispatches.append(inv_disp)
                 else:
                     for did in downstream_ids:
-                        if dep_status.get(did) == "ready" and self._unmet_dependencies(conn, did):
+                        st = dep_status.get(did)
+                        inv_disp = ingestable_downstream.get(did)
+                        if inv_disp is not None:
+                            self._close_questions_for_dispatch_conn(conn, inv_disp, now=now)
+                            if st == "blocked":
+                                conn.execute(
+                                    "UPDATE tasks SET pre_block_status = 'pending', "
+                                    "current_dispatch_id = NULL, verification_status = 'unverified', "
+                                    "verification_notes = NULL, updated_at = ? WHERE task_id = ?",
+                                    (now, did),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE tasks SET status = 'pending', pre_block_status = NULL, "
+                                    "current_dispatch_id = NULL, verification_status = 'unverified', "
+                                    "verification_notes = NULL, updated_at = ? WHERE task_id = ?",
+                                    (now, did),
+                                )
+                                if st == "ready":
+                                    demoted_dependents.append(did)
+                            invalidated_dependents.append(did)
+                            invalidated_dispatches.append(inv_disp)
+                        elif st == "ready" and self._unmet_dependencies(conn, did):
                             conn.execute(
                                 "UPDATE tasks SET status = 'pending', updated_at = ? "
                                 "WHERE task_id = ?",
@@ -2535,6 +2692,8 @@ class MaoStore:
                     "cascade": bool(cascade),
                     "demoted_dependents": demoted_dependents,
                     "reopened_dependents": reopened_dependents,
+                    "invalidated_dependents": invalidated_dependents,
+                    "invalidated_dispatches": invalidated_dispatches,
                 },
             )
             return self._hydrate_task(conn, self._get_task_row(conn, task_id))
@@ -2766,6 +2925,8 @@ class MaoStore:
                     final_dispatch_id = f"{base_id}-{secrets.token_hex(6)}"
 
             launch_token = secrets.token_hex(16)
+            upstream_snapshot = self._upstream_dispatch_snapshot_conn(conn, task_id)
+            upstream_snapshot_json = json.dumps(upstream_snapshot, sort_keys=True)
 
             # Retire any prior unstarted 'created' dispatch on this task when superseding it.
             retired_rows = conn.execute(
@@ -2785,8 +2946,9 @@ class MaoStore:
                 conn.execute(
                     "INSERT INTO dispatches "
                     "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-                    "task_dir, brief_path, status, failure_count, launch_token, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?)",
+                    "task_dir, brief_path, status, failure_count, launch_token, "
+                    "upstream_dispatches_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?)",
                     (
                         final_dispatch_id,
                         task_id,
@@ -2798,6 +2960,7 @@ class MaoStore:
                         task_row["brief_path"],
                         inherited_failures,
                         launch_token,
+                        upstream_snapshot_json,
                         now,
                     ),
                 )
@@ -4102,44 +4265,85 @@ class MaoStore:
             task_row = self._get_task_row(conn, task_id)
             remaining_open = self._open_gate_ids(conn, task_id)
 
+            invalidated_dispatch_id: str | None = None
             if not remaining_open and task_row["status"] == "blocked":
                 new_task_status: str | None = None
                 curr_disp_id = task_row["current_dispatch_id"]
+                unmet_deps = self._unmet_dependencies(conn, task_id)
                 if curr_disp_id is not None:
                     worker_row = conn.execute(
                         "SELECT status FROM workers WHERE dispatch_id = ?",
                         (curr_disp_id,),
                     ).fetchone()
                     disp_row = conn.execute(
-                        "SELECT status FROM dispatches WHERE dispatch_id = ?",
+                        "SELECT status, upstream_dispatches_json FROM dispatches WHERE dispatch_id = ?",
                         (curr_disp_id,),
                     ).fetchone()
+                    provenance_stale = False
+                    if disp_row is not None and disp_row["upstream_dispatches_json"] is not None:
+                        expected_up = json.loads(disp_row["upstream_dispatches_json"])
+                        actual_up = self._upstream_dispatch_snapshot_conn(conn, task_id)
+                        if actual_up != expected_up:
+                            provenance_stale = True
                     if worker_row is not None and worker_row["status"] in ("running", "stalled"):
                         new_task_status = "running"
                     elif worker_row is not None and worker_row["status"] == "starting":
-                        new_task_status = "dispatched"
+                        new_task_status = "pending" if unmet_deps else "dispatched"
                     elif disp_row is not None and disp_row["status"] in ("running", "stalled"):
                         new_task_status = "running"
                     elif disp_row is not None and disp_row["status"] == "created":
-                        new_task_status = "dispatched"
+                        if unmet_deps or provenance_stale:
+                            conn.execute(
+                                "UPDATE dispatches SET status = 'stopped', "
+                                "ended_at = COALESCE(ended_at, ?), "
+                                "last_failure = COALESCE(last_failure, ?), "
+                                "progress_note = NULL, progress_updated_at = NULL "
+                                "WHERE dispatch_id = ? AND status = 'created'",
+                                (
+                                    now,
+                                    "Invalidated on gate resolution due to unmet or changed upstream dependencies",
+                                    curr_disp_id,
+                                ),
+                            )
+                            self._close_questions_for_dispatch_conn(conn, curr_disp_id, now=now)
+                            invalidated_dispatch_id = curr_disp_id
+                            new_task_status = "pending" if unmet_deps else "ready"
+                        else:
+                            new_task_status = "dispatched"
 
                 if new_task_status is None:
-                    if not self._unmet_dependencies(conn, task_id):
+                    if not unmet_deps:
                         new_task_status = "ready"
                     else:
                         new_task_status = "pending"
 
-                conn.execute(
-                    "UPDATE tasks SET status = ?, pre_block_status = NULL, "
-                    "updated_at = ? WHERE task_id = ?",
-                    (new_task_status, now, task_id),
-                )
+                if invalidated_dispatch_id is not None:
+                    conn.execute(
+                        "UPDATE tasks SET status = ?, pre_block_status = NULL, "
+                        "current_dispatch_id = NULL, updated_at = ? WHERE task_id = ?",
+                        (new_task_status, now, task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET status = ?, pre_block_status = NULL, "
+                        "updated_at = ? WHERE task_id = ?",
+                        (new_task_status, now, task_id),
+                    )
             else:
                 new_task_status = task_row["status"]
 
             body = f"Resolution: {resolution_clean}"
             if notes:
                 body = f"{body}\nNotes: {notes}"
+            gate_payload: dict[str, Any] = {
+                "gate_id": gate_id,
+                "resolution": resolution_clean,
+                "resolved_by": resolved_by_clean,
+                "notes": notes,
+                "task_status": new_task_status,
+            }
+            if invalidated_dispatch_id is not None:
+                gate_payload["invalidated_dispatch_id"] = invalidated_dispatch_id
             self._send_message_conn(
                 conn,
                 gate_row["run_id"],
@@ -4150,13 +4354,7 @@ class MaoStore:
                 dispatch_id=task_row["current_dispatch_id"],
                 subject=f"Gate resolved: {gate_id}",
                 body=body,
-                payload={
-                    "gate_id": gate_id,
-                    "resolution": resolution_clean,
-                    "resolved_by": resolved_by_clean,
-                    "notes": notes,
-                    "task_status": new_task_status,
-                },
+                payload=gate_payload,
             )
 
             updated_gate = _deserialize_gate(self._get_gate_row(conn, gate_id))
@@ -4268,6 +4466,45 @@ class MaoStore:
                             "open_gate_ids": open_gates,
                         },
                     )
+                unmet_deps = self._unmet_dependencies(conn, task_id)
+                if unmet_deps:
+                    raise ConflictError(
+                        f"Cannot record succeeded receipt for dispatch {dispatch_id!r} on task {task_id!r}: "
+                        f"upstream dependency task(s) are not completed ({', '.join(unmet_deps)})",
+                        details={
+                            "task_id": task_id,
+                            "dispatch_id": dispatch_id,
+                            "reason": "unmet_dependencies",
+                            "unmet_dependencies": unmet_deps,
+                        },
+                    )
+                upstream_raw = (
+                    dispatch_row["upstream_dispatches_json"]
+                    if "upstream_dispatches_json" in dispatch_row.keys()
+                    else None
+                )
+                if upstream_raw is not None:
+                    expected_upstream = json.loads(upstream_raw)
+                    actual_upstream = self._upstream_dispatch_snapshot_conn(conn, task_id)
+                    if actual_upstream != expected_upstream:
+                        mismatched = sorted(
+                            dep_id
+                            for dep_id in (set(expected_upstream) | set(actual_upstream))
+                            if expected_upstream.get(dep_id) != actual_upstream.get(dep_id)
+                        )
+                        raise ConflictError(
+                            f"Cannot record succeeded receipt for dispatch {dispatch_id!r} on task {task_id!r}: "
+                            f"upstream dependency provenance changed for {', '.join(mismatched)} "
+                            "(re-run this task against the updated upstream output).",
+                            details={
+                                "task_id": task_id,
+                                "dispatch_id": dispatch_id,
+                                "reason": "upstream_provenance_mismatch",
+                                "expected_upstream_dispatches": expected_upstream,
+                                "actual_upstream_dispatches": actual_upstream,
+                                "mismatched_dependencies": mismatched,
+                            },
+                        )
 
             receipt_id = f"rcpt-{dispatch_id}"
             try:
