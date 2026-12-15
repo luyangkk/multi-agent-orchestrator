@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import hashlib
 import heapq
 import json
@@ -24,6 +25,7 @@ from mao.errors import (
     NotFoundError,
     ValidationError,
 )
+from mao.failures import classify_failure
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
     ADAPTER_NAMES,
@@ -32,6 +34,7 @@ from mao.models import (
     DEFAULT_STALL_TIMEOUT_SEC,
     DEFAULT_TIMEOUT_SEC,
     DISPATCH_STATUSES,
+    FAILURE_CLASSES,
     GATE_CATEGORIES,
     GATE_STATUSES,
     MESSAGE_KINDS,
@@ -341,6 +344,40 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     _QUESTIONS_TABLE_SQL,
     _MUTATION_RECEIPTS_TABLE_SQL,
+    # v6 -> v7 is entirely additive. Startup and recover-upgrade both apply
+    # these statements and check the resulting schema before stamping v7.
+    """
+    CREATE TABLE IF NOT EXISTS failure_ledger (
+        entry_id INTEGER PRIMARY KEY,
+        dispatch_id TEXT REFERENCES dispatches(dispatch_id),
+        failure_class TEXT NOT NULL CHECK(failure_class IN ('INFRA','QUOTA','TRUNCATION','CONTRACT_VIOLATION','QUALITY')),
+        source TEXT NOT NULL CHECK(source IN ('manual','settlement','receipt')),
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS quota_pools (
+        pool_id TEXT PRIMARY KEY,
+        max_lanes INTEGER NOT NULL CHECK(max_lanes > 0),
+        per_wave_cap INTEGER CHECK(per_wave_cap > 0),
+        cooldown_until TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pool_reservations (
+        pool_id TEXT NOT NULL REFERENCES quota_pools(pool_id),
+        plan_id TEXT NOT NULL,
+        wave_id TEXT NOT NULL,
+        units INTEGER NOT NULL CHECK(units > 0),
+        reserved_at TEXT NOT NULL,
+        released_at TEXT,
+        PRIMARY KEY (pool_id, plan_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_failure_ledger_dispatch ON failure_ledger(dispatch_id, entry_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pool_active ON pool_reservations(pool_id) WHERE released_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_pool_wave ON pool_reservations(pool_id, wave_id)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on ON task_dependencies(depends_on_task_id)",
     "CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(task_id)",
@@ -360,9 +397,16 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 6
+_DB_SCHEMA_VERSION = 7
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    "failure_ledger": frozenset(
+        {"entry_id", "dispatch_id", "failure_class", "source", "reason", "created_at"}
+    ),
+    "quota_pools": frozenset({"pool_id", "max_lanes", "per_wave_cap", "cooldown_until"}),
+    "pool_reservations": frozenset(
+        {"pool_id", "plan_id", "wave_id", "units", "reserved_at", "released_at"}
+    ),
     "runs": frozenset(
         {
             "run_id",
@@ -543,6 +587,9 @@ _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
+    "failure_ledger": ("CHECK(failure_class IN",),
+    "quota_pools": ("CHECK(max_lanes > 0)", "CHECK(per_wave_cap > 0)"),
+    "pool_reservations": ("PRIMARY KEY (pool_id, plan_id)", "CHECK(units > 0)"),
     "dispatches": (
         "'circuit_broken'",
         "CHECK(attempt >= 1)",
@@ -557,6 +604,9 @@ _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
 
 _REQUIRED_INDEXES: frozenset[str] = frozenset(
     {
+        "idx_failure_ledger_dispatch",
+        "idx_pool_active",
+        "idx_pool_wave",
         "idx_tasks_run_status",
         "idx_task_deps_depends_on",
         "idx_dispatches_task",
@@ -618,6 +668,11 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(f"{field_name} must be a non-empty string")
     return value.strip()
+
+
+def _require_positive_int(value: Any, field_name: str) -> None:
+    if type(value) is not int or not 0 < value <= 2**63 - 1:
+        raise ValidationError(f"{field_name} must be a positive SQLite integer")
 
 
 def _validate_str_list(
@@ -830,7 +885,7 @@ def _table_columns_conn(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Read-only check verifying all required v6 tables, columns, CHECK constraints, and indexes exist."""
+    """Read-only check of the required tables, columns, CHECK constraints, and indexes."""
     master_rows = conn.execute(
         "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
     ).fetchall()
@@ -2338,6 +2393,202 @@ class MaoStore:
         return [by_id[mid] for mid in deduped]
 
     # ------------------------------------------------------------------
+    # Failure ledger
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _insert_failure_conn(
+        conn: sqlite3.Connection, dispatch_id: str | None, failure_class: str,
+        source: str, reason: str,
+    ) -> dict[str, Any]:
+        created_at = utc_now_iso()
+        cur = conn.execute(
+            "INSERT INTO failure_ledger (dispatch_id, failure_class, source, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (dispatch_id, failure_class, source, reason, created_at),
+        )
+        return {
+            "entry_id": cur.lastrowid, "dispatch_id": dispatch_id, "failure_class": failure_class,
+            "source": source, "reason": reason, "created_at": created_at,
+        }
+
+    def _record_settlement_failure_conn(
+        self, conn: sqlite3.Connection, dispatch_id: str, status: str, message: str | None,
+    ) -> None:
+        if status not in ("failed", "unverified", "circuit_broken"):
+            return
+        worker = conn.execute(
+            "SELECT termination_reason, log_file FROM workers WHERE dispatch_id = ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (dispatch_id,),
+        ).fetchone()
+        signal = classify_failure(
+            message or "",
+            termination_reason=worker["termination_reason"] if worker else None,
+            missing_receipt=status == "unverified",
+            log_file=worker["log_file"] if worker else None,
+        )
+        if signal:
+            self._insert_failure_conn(conn, dispatch_id, signal[0], "settlement", signal[1])
+
+    def record_failure(
+        self, failure_class: str, reason: str, *, dispatch_id: str | None = None
+    ) -> dict[str, Any]:
+        _validate_enum(failure_class, FAILURE_CLASSES, "failure class")
+        reason = _require_non_empty_str(reason, "reason")
+        with self._connect(write=True) as conn:
+            if dispatch_id is not None:
+                self._get_dispatch_row(conn, dispatch_id)
+            return self._insert_failure_conn(conn, dispatch_id, failure_class, "manual", reason)
+
+    def list_failures(
+        self, *, failure_class: str | None = None, dispatch_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        _require_positive_int(limit, "limit")
+        clauses = []
+        params = []
+        if failure_class is not None:
+            _validate_enum(failure_class, FAILURE_CLASSES, "failure class")
+            clauses.append("failure_class = ?")
+            params.append(failure_class)
+        if dispatch_id is not None:
+            clauses.append("dispatch_id = ?")
+            params.append(dispatch_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(
+                f"SELECT * FROM failure_ledger{where} ORDER BY entry_id DESC LIMIT ?",
+                (*params, limit),
+            )]
+
+    # ------------------------------------------------------------------
+    # Quota pools
+    # ------------------------------------------------------------------
+
+    _POOL_QUERY = (
+        "SELECT p.*, COALESCE((SELECT SUM(r.units) FROM pool_reservations r "
+        "WHERE r.pool_id = p.pool_id AND r.released_at IS NULL), 0) AS active_units "
+        "FROM quota_pools p"
+    )
+
+    def _get_pool_conn(self, conn: sqlite3.Connection, pool_id: str) -> dict[str, Any]:
+        row = conn.execute(self._POOL_QUERY + " WHERE p.pool_id = ?", (pool_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Quota pool {pool_id!r} not found")
+        return dict(row)
+
+    def create_pool(
+        self, pool_id: str, max_lanes: int, *, per_wave_cap: int | None = None
+    ) -> dict[str, Any]:
+        pool_id = validate_safe_id(pool_id, "pool_id")
+        _require_positive_int(max_lanes, "max_lanes")
+        if per_wave_cap is not None:
+            _require_positive_int(per_wave_cap, "per_wave_cap")
+        with self._connect(write=True) as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO quota_pools (pool_id, max_lanes, per_wave_cap) VALUES (?, ?, ?)",
+                    (pool_id, max_lanes, per_wave_cap),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(f"Quota pool {pool_id!r} already exists") from exc
+            return self._get_pool_conn(conn, pool_id)
+
+    def list_pools(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(self._POOL_QUERY + " ORDER BY p.pool_id")]
+
+    def get_pool(self, pool_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            return self._get_pool_conn(conn, validate_safe_id(pool_id, "pool_id"))
+
+    def cooldown_pool(self, pool_id: str, seconds: int) -> dict[str, Any]:
+        pool_id = validate_safe_id(pool_id, "pool_id")
+        if type(seconds) is not int or seconds < 0:
+            raise ValidationError("seconds must be a non-negative integer")
+        with self._connect(write=True) as conn:
+            until = None
+            if seconds:
+                try:
+                    until = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+                except OverflowError as exc:
+                    raise ValidationError("Cooldown exceeds timestamp range") from exc
+            conn.execute("UPDATE quota_pools SET cooldown_until = ? WHERE pool_id = ?", (until, pool_id))
+            return self._get_pool_conn(conn, pool_id)
+
+    def reserve_pool(
+        self, pool_id: str, plan_id: str, *, units: int = 1, wave_id: str = "default"
+    ) -> dict[str, Any]:
+        pool_id = validate_safe_id(pool_id, "pool_id")
+        plan_id = validate_safe_id(plan_id, "plan_id")
+        wave_id = validate_safe_id(wave_id, "wave_id")
+        _require_positive_int(units, "units")
+        # BEGIN IMMEDIATE precedes all checks, including the idempotency lookup.
+        with self._connect(write=True) as conn:
+            pool = self._get_pool_conn(conn, pool_id)
+            prior = conn.execute(
+                "SELECT * FROM pool_reservations WHERE pool_id = ? AND plan_id = ?",
+                (pool_id, plan_id),
+            ).fetchone()
+            if prior:
+                if (prior["units"], prior["wave_id"]) != (units, wave_id):
+                    raise ConflictError(
+                        "Plan already reserved with different units or wave",
+                        details={"pool_id": pool_id, "plan_id": plan_id},
+                    )
+                return dict(prior, replayed=True)
+
+            until = pool["cooldown_until"]
+            if until and datetime.fromisoformat(until) > datetime.now(timezone.utc):
+                raise BlockedError(
+                    f"Pool {pool_id!r} is cooling down until {until}",
+                    details={**pool, "reason": "cooldown"},
+                )
+            if pool["active_units"] + units > pool["max_lanes"]:
+                raise BlockedError(
+                    f"Pool {pool_id!r} has insufficient free lanes",
+                    details={**pool, "reason": "lane_limit", "requested_units": units},
+                )
+            if pool["per_wave_cap"] is not None:
+                # Release returns lanes, but does not refund calls within a wave.
+                used = conn.execute(
+                    "SELECT COALESCE(SUM(units), 0) FROM pool_reservations "
+                    "WHERE pool_id = ? AND wave_id = ?", (pool_id, wave_id),
+                ).fetchone()[0]
+                if used + units > pool["per_wave_cap"]:
+                    raise BlockedError(
+                        f"Pool {pool_id!r} would exceed the cap for wave {wave_id!r}",
+                        details={**pool, "reason": "wave_cap", "wave_id": wave_id, "used": used},
+                    )
+            now = utc_now_iso()
+            conn.execute(
+                "INSERT INTO pool_reservations (pool_id, plan_id, wave_id, units, reserved_at) "
+                "VALUES (?, ?, ?, ?, ?)", (pool_id, plan_id, wave_id, units, now),
+            )
+            return {
+                "pool_id": pool_id, "plan_id": plan_id, "wave_id": wave_id, "units": units,
+                "reserved_at": now, "released_at": None, "replayed": False,
+            }
+
+    def release_pool(self, pool_id: str, plan_id: str) -> dict[str, Any]:
+        pool_id = validate_safe_id(pool_id, "pool_id")
+        plan_id = validate_safe_id(plan_id, "plan_id")
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE pool_reservations SET released_at = ? "
+                "WHERE pool_id = ? AND plan_id = ? AND released_at IS NULL",
+                (utc_now_iso(), pool_id, plan_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM pool_reservations WHERE pool_id = ? AND plan_id = ?",
+                (pool_id, plan_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"No reservation for plan {plan_id!r} in pool {pool_id!r}")
+            return dict(row, replayed=cur.rowcount == 0)
+
+    # ------------------------------------------------------------------
     # Runs
     # ------------------------------------------------------------------
 
@@ -3615,6 +3866,8 @@ class MaoStore:
                         current_status,
                     ),
                 )
+                if current_status != status:
+                    self._record_settlement_failure_conn(conn, dispatch_id, status, new_last_failure)
                 self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             else:
                 conn.execute(
@@ -3676,6 +3929,8 @@ class MaoStore:
             )
             claimed = cur.rowcount == 1
             if claimed:
+                # Classify the original signal even if this claim trips the breaker.
+                self._record_settlement_failure_conn(conn, dispatch_id, status, new_last_failure)
                 self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             return claimed, self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
 
@@ -5194,6 +5449,10 @@ class MaoStore:
                 raise ConflictError("Receipt already recorded for dispatch") from exc
 
             settled_status = "completed" if outcome == "succeeded" else "failed"
+            if outcome == "failed":
+                signal = classify_failure(summary_clean)
+                if signal:
+                    self._insert_failure_conn(conn, dispatch_id, signal[0], "receipt", signal[1])
             if settled_status == "completed" and dispatch_row["status"] in (
                 "unverified",
                 "circuit_broken",

@@ -21,6 +21,7 @@ from mao.models import (
     DEFAULT_COORDINATOR_RECIPIENT,
     DEFAULT_STALL_TIMEOUT_SEC,
     DEFAULT_TIMEOUT_SEC,
+    FAILURE_CLASSES,
     GATE_CATEGORIES,
     GATE_STATUSES,
     MAX_RECEIPT_FILE_BYTES,
@@ -36,6 +37,7 @@ from mao.models import (
     open_regular_nofollow,
     read_bounded_utf8_fd,
 )
+from mao.preflight import DEFAULT_TTL, preflight
 from mao._supervisor import is_pid_alive
 from mao.worker import (
     WorkerManager,
@@ -301,6 +303,44 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     sub = parser.add_subparsers(dest="group")
+
+    # ---- routing ----
+    p_preflight = sub.add_parser("preflight", parents=[common], help="Probe local agent CLIs.")
+    p_preflight.add_argument("--refresh", action="store_true", help="Bypass the cached probes.")
+    p_preflight.add_argument(
+        "--ttl", type=float, default=DEFAULT_TTL, help="Cache lifetime in seconds (default: 300)."
+    )
+
+    p_ledger = sub.add_parser("ledger", parents=[common], help="Record and query failure signals.")
+    ledger_sub = p_ledger.add_subparsers(dest="action", required=True)
+    for action in ("record", "list"):
+        p_entry = ledger_sub.add_parser(action, parents=[common])
+        p_entry.add_argument(
+            "--class", dest="failure_class", choices=FAILURE_CLASSES, required=action == "record"
+        )
+        p_entry.add_argument("--dispatch", dest="dispatch_id", help="Existing dispatch ID.")
+        if action == "record":
+            p_entry.add_argument("--reason", required=True, help="Short, non-sensitive evidence.")
+        else:
+            p_entry.add_argument("--limit", type=int, default=50, help="Newest entries (default: 50).")
+
+    p_pool = sub.add_parser("pool", parents=[common], help="Manage shared quota pools.")
+    pool_sub = p_pool.add_subparsers(dest="action", required=True)
+    p_create = pool_sub.add_parser("create", parents=[common], help="Create a quota pool.")
+    p_create.add_argument("--id", dest="pool_id", required=True)
+    p_create.add_argument("--max-lanes", type=int, required=True)
+    p_create.add_argument("--per-wave-cap", type=int, help="Maximum cumulative units per wave.")
+    pool_sub.add_parser("list", parents=[common], help="List pools and active lane counts.")
+    for action in ("show", "reserve", "release", "cooldown"):
+        p_action = pool_sub.add_parser(action, parents=[common])
+        p_action.add_argument("pool_id")
+        if action in ("reserve", "release"):
+            p_action.add_argument("--plan-id", required=True)
+        if action == "reserve":
+            p_action.add_argument("--units", type=int, default=1, help="Lanes to reserve (default: 1).")
+            p_action.add_argument("--wave-id", default="default", help="Wave name (default: default).")
+        if action == "cooldown":
+            p_action.add_argument("--seconds", required=True, type=int, help="Set cooldown, 0 to clear.")
 
     # ---- run ----
     p_run = sub.add_parser("run", parents=[common], help="Manage orchestration runs.")
@@ -932,9 +972,77 @@ def _handle_db_command(args: argparse.Namespace, state_dir: Path, *, as_json: bo
     raise ValidationError(f"Unsupported db action: {action!r}")
 
 
+def _handle_preflight(args: argparse.Namespace, state_dir: Path, *, as_json: bool) -> int:
+    result = preflight(state_dir, ttl=args.ttl, refresh=args.refresh)
+    rows = []
+    for name, agent in result["agents"].items():
+        config = {True: "present", False: "absent", None: "unknown"}[agent["login_probe"]["present"]]
+        support = {True: "yes", False: "no", None: "unknown"}[agent["headless_supported"]]
+        rows.append([
+            name, agent["path"] or "(not found)", agent["version"] or "unknown",
+            agent["login_state"], config, support, agent["headless_mode"],
+        ])
+    table = _format_table(["AGENT", "BINARY", "VERSION", "LOGIN", "CONFIG", "HEADLESS", "MODE"], rows)
+    summary = f"cached_at={result['cached_at']} from_cache={result['from_cache']} ttl={args.ttl}s"
+    _print_output(result, as_json=as_json, human_text=f"{summary}\n{table}")
+    return 0
+
+
 def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, as_json: bool) -> int:
     group = args.group
     action = getattr(args, "action", None)
+
+    if group == "ledger":
+        if action == "record":
+            entry = store.record_failure(args.failure_class, args.reason, dispatch_id=args.dispatch_id)
+            _print_output(
+                entry, as_json=as_json,
+                human_text=f"Recorded {entry['failure_class']} as entry {entry['entry_id']}",
+            )
+        else:
+            entries = store.list_failures(
+                failure_class=args.failure_class, dispatch_id=args.dispatch_id, limit=args.limit,
+            )
+            table = _format_table(
+                ["ID", "CLASS", "DISPATCH", "SOURCE", "CREATED_AT", "REASON"],
+                [[str(e["entry_id"]), e["failure_class"], e["dispatch_id"] or "-",
+                  e["source"], e["created_at"], e["reason"]] for e in entries],
+            )
+            _print_output({"entries": entries}, as_json=as_json, human_text=table)
+        return 0
+
+    if group == "pool":
+        if action in ("reserve", "release"):
+            if action == "reserve":
+                reservation = store.reserve_pool(
+                    args.pool_id, args.plan_id, units=args.units, wave_id=args.wave_id
+                )
+            else:
+                reservation = store.release_pool(args.pool_id, args.plan_id)
+            state = "released" if reservation["released_at"] else "reserved"
+            summary = (
+                f"{reservation['pool_id']} / {reservation['plan_id']}: {state} "
+                f"{reservation['units']} unit(s) in wave {reservation['wave_id']}"
+            )
+            if reservation["replayed"]:
+                summary += " (replayed)"
+            _print_output(reservation, as_json=as_json, human_text=summary)
+            return 0
+        if action == "list":
+            pools = store.list_pools()
+        elif action == "create":
+            pools = [store.create_pool(args.pool_id, args.max_lanes, per_wave_cap=args.per_wave_cap)]
+        elif action == "cooldown":
+            pools = [store.cooldown_pool(args.pool_id, args.seconds)]
+        else:
+            pools = [store.get_pool(args.pool_id)]
+        table = _format_table(
+            ["POOL", "ACTIVE", "MAX_LANES", "WAVE_CAP", "COOLDOWN_UNTIL"],
+            [[p["pool_id"], str(p["active_units"]), str(p["max_lanes"]),
+              str(p["per_wave_cap"] or "-"), p["cooldown_until"] or "-"] for p in pools],
+        )
+        _print_output({"pools": pools} if action == "list" else pools[0], as_json=as_json, human_text=table)
+        return 0
 
     if group == "run":
         if action == "create":
@@ -2167,6 +2275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
+        if args.group == "preflight":
+            return _handle_preflight(args, state_dir, as_json=as_json)
         if args.group == "db":
             return _handle_db_command(args, state_dir, as_json=as_json)
         store = MaoStore(state_dir)

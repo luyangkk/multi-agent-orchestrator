@@ -1,0 +1,47 @@
+{
+  "profile": "scarce-senior",
+  "quota_pools": {
+    "cheap": {"cost": "low", "scarcity": "low", "max_lanes": 4},
+    "team": {"account_plan": "team", "scarcity": "medium", "max_lanes": 2},
+    "senior": {
+      "scarcity": "high",
+      "max_lanes": 1,
+      "per_wave_cap": 3,
+      "adjudication_reserve": 1,
+      "blind_pair_budget": 0
+    }
+  },
+  "agents": [
+    {
+      "harness": "claude",
+      "channel": "volcano-auto",
+      "pool_id": "cheap",
+      "capability_prior": "weak",
+      "preferred_tasks": ["low_risk_mechanical_batch"],
+      "require_all": ["bounded_scope", "fixed_spec", "machine_verifiable", "no_unknown_root_cause"]
+    },
+    {
+      "harness": "codex",
+      "adapter": "generic",
+      "pool_id": "team",
+      "delivery_gate": {
+        "metric": "on_time_complete_receipts",
+        "thresholds": "profile.evidence",
+        "until_pass": "nonblocking_shadow",
+        "on_pass": "auto_lead_reviewer_if_other_gates_pass",
+        "isolate_if_no_artifact_seconds": 360,
+        "isolate_if_no_receipt_seconds": 600
+      }
+    },
+    {
+      "harness": "agy",
+      "pool_id": "senior",
+      "headless": true,
+      "tools": "file_only",
+      "shell": "denied",
+      "build_path": "patch_with_isolated_executor",
+      "retain_patch_author": true,
+      "without_independent_lead_reviewer": "freeze_and_report"
+    }
+  ]
+}

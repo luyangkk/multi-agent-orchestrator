@@ -25,6 +25,72 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
   mao task dag <run_id> --json
   ```
 
+## Route by evidence and reserve capacity
+
+Treat capability as versioned data. Keep estimates for a model and task family
+separate from node readiness and the quota shared by an account. Write the
+acceptance checks, risk, tool and data boundaries, deadline and required
+signatures into the brief first. Check permissions, context, delivery and
+quality evidence, capacity and independence before comparing cost. Record why
+each candidate was skipped. A cheap fallback must pass the same hard gates.
+These are coordinator decisions in Batch 1.
+
+### Protect independent review
+
+- Identify principals across accounts, hosts and sessions. Record all authors,
+  including the original author of a patch applied by someone else. The author
+  set, lead reviewer and adjudicator must be pairwise disjoint. Preserve the
+  only eligible reviewer when choosing an author. Use a predeclared reproduction
+  check to resolve disputes or refer them to the independent adjudicator.
+  Self-review can inform a revision but cannot sign it off.
+- Freeze when a required role is unavailable. For a missing lead reviewer,
+  review debt is allowed only when the contract permits deferral, risk is low,
+  all checks pass and the user approves that case. Record the assigned follow-up
+  reviewer and due date. Keep verification open until the review is complete.
+  Never use this exception for medium or high risk, P0 or shared state.
+- The scarce-pool blind-test budget defaults to zero. Only request approval if
+  missing recall evidence blocks a role and real tasks cannot supply it. Each
+  approval funds one blind pair, one known defect and one clean case. Protect
+  required work and the adjudication reserve.
+
+### Preflight and shared pools
+
+Run L0 on the execution node. Check `cached_at`, `from_cache`, binary path,
+version and headless flags. Directory presence alone leaves login unknown.
+Confirm actual permissions separately. Refresh after environment changes.
+
+```bash
+mao preflight --ttl 300 --json
+mao preflight --refresh --json
+mao pool create --id shared --max-lanes 2 --per-wave-cap 6 --json
+mao pool show shared --json
+mao pool reserve shared --plan-id build-01 --wave-id wave-01 --units 1 --json
+# Launch once, then confirm physical exit before releasing the lanes.
+mao pool release shared --plan-id build-01 --json
+```
+
+Create each pool once in the shared state directory. Explicitly reserve before
+launch. Retry a lost response with the same pool, plan, wave and units. A replay
+does not authorize another launch. Release frees lanes and preserves cumulative
+wave usage. Use a fresh plan ID for new work. Respect `cooldown`, `lane_limit`
+and `wave_cap` in `error.details.reason`. Keep adjudication units available.
+
+### Classify before retrying
+
+Check `mao ledger list --dispatch <dispatch_id> --json`. Add evidence with
+`mao ledger record --dispatch <dispatch_id> --class <class> --reason "<sanitized evidence>" --json`.
+Only independently established **QUALITY** failures count against capability.
+
+| Class | Coordinator action |
+| --- | --- |
+| `INFRA` | Stop dispatching to the affected node. Repair launch or permission problems, then retry at most once. Keep the same effort. |
+| `QUOTA` | Freeze the shared pool on 429 or quota exhaustion. Set `mao pool cooldown shared --seconds 900 --json` using Retry-After when available, otherwise back off 15 then 30 minutes. Stop the wave after two failed retries. |
+| `TRUNCATION` | Mark incomplete output, timeout or missing receipt unverified. Isolate late artifacts, recover only complete delimited items and avoid automatic retries. |
+| `CONTRACT_VIOLATION` | Record attributable tampering or scope overreach separately, reject and stop local fixes. An already-green baseline or later third-party edits need fresh evidence and stay unverified. |
+| `QUALITY` | Record independent disproof and the failing diff. Allow one implementation fix and at most two review-fix rounds. Require new evidence each round. Reselect if the same error recurs. |
+
+If no replacement qualifies, wait or split off independently verifiable work.
+
 ## Dispatch identity and receipts (adapted from Orca orchestration, 2026-12-14)
 
 - Give every dispatch a unique ID (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, e.g. `2026-12-14-us-treasury-01`) via `mao dispatch create` (or automatically on `mao worker start`) and record it in the task brief and launch log. Pass `--request-id <unique_id>` on mutating calls (`run create`, `task create`, `dispatch create`, `worker start`, `gate create`, `msg send`, `msg ask`, `receipt record`) whenever retrying over a flaky connection so retries replay idempotently instead of creating duplicates (inspect with `mao request show <id>`). A retry keeps the same task directory, increments the attempt number, and names the dispatch it retries (`--retry-of <prev_dispatch_id> --changes "<what changed>"`), so stale runs can never be mistaken for the current one (`mao` treats the active dispatch as lifecycle authority: stale dispatches cannot settle an active task). After 3 consecutive infrastructure/start/timeout/unverified failures along a retry chain, `mao` trips `circuit_broken` and refuses further automatic retries until you fix the root cause and run `mao task reopen <task_id> --notes "..."` to start a fresh series.
@@ -154,3 +220,14 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
   abbreviated CLI options, P0-10 state-path symlinks, P0-11 credentials in
   generic command argv persisting in state. Guardrails: never pass secrets
   inline in generic commands; use full option names.
+
+## mao v7 semantics (2026-12-15 routing Batch 1)
+
+- v7 adds the failure ledger, quota pools and reservation history. Upgrade
+  checks schema completeness and foreign keys before changing the version.
+- L0 uses a private cache in the state directory and opens no database.
+  Settlement records operational signals without changing receipt handling
+  or the retry circuit breaker. Review findings require manual entries.
+- Pools use explicit transactions. Coordinators still bind workers to pools,
+  apply cooldowns and manage review policy. Automatic selection and capability
+  statistics remain planned.

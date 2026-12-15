@@ -14,7 +14,9 @@ from typing import Any
 
 from mao.errors import SafetyError, ValidationError
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+
+FAILURE_CLASSES = ("INFRA", "QUOTA", "TRUNCATION", "CONTRACT_VIOLATION", "QUALITY")
 
 RUN_STATUSES = ("active", "stopped", "completed")
 TASK_STATUSES = (

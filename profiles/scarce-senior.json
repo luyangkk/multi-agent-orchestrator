@@ -1,0 +1,34 @@
+{
+  "id": "scarce-senior",
+  "version": 1,
+  "ranking_after_hard_gates": {
+    "ordinary": ["min_scarce_calls", "max_min_margin", "min_duration", "stable_id"],
+    "high_risk": ["max_min_margin", "min_scarce_calls", "min_duration", "stable_id"]
+  },
+  "evidence": {
+    "window_days": 60,
+    "lower_quantile": 0.1,
+    "ordinary": {"min_samples": 5, "min_lower_bound": 0.55},
+    "high_risk": {"min_samples": 10, "min_lower_bound": 0.75}
+  },
+  "independence": ["authors", "lead_reviewer", "adjudicator"],
+  "missing_required_role": "freeze",
+  "review_debt": {
+    "requires": [
+      "contract_allows_deferral",
+      "low_risk",
+      "all_checks_green",
+      "per_case_approval",
+      "named_reviewer",
+      "due_date"
+    ],
+    "exclude": ["P0", "shared_state"],
+    "verified_while_open": false
+  },
+  "scarce_probes": {
+    "default_blind_pairs": 0,
+    "pairs_per_approval": 1,
+    "protect_required_and_adjudication_budget": true
+  },
+  "fix_rounds": {"implementation": 1, "review_fix": 2, "new_evidence_each_round": true}
+}
