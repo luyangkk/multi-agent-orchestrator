@@ -621,7 +621,7 @@ class WorkerManager:
         # Poll refresh until both worker and dispatch are terminal, bounded by
         # the hard timeout plus a finalize grace period.
         wait_deadline = time.monotonic() + max(1, effective_timeout) + 30
-        while time.monotonic() < wait_deadline:
+        while True:
             self.refresh_worker(worker_id)
             worker = self.store.get_worker(worker_id)
             dispatch = self.store.get_dispatch(dispatch_id)
@@ -630,14 +630,23 @@ class WorkerManager:
                 and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
             ):
                 break
-            time.sleep(_WAIT_POLL_INTERVAL_SEC)
+            remaining = wait_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(_WAIT_POLL_INTERVAL_SEC, remaining))
 
         worker = self.store.get_worker(worker_id)
         dispatch = self.store.get_dispatch(dispatch_id)
+        settled = (
+            worker["status"] not in ACTIVE_WORKER_STATUSES
+            and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
+        )
         result: dict[str, Any] = {
             "dispatch": dispatch,
             "worker": worker,
             "receipt": dispatch.get("receipt"),
+            "settled": settled,
+            "wait_timed_out": not settled,
         }
         if launch_spec is not None:
             result["launch_spec"] = launch_spec

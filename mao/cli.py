@@ -7,10 +7,11 @@ import errno
 import json
 import math
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, NoReturn, Sequence
 
 from mao import __version__
 from mao.db import MaoStore
@@ -199,6 +200,52 @@ def _format_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
+class _CliUsageError(Exception):
+    """Internal exception raised by _MaoArgumentParser.error() for structured handling."""
+
+    def __init__(self, message: str, usage: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.usage = usage
+
+
+class _MaoArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass that raises _CliUsageError instead of printing plain text and exiting."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _CliUsageError(message, self.format_usage())
+
+
+def _argv_has_flag(argv: Sequence[str], flag: str) -> bool:
+    """Return True if flag appears in argv before any '--' passthrough separator."""
+    for token in argv:
+        if token == "--":
+            break
+        if token == flag:
+            return True
+    return False
+
+
+def _emit_error(
+    *,
+    as_json: bool,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> None:
+    if as_json:
+        err_obj = {
+            "error": {
+                "code": code,
+                "message": message,
+                "details": details if details is not None else {},
+            }
+        }
+        print(json.dumps(err_obj, indent=2), file=sys.stderr)
+    else:
+        print(f"error [{code}]: {message}", file=sys.stderr)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -212,6 +259,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="Override state directory (default: $MAO_STATE_DIR or ./.mao).",
     )
+    common.add_argument(
+        "--debug",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Re-raise unexpected OS/SQLite/internal errors with full traceback.",
+    )
 
     idempotent = argparse.ArgumentParser(add_help=False)
     idempotent.add_argument(
@@ -220,7 +273,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional idempotency key; replaying the same key and input returns the stored result.",
     )
 
-    parser = argparse.ArgumentParser(
+    parser = _MaoArgumentParser(
         prog="mao",
         description="Orca-aligned headless SSH-first orchestration CLI for local agents.",
     )
@@ -230,6 +283,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--state-dir",
         default=None,
         help="Override state directory (default: $MAO_STATE_DIR or ./.mao).",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="Re-raise unexpected OS/SQLite/internal errors with full traceback.",
     )
 
     sub = parser.add_subparsers(dest="group")
@@ -1215,14 +1274,26 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 out_res = dict(res, replayed=True) if replayed else res
                 w = res["worker"]
                 d = res["dispatch"]
+                wait_timed_out = bool(args.wait and res.get("wait_timed_out"))
+                if wait_timed_out:
+                    human_text = (
+                        f"{'Replayed' if replayed else 'Started'} worker {w['worker_id']} [{w['status']}] "
+                        f"(dispatch={d['dispatch_id']}, dispatch_status={d['status']}, "
+                        f"adapter={w['adapter']}, host={w['host']}, pid={w['pid']})\n"
+                        f"Warning: --wait deadline exceeded before worker/dispatch settled "
+                        f"(worker={w['status']}, dispatch={d['status']})."
+                    )
+                else:
+                    human_text = (
+                        f"{'Replayed' if replayed else 'Started'} worker {w['worker_id']} [{w['status']}] "
+                        f"(dispatch={d['dispatch_id']}, adapter={w['adapter']}, host={w['host']}, pid={w['pid']})"
+                    )
                 _print_output(
                     out_res,
                     as_json=as_json,
-                    human_text=(
-                        f"{'Replayed' if replayed else 'Started'} worker {w['worker_id']} [{w['status']}] "
-                        f"(dispatch={d['dispatch_id']}, adapter={w['adapter']}, host={w['host']}, pid={w['pid']})"
-                    ),
+                    human_text=human_text,
                 )
+                return 1 if wait_timed_out else 0
             return 0
         if action == "list":
             wm.refresh_active_workers(run_id=args.run_id)
@@ -1847,9 +1918,24 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    pre_json = _argv_has_flag(raw_argv, "--json")
+    pre_debug = _argv_has_flag(raw_argv, "--debug")
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
-    as_json = bool(getattr(args, "json", False))
+    try:
+        args = parser.parse_args(raw_argv)
+    except _CliUsageError as exc:
+        if pre_json:
+            _emit_error(as_json=True, code="usage_error", message=exc.message)
+        else:
+            if exc.usage:
+                sys.stderr.write(exc.usage)
+            print(f"{parser.prog}: error: {exc.message}", file=sys.stderr)
+        return 2
+
+    as_json = bool(getattr(args, "json", pre_json))
+    debug = bool(getattr(args, "debug", pre_debug))
 
     if args.version:
         _print_output({"version": __version__}, as_json=as_json, human_text=f"mao {__version__}")
@@ -1857,7 +1943,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.group:
         if as_json:
-            print(json.dumps({"error": {"code": "usage_error", "message": "No command specified"}}), file=sys.stderr)
+            _emit_error(as_json=True, code="usage_error", message="No command specified")
             return 2
         parser.print_help()
         return 0
@@ -1868,21 +1954,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         wm = WorkerManager(store)
         return _handle_command(args, store, wm, as_json=as_json)
     except MaoError as exc:
-        if as_json:
-            err_obj = {
-                "error": {
-                    "code": exc.code,
-                    "message": exc.message,
-                    "details": exc.details,
-                }
-            }
-            print(json.dumps(err_obj, indent=2), file=sys.stderr)
-        else:
-            print(f"error [{exc.code}]: {exc.message}", file=sys.stderr)
+        _emit_error(as_json=as_json, code=exc.code, message=exc.message, details=exc.details)
         return exc.exit_code
     except KeyboardInterrupt:
         if as_json:
-            print(json.dumps({"error": {"code": "interrupted", "message": "Interrupted"}}), file=sys.stderr)
+            _emit_error(as_json=True, code="interrupted", message="Interrupted")
         else:
             print("Interrupted.", file=sys.stderr)
         return 130
+    except sqlite3.Error as exc:
+        if debug:
+            raise
+        _emit_error(
+            as_json=as_json,
+            code="database_error",
+            message=str(exc) or exc.__class__.__name__,
+            details={"exception": exc.__class__.__name__},
+        )
+        return 1
+    except OSError as exc:
+        if debug:
+            raise
+        details: dict[str, Any] = {"exception": exc.__class__.__name__}
+        if exc.errno is not None:
+            details["errno"] = exc.errno
+        if exc.filename is not None:
+            details["path"] = str(exc.filename)
+        _emit_error(
+            as_json=as_json,
+            code="io_error",
+            message=str(exc) or exc.__class__.__name__,
+            details=details,
+        )
+        return 1
+    except Exception as exc:
+        if debug:
+            raise
+        _emit_error(
+            as_json=as_json,
+            code="internal_error",
+            message=str(exc) or exc.__class__.__name__,
+            details={"exception": exc.__class__.__name__},
+        )
+        return 1

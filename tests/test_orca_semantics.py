@@ -1592,6 +1592,173 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
                 else:
                     self.assertIsNone(disp_after["last_failure"])
 
+    def test_f12_json_error_envelopes_for_argparse_io_and_sqlite_errors(self) -> None:
+        env = os.environ.copy()
+        for k in list(env):
+            if k.startswith("MAO_"):
+                env.pop(k, None)
+        existing = env.get("PYTHONPATH", "")
+        parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+        if str(REPO_ROOT) not in parts:
+            parts.insert(0, str(REPO_ROOT))
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+
+        # 1. Invalid enum choice with --json BEFORE subcommand
+        rc, err, _, raw_err = self._run_mao(
+            "worker", "start", "--task", "t-none", "--agent", "bogus-agent", expect_ok=False
+        )
+        self.assertEqual(rc, 2)
+        assert err is not None, f"Expected valid JSON on stderr, got: {raw_err!r}"
+        self.assertEqual(err["error"]["code"], "usage_error")
+        self.assertIn("bogus-agent", err["error"]["message"])
+
+        # 2. Invalid enum choice with --json AFTER subcommand
+        after_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mao",
+                "worker",
+                "start",
+                "--task",
+                "t-none",
+                "--agent",
+                "bogus-agent",
+                "--json",
+            ],
+            cwd=str(self.tmp_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(after_proc.returncode, 2)
+        after_err = json.loads(after_proc.stderr)
+        self.assertEqual(after_err["error"]["code"], "usage_error")
+
+        # 3. Missing required option & unknown subcommand also emit JSON usage_error
+        rc_req, err_req, _, _ = self._run_mao("task", "create", expect_ok=False)
+        self.assertEqual(rc_req, 2)
+        assert err_req is not None
+        self.assertEqual(err_req["error"]["code"], "usage_error")
+
+        rc_unk, err_unk, _, _ = self._run_mao("nonexistent-group", expect_ok=False)
+        self.assertEqual(rc_unk, 2)
+        assert err_unk is not None
+        self.assertEqual(err_unk["error"]["code"], "usage_error")
+
+        # 4. Non-JSON mode invalid enum still writes human usage + error text and exits 2
+        plain_proc = subprocess.run(
+            [sys.executable, "-m", "mao", "worker", "start", "--task", "t-none", "--agent", "bogus"],
+            cwd=str(self.tmp_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(plain_proc.returncode, 2)
+        self.assertIn("usage:", plain_proc.stderr)
+        self.assertIn("mao: error:", plain_proc.stderr)
+
+        # 5. Simulated OSError (<state>/specs replaced by a regular file -> FileExistsError)
+        _, run, _, _ = self._run_mao("run", "create", "--name", "F12 Run")
+        assert run is not None
+        t_dir = self.tasks_dir / "f12-specs"
+        t_dir.mkdir(parents=True, exist_ok=True)
+        brief = t_dir / "TASK.md"
+        brief.write_text("# F12 Brief\n", encoding="utf-8")
+        _, task, _, _ = self._run_mao(
+            "task",
+            "create",
+            "--run",
+            run["run_id"],
+            "--slug",
+            "f12-specs",
+            "--brief",
+            str(brief),
+            "--task-dir",
+            str(t_dir),
+        )
+        assert task is not None
+        specs_blocker = self.state_dir / "specs"
+        if specs_blocker.is_dir():
+            import shutil
+
+            shutil.rmtree(specs_blocker)
+        specs_blocker.write_text("not a directory", encoding="utf-8")
+
+        rc_io, err_io, _, raw_io_err = self._run_mao(
+            "worker",
+            "start",
+            "--task",
+            task["task_id"],
+            "--agent",
+            "generic",
+            "--",
+            "/bin/true",
+            expect_ok=False,
+        )
+        self.assertEqual(rc_io, 1)
+        self.assertNotIn("Traceback", raw_io_err)
+        assert err_io is not None, f"Expected JSON io_error on stderr, got: {raw_io_err!r}"
+        self.assertEqual(err_io["error"]["code"], "io_error")
+        self.assertEqual(err_io["error"]["details"]["exception"], "FileExistsError")
+
+        # Passing --debug re-raises with traceback for troubleshooting
+        debug_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mao",
+                "--json",
+                "--debug",
+                "--state-dir",
+                str(self.state_dir),
+                "worker",
+                "start",
+                "--task",
+                task["task_id"],
+                "--agent",
+                "generic",
+                "--",
+                "/bin/true",
+            ],
+            cwd=str(self.tmp_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(debug_proc.returncode, 1)
+        self.assertIn("Traceback", debug_proc.stderr)
+        self.assertIn("FileExistsError", debug_proc.stderr)
+
+        # 6. Simulated sqlite3.Error (corrupt state.db) emits database_error JSON with exit 1
+        corrupt_state = self.tmp_dir / "corrupt-state"
+        corrupt_state.mkdir(parents=True, exist_ok=True)
+        (corrupt_state / "state.db").write_bytes(b"NOT A VALID SQLITE DATABASE FILE!!!")
+        corrupt_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mao",
+                "--json",
+                "--state-dir",
+                str(corrupt_state),
+                "run",
+                "list",
+            ],
+            cwd=str(self.tmp_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(corrupt_proc.returncode, 1)
+        self.assertNotIn("Traceback", corrupt_proc.stderr)
+        corrupt_err = json.loads(corrupt_proc.stderr)
+        self.assertEqual(corrupt_err["error"]["code"], "database_error")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2269,6 +2269,103 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(rem_dry["launch_spec"]["workdir"], "/tmp/remote-work")
         self.assertEqual(rem_dry["launch_spec"]["env"]["MAO_TASK_DIR"], "/tmp/remote-host-task")
 
+    def test_f14_wait_worker_deadline_sets_flags_and_cli_nonzero_exit(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from mao import cli as mao_cli
+
+        run = self.store.create_run(name="F14 Wait", run_id="run-f14")
+        t_dir, brief = self._brief("f14-timeout")
+        task = self.store.create_task(run["run_id"], "f14-timeout", str(brief), task_dir=str(t_dir))
+        disp = self.store.create_dispatch(task["task_id"])
+        wrk = self.store.register_worker(
+            disp["dispatch_id"],
+            adapter="generic",
+            workdir=str(t_dir),
+            command=["python3", "-c", "sleep"],
+            log_file=str(t_dir / "f14.log"),
+            timeout_sec=10,
+            stall_timeout_sec=60,
+            pid=os.getpid(),
+            pgid=os.getpgrp(),
+            supervisor_pid=os.getpid(),
+            status="running",
+        )
+
+        # 1. Mock monotonic clock jumping past deadline -> settled=False, wait_timed_out=True
+        ticks = iter([1000.0, 2000.0, 2000.0])
+        with mock.patch("mao.worker.time.monotonic", side_effect=lambda: next(ticks, 2000.0)):
+            res_unsettled = self.wm.wait_worker(wrk["worker_id"], timeout_sec=10)
+        self.assertFalse(res_unsettled["settled"])
+        self.assertTrue(res_unsettled["wait_timed_out"])
+        self.assertEqual(res_unsettled["worker"]["status"], "running")
+        self.assertEqual(res_unsettled["dispatch"]["status"], "running")
+
+        # 2. CLI `worker start --wait` returns non-zero (1) when wait_timed_out=True,
+        #    while still emitting full JSON payload (in --json) or warning text (in human mode).
+        t2_dir, b2 = self._brief("f14-cli")
+        t2 = self.store.create_task(run["run_id"], "f14-cli", str(b2), task_dir=str(t2_dir))
+        fake_unsettled = {
+            "dispatch": res_unsettled["dispatch"],
+            "worker": res_unsettled["worker"],
+            "receipt": None,
+            "settled": False,
+            "wait_timed_out": True,
+        }
+        with mock.patch("mao.cli.WorkerManager.start_worker", return_value=fake_unsettled):
+            buf_json = io.StringIO()
+            with redirect_stdout(buf_json):
+                rc_json = mao_cli.main(
+                    [
+                        "--json",
+                        "--state-dir",
+                        str(self.state_dir),
+                        "worker",
+                        "start",
+                        "--task",
+                        t2["task_id"],
+                        "--agent",
+                        "generic",
+                        "--wait",
+                        "--",
+                        "/bin/true",
+                    ]
+                )
+            self.assertEqual(rc_json, 1)
+            payload_json = json.loads(buf_json.getvalue())
+            self.assertTrue(payload_json["wait_timed_out"])
+            self.assertFalse(payload_json["settled"])
+            self.assertEqual(payload_json["worker"]["worker_id"], wrk["worker_id"])
+
+            buf_human = io.StringIO()
+            with redirect_stdout(buf_human):
+                rc_human = mao_cli.main(
+                    [
+                        "--state-dir",
+                        str(self.state_dir),
+                        "worker",
+                        "start",
+                        "--task",
+                        t2["task_id"],
+                        "--agent",
+                        "generic",
+                        "--wait",
+                        "--",
+                        "/bin/true",
+                    ]
+                )
+            self.assertEqual(rc_human, 1)
+            self.assertIn("--wait deadline exceeded", buf_human.getvalue())
+
+        # 3. Once worker and dispatch settle, wait_worker reports settled=True, wait_timed_out=False
+        self.store.record_receipt(disp["dispatch_id"], "succeeded", "Finished")
+        self.store.claim_worker_terminal(
+            wrk["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
+        )
+        res_settled = self.wm.wait_worker(wrk["worker_id"], timeout_sec=10)
+        self.assertTrue(res_settled["settled"])
+        self.assertFalse(res_settled["wait_timed_out"])
+
 
 if __name__ == "__main__":
     unittest.main()
