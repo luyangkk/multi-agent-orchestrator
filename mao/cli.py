@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
 from mao import __version__
+from mao.contracts import (
+    create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
+)
 from mao.db import MaoStore
 from mao.errors import MaoError, ValidationError
 from mao.models import (
@@ -323,6 +326,22 @@ def _build_parser() -> argparse.ArgumentParser:
             p_entry.add_argument("--reason", required=True, help="Short, non-sensitive evidence.")
         else:
             p_entry.add_argument("--limit", type=int, default=50, help="Newest entries (default: 50).")
+
+    p_contract = sub.add_parser("contract", parents=[common], help="Independent acceptance checks.")
+    contract_sub = p_contract.add_subparsers(dest="action", required=True)
+    for action in ("create", "show", "list", "verify", "recheck"):
+        command = contract_sub.add_parser(action, parents=[common], allow_abbrev=False)
+        if action in ("create", "list"):
+            command.add_argument("--task", dest="task_id", help="Existing task ID.")
+        else:
+            command.add_argument("contract_id")
+        if action in ("create", "list", "verify"):
+            command.add_argument("--dispatch", dest="dispatch_id", help="Existing dispatch ID.")
+        if action == "create":
+            command.add_argument("--id", dest="contract_id", help="Defaults to a generated ID.")
+            command.add_argument("--root", required=True, help="Local repo or task directory.")
+            command.add_argument("--spec-file", required=True, help="Trusted JSON checks to run now.")
+            command.add_argument("--supersedes", help="Previous contract ID for the same task.")
 
     p_pool = sub.add_parser("pool", parents=[common], help="Manage shared quota pools.")
     pool_sub = p_pool.add_subparsers(dest="action", required=True)
@@ -988,9 +1007,46 @@ def _handle_preflight(args: argparse.Namespace, state_dir: Path, *, as_json: boo
     return 0
 
 
+def _handle_contract(args: argparse.Namespace, store: MaoStore, as_json: bool) -> int:
+    if args.action == "list":
+        rows = list_contracts(store, args.task_id, args.dispatch_id)
+        table = _format_table(
+            ["CONTRACT", "TASK", "DISPATCH", "RISK", "SUPERSEDED BY"],
+            [[r["contract_id"], r["task_id"], r["dispatch_id"] or "-", r["risk"],
+              r["superseded_by"] or "-"] for r in rows],
+        )
+        _print_output({"contracts": rows}, as_json=as_json, human_text=table)
+        return 0
+    if args.action == "create":
+        try:
+            fd = open_regular_nofollow(Path(args.spec_file), os.O_RDONLY | os.O_NONBLOCK)
+            spec = json.loads(read_bounded_utf8_fd(fd, path=args.spec_file, max_bytes=1024 * 1024))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ValidationError("Expected a regular UTF-8 JSON file for --spec-file") from exc
+        data = create_contract(
+            store, args.root, spec, task_id=args.task_id, dispatch_id=args.dispatch_id,
+            contract_id=args.contract_id, supersedes=args.supersedes,
+        )
+        summary = f"Sealed {data['contract_id']} ({data['contract_hash']})"
+    elif args.action == "show":
+        data = show_contract(store, args.contract_id)
+        summary = None
+    else:
+        if args.action == "verify":
+            data = verify_contract(store, args.contract_id, args.dispatch_id)
+        else:
+            data = recheck_contract(store, args.contract_id)
+        summary = f"{args.contract_id} {data['verdict']} {' '.join(data['reasons'])}".rstrip()
+    _print_output(data, as_json=as_json, human_text=summary)
+    return 0
+
+
 def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, as_json: bool) -> int:
     group = args.group
     action = getattr(args, "action", None)
+
+    if group == "contract":
+        return _handle_contract(args, store, as_json)
 
     if group == "ledger":
         if action == "record":

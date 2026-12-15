@@ -1,6 +1,6 @@
 # mao 通用多 Agent 能力判断与派发方案
 
-> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1 已实现 backlog 1，backlog 2–5 仍在计划中。
+> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1 和 Batch 2 已实现 backlog 1–2，backlog 3–5 仍在计划中。
 > 来源为 Codex 与 agy 的互盲方案、交叉答辩、Codex 裁决（`2026-12-15-general-routing-codex-adjudication-02`）和 Muse 整合。
 > 下文描述目标设计。当前 CLI 只提供第 9 节列出的基础操作，编排者负责执行策略。
 
@@ -85,7 +85,7 @@
 ## 9. 落地 backlog [裁决采 agy 顺序]
 
 1. **Batch 1 已实现** · L0 预检、五类失败台账、池锁与冷却。
-2. **计划中** · 独立验收契约与三态判定。检查测试篡改、空断言和验后改树，保留证据包作为质量标签的真值来源。
+2. **Batch 2 已实现** · 独立验收契约与三态判定。检查测试篡改、空断言和验后改树，保留证据包作为质量标签的真值来源。
 3. **计划中** · 三实体注册表 + 纯函数选择器 + 回放/并发不变量测试（唯一主审留位、末份额度单扣、截断无法放行）。
 4. **计划中** · 低风险试派 + 后验更新（影子推荐与人工选择对照）。
 5. **计划中** · 按需探针（廉价池漂移复测）+ worktree 写隔离。
@@ -94,7 +94,7 @@
 
 ### Batch 1 操作说明
 
-所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7 表和索引、核对完整性及外键，再更新版本号。健康 v6 的原表和记录保持不变。旧版 v6 程序会拒绝打开已升级的 v7 库。
+所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7、v8 表和索引、核对完整性及外键，再更新版本号。健康 v6、v7 的原表和记录保持不变。升级前同步更新所有节点，旧程序会拒绝打开更高版本的库。
 
 #### L0 本地预检
 
@@ -114,7 +114,7 @@ mao ledger record --class INFRA --reason "runner lacks execute permission" --jso
 mao ledger list --class INFRA --limit 20 --json
 ```
 
-两条命令均可加 `--dispatch <已存在的派发 ID>`，查询默认取最近 50 条。手工原因只写脱敏证据。派发终态和失败回执在原事务内同步记账。启动或权限错误记 INFRA，429、限流或额度耗尽记 QUOTA，超时或缺回执记 TRUNCATION。缺回执时尝试从普通日志文件末尾 4 KiB 识别更具体的配额或权限信号。自动条目只含固定原因码。记录反映结算当时的信号，迟到回执仍按原流程处理。未知原因不猜测，CONTRACT_VIOLATION 和 QUALITY 由独立核验后手工登记。仅经核验的 QUALITY 可计入能力，本批不计算统计指标，也不改变熔断或验收状态。
+两条命令均可加 `--dispatch <已存在的派发 ID>`，查询默认取最近 50 条。手工原因只写脱敏证据。派发终态和失败回执在原事务内同步记账。启动或权限错误记 INFRA，429、限流或额度耗尽记 QUOTA，超时或缺回执记 TRUNCATION。缺回执时尝试从普通日志文件末尾 4 KiB 识别更具体的配额或权限信号。结算条目只含固定原因码。记录反映结算当时的信号，迟到回执仍按原流程处理。未知原因不猜测。Batch 2 契约证伪自动登记 CONTRACT_VIOLATION 或 QUALITY，其他独立审查结论可手工登记。仅经核验的 QUALITY 可计入能力，台账不计算统计指标，也不改变熔断或任务签核状态。
 
 #### 共享配额池
 
@@ -131,6 +131,61 @@ mao pool cooldown senior --seconds 900 --json
 - 每单位占一个并发槽，默认 1。释放返还并发单位。可选的每波上限按同波累计预留单位计算，释放不退波内用量。波 ID 默认 `default`，新波请显式更换。
 - 冷却按秒设置，0 清除，过期自动允许新预留。冷却时仍可释放和重放旧计划。拒绝新预留时错误在 stderr 的 `error.details.reason`，分别为 `cooldown`、`lane_limit` 或 `wave_cap`。
 - 本批按单池操作。编排者在启动前显式预留，终止并确认退出后释放，遇到限流设置冷却，手动守住裁决保底。尚未将池绑定到 worker，也未实现跨池联合选择、自动角色提升或主动探针。
+
+### Batch 2 独立验收契约
+
+#### 协调者工作流
+
+派发前准备受信的验收脚本和 UTF-8 JSON 规格文件（普通文件，至多 1 MiB）。下面的 `contract.json` 要求根目录中已有 `acceptance.py`，该脚本在交付物未达标时正常返回非零，达标时返回 0。创建会立刻执行全部基线检查，先审查命令、脚本及其依赖。
+
+```json
+{
+  "risk": "low",
+  "allow_review_debt": false,
+  "protected_paths": ["acceptance.py"],
+  "checks": [
+    {"argv": ["python3", "acceptance.py"], "cwd": ".", "expected_exit": 0, "timeout_sec": 30}
+  ]
+}
+```
+
+```bash
+mao contract create --task "$TASK_ID" --root "$REPO" --spec-file contract.json --id acceptance-1 --json
+mao contract show acceptance-1 --json
+mao contract list --task "$TASK_ID" --json
+# 派发并收回交付物，确认执行者已退出后再验收
+mao contract verify acceptance-1 --dispatch "$DISPATCH_ID" --json
+# 合并前在同一台机器、同一根目录复查
+mao contract recheck acceptance-1 --json
+```
+
+- `--task` 和 `--dispatch` 创建时至少指定一个，两者必须指向同一任务。已有派发可直接用 `--dispatch` 锁定，不可改绑。先建任务契约再启动 worker 时，`verify --dispatch` 可关联同任务的一次派发，写入本次证据。省略则没有派发归因。`list` 按创建时的绑定过滤。
+- `--id` 可省略。变更任意字段时用新 ID 执行 `create --supersedes acceptance-1`，重新声明根目录、绑定和完整规格，重跑基线。旧行保留，`superseded_by` 指向新版，旧版不再接受 `verify`。`show` 展示封存契约与最新 `evidence`，不触发执行或漂移检查。
+- `risk` 取 `low/medium/high`，默认 high。`allow_review_debt` 默认 false，只有低风险才可设 true。该标志仅表明允许申请。仍须全绿、逐单批准、登记补审人和到期日。机器判定与 `task verify`、`receipt verify` 的人工签核分开，欠审、缺回执或缺独立签核时不得把任务标为 verified。
+- `checks` 至少一项。`argv` 为非空字符串数组，首项是可执行程序。禁止命令字符串。`expected_exit` 为 0–255 的整数，默认 0。`timeout_sec` 可用小数，范围 (0, 86400]，默认 30。`cwd` 默认 `.`。`protected_paths` 默认空数组，应列出所有验收脚本、测试和关键输入。
+- `--root` 由协调者指定为本机仓库或任务目录，创建时解析为绝对路径。`cwd` 和保护文件均相对该根目录，拒绝绝对路径、`..`、符号链接路径分量和状态目录。目录及保护文件须已存在。只接受普通保护文件，并在创建时记录内容 SHA-256。
+
+#### 如何读取判定
+
+`verify` 与 `recheck` 成功生成判定时退出码均为 0。自动化必须读取 JSON 的 `verdict` 和 `reasons`。命令错误返回非零，详见 stderr 上的 JSON。每次 `verify` 都执行新一轮，查询既有结论请用 `show`。
+
+| 情况 | 判定和处理 |
+| --- | --- |
+| 基线已满足预期退出码 | 对应检查标记 `vacuous`，不贡献通过证据，不记违约。全部为空断言时始终 `unverified`，应换能证伪的断言并建立新版。 |
+| 至少一项从基线不通过变为通过，全部检查正常通过，保护文件和树稳定 | `verified`。继续核对独立审查、回执和其他门槛。 |
+| 保护文件变化且可归责 | `refuted`，记 `CONTRACT_VIOLATION`，停止局部修补。 |
+| 保护文件变化但不能归责，或验收期间树改变、快照不可读 | `unverified`，不记质量或违约。保护文件失效时跳过后续检查。 |
+| 可信树上有基线正常失败的检查再次返回非预期退出码 | `refuted`，记 `QUALITY`。明确证伪优先于其他检查的未知结果。 |
+| 没有明确证伪，但基线或验收超时、启动出错、进程被信号终止，或基线已绿项回归 | `unverified`，按原因修复环境、换断言或重验。 |
+
+归因采用独占派发窗口假设。仅对执行检查前已经发现的内容变化，比较本机文件 mtime 与派发的 `started_at`（缺失则取 `created_at`）至 `ended_at`（未结束则截至检查时）。删除取父目录 mtime，末级被换成链接时取链接自身时间。没有派发、时间不可得或超出窗口则不归责。验收期间首次出现的变化也不归责。时间戳可改写，删除时间仅为估计，并发编辑、跨机时钟差和低精度时间都会影响判断。混合作者或无法确认独占窗口时使用任务级契约且不传派发，另行核对归属。每次证伪与证据在同一事务中通过 Batch 1 协调者接口写一条台账，沿用 `source=manual`，原因只含契约 ID 和证据哈希。
+
+#### 证据、树漂移与安全边界
+
+- v8 在状态库中追加 `contracts`、`contract_evidence`。契约 SHA-256 覆盖绑定、版本前驱、规范化规格、保护文件与基线。对 `show` 结果去掉 `contract_hash`、`superseded_by`、`evidence` 即可复算。证据包含契约哈希、前次证据哈希、派发窗口、各项结果、退出码、耗时、输出及哈希、空断言标志、保护文件对比、树哈希、判定和原因。对证据去掉 `evidence_hash` 后复算。两者均用 Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)` 的 UTF-8 字节。读取时校验封存值和清单哈希，异常拒绝使用。没有导入判定或直接设置契约结论的命令。
+- 快照覆盖根下文件，包括未跟踪文件。清单按相对路径记录模式和内容 SHA-256，链接只摘要链接文本，特殊文件只记模式和类型，不读设备或管道。不计空目录和 mtime，排除各层的 `.mao`、`.git`、`.hg`、`.svn` 以及当前状态目录。保持根目录无凭据和无并发写入，缓存、日志和临时输出放在树外。`verify` 比较检查前后两份快照。`recheck` 只重算快照，变化时追加带时间、旧哈希和变动路径的 `unverified` 证据，快照不可读同样无法放行。不回滚文件、不记违约。即使恢复原内容也需重新 `verify`。
+- 基线和验收共用 POSIX 执行器。逐项重新核对 cwd，直接执行 argv，不拼接 shell，关闭 stdin。仅继承 PATH、LANG，HOME 与 TMPDIR 指向本项私有临时目录。密钥、令牌、会话等环境变量不传给子进程。每项独立进程组，超时向整组发送 SIGKILL。合并 stdout 和 stderr，持续排空，只保存前 64 KiB，`output_sha256` 针对该段原始字节，展示时用 UTF-8 替换无效字符。`truncated` 表示超出上限。不要在参数或输出中包含秘密。
+- 仅协调者执行 `create/verify/recheck`。检测到 worker 标记 `MAO_DISPATCH_ID`、`MAO_TASK_ID` 或 `MAO_LAUNCH_TOKEN` 时拒绝写入。该检查防误用，同一系统用户可清除环境、改库、重算哈希。哈希没有签名，不能证明身份。argv 和 cwd 约束也无法限制任意程序的文件、网络或子进程权限。使用受信的 mao 安装、PATH 和检查代码。面对不可信作者，应在独立系统账号或外部沙箱中执行，并隔离协调者的数据库和写权限。
 
 ## 10. 分歧裁决表
 

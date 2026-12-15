@@ -33,7 +33,7 @@ acceptance checks, risk, tool and data boundaries, deadline and required
 signatures into the brief first. Check permissions, context, delivery and
 quality evidence, capacity and independence before comparing cost. Record why
 each candidate was skipped. A cheap fallback must pass the same hard gates.
-These are coordinator decisions in Batch 1.
+The coordinator makes these routing decisions.
 
 ### Protect independent review
 
@@ -90,6 +90,67 @@ Only independently established **QUALITY** failures count against capability.
 | `QUALITY` | Record independent disproof and the failing diff. Allow one implementation fix and at most two review-fix rounds. Require new evidence each round. Reselect if the same error recurs. |
 
 If no replacement qualifies, wait or split off independently verifiable work.
+
+## Run an independent acceptance contract
+
+1. **Before dispatch**, register the task and prepare a trusted check under a
+   local repo or task root. Protect the test, fixtures and other acceptance
+   inputs. Keep credentials, mutable logs and caches outside that tree. Write a
+   UTF-8 JSON spec such as the following to `contract.json`.
+
+   ```json
+   {
+     "risk": "low",
+     "allow_review_debt": false,
+     "protected_paths": ["acceptance.py"],
+     "checks": [
+       {"argv": ["python3", "acceptance.py"], "cwd": ".", "expected_exit": 0, "timeout_sec": 30}
+     ]
+   }
+   ```
+
+   Review the executable, arguments and dependencies first. Creation executes
+   the baseline immediately. Use argv arrays and root-relative paths without
+   symlinks. Keep secrets out of argv and output. Use side-effect-free checks.
+
+   ```bash
+   mao contract create --task "$TASK_ID" --root "$REPO" --spec-file contract.json --id acceptance-1 --json
+   mao contract show acceptance-1 --json
+   mao contract list --task "$TASK_ID" --json
+   ```
+
+2. **Inspect the baseline** and record the sealed contract ID and hash in the
+   brief. A check that already passes is `vacuous`. It contributes no proof and
+   incurs no violation. If every check is vacuous, or the baseline could not
+   run reliably, fix the checks before dispatch. Create a fresh ID with
+   `--supersedes acceptance-1` and the full revised spec. Keep the original
+   version for audit. Review debt defaults to disabled. Permission to defer
+   requires low risk and still needs the case-specific approval above.
+3. **After the author exits**, collect the receipt and independently run the
+   sealed checks from the coordinator environment. With a task-level contract,
+   pass the same task's dispatch ID for an exclusive author window. If the
+   dispatch already existed at creation, `create --dispatch` can seal that
+   binding up front. For a shared tree with uncertain attribution, use a
+   task-only contract and omit the dispatch ID.
+
+   ```bash
+   mao contract verify acceptance-1 --dispatch "$DISPATCH_ID" --json
+   mao ledger list --dispatch "$DISPATCH_ID" --json
+   ```
+
+   Read `verdict`, `reasons` and the per-check evidence even when the command
+   exits successfully. A demonstrated failure records `QUALITY`. Attributable
+   protected-file tampering records `CONTRACT_VIOLATION`. Both are `refuted`.
+   Avoid duplicate manual entries. Check the dispatch window and file times
+   before relying on attribution. An unexplained edit, timeout or execution
+   error without conclusive disproof leaves the result `unverified`. Resolve
+   the cause and collect fresh evidence.
+4. **Just before merging**, run `mao contract recheck acceptance-1 --json`.
+   This recomputes the tree snapshot without running the checks. Drift records
+   changed paths when available and downgrades the verdict to `unverified`.
+   Inspect changes and rerun verification. Never roll back someone else's work
+   automatically. Require a current `verified` result, the receipt and all
+   independent sign-offs before marking the task verified.
 
 ## Dispatch identity and receipts (adapted from Orca orchestration, 2026-12-14)
 
@@ -227,7 +288,22 @@ If no replacement qualifies, wait or split off independently verifiable work.
   checks schema completeness and foreign keys before changing the version.
 - L0 uses a private cache in the state directory and opens no database.
   Settlement records operational signals without changing receipt handling
-  or the retry circuit breaker. Review findings require manual entries.
+  or the retry circuit breaker. Findings outside contract checks require manual entries.
 - Pools use explicit transactions. Coordinators still bind workers to pools,
   apply cooldowns and manage review policy. Automatic selection and capability
   statistics remain planned.
+
+## mao v8 semantics (2026-12-15 routing Batch 2)
+
+- v8 adds immutable contract versions and append-only evidence in the state DB.
+  Both upgrade paths validate the schema and foreign keys before advancing the
+  version. Update all clients sharing that state. Contract evidence is separate
+  from the task and receipt verification fields.
+- Only the coordinator creates, verifies and rechecks contracts. Worker
+  environment markers block accidental writes. Anyone with the same OS
+  privileges can bypass those markers or rewrite the DB and hashes. Isolate
+  the coordinator and its state when processing untrusted submissions.
+- Checks get a minimal environment, private temporary home, empty stdin,
+  bounded combined output and a process-group timeout. They can still run
+  arbitrary code with the invoking user's permissions. See the
+  [contract specification and trust boundary](../../docs/general-routing.md#batch-2-独立验收契约).

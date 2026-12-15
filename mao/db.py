@@ -344,8 +344,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     _QUESTIONS_TABLE_SQL,
     _MUTATION_RECEIPTS_TABLE_SQL,
-    # v6 -> v7 is entirely additive. Startup and recover-upgrade both apply
-    # these statements and check the resulting schema before stamping v7.
+    # v7 and v8 are additive. Both upgrade paths validate these statements
+    # against the required objects below before stamping user_version.
     """
     CREATE TABLE IF NOT EXISTS failure_ledger (
         entry_id INTEGER PRIMARY KEY,
@@ -375,6 +375,27 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (pool_id, plan_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS contracts (
+        contract_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        dispatch_id TEXT REFERENCES dispatches(dispatch_id),
+        supersedes TEXT UNIQUE REFERENCES contracts(contract_id),
+        content_json TEXT NOT NULL,
+        contract_hash TEXT NOT NULL CHECK(length(contract_hash) = 64)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS contract_evidence (
+        evidence_id INTEGER PRIMARY KEY,
+        contract_id TEXT NOT NULL REFERENCES contracts(contract_id),
+        evidence_json TEXT NOT NULL,
+        tree_json TEXT NOT NULL,
+        evidence_hash TEXT NOT NULL CHECK(length(evidence_hash) = 64)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_contracts_task ON contracts(task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_contract_evidence ON contract_evidence(contract_id, evidence_id)",
     "CREATE INDEX IF NOT EXISTS idx_failure_ledger_dispatch ON failure_ledger(dispatch_id, entry_id)",
     "CREATE INDEX IF NOT EXISTS idx_pool_active ON pool_reservations(pool_id) WHERE released_at IS NULL",
     "CREATE INDEX IF NOT EXISTS idx_pool_wave ON pool_reservations(pool_id, wave_id)",
@@ -397,9 +418,15 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 7
+_DB_SCHEMA_VERSION = 8
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    "contracts": frozenset(
+        {"contract_id", "task_id", "dispatch_id", "supersedes", "content_json", "contract_hash"}
+    ),
+    "contract_evidence": frozenset(
+        {"evidence_id", "contract_id", "evidence_json", "tree_json", "evidence_hash"}
+    ),
     "failure_ledger": frozenset(
         {"entry_id", "dispatch_id", "failure_class", "source", "reason", "created_at"}
     ),
@@ -587,6 +614,13 @@ _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
+    "contracts": (
+        "contract_id TEXT PRIMARY KEY", "REFERENCES tasks(task_id)", "REFERENCES dispatches(dispatch_id)",
+        "supersedes TEXT UNIQUE REFERENCES contracts(contract_id)", "CHECK(length(contract_hash) = 64)",
+    ),
+    "contract_evidence": (
+        "evidence_id INTEGER PRIMARY KEY", "REFERENCES contracts(contract_id)", "CHECK(length(evidence_hash) = 64)",
+    ),
     "failure_ledger": ("CHECK(failure_class IN",),
     "quota_pools": ("CHECK(max_lanes > 0)", "CHECK(per_wave_cap > 0)"),
     "pool_reservations": ("PRIMARY KEY (pool_id, plan_id)", "CHECK(units > 0)"),
@@ -604,6 +638,8 @@ _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
 
 _REQUIRED_INDEXES: frozenset[str] = frozenset(
     {
+        "idx_contracts_task",
+        "idx_contract_evidence",
         "idx_failure_ledger_dispatch",
         "idx_pool_active",
         "idx_pool_wave",
@@ -655,6 +691,12 @@ def _harden_db_files(db_path: Path) -> None:
         except OSError:
             # Missing sidecar or network filesystem rejecting chmod; never prevent startup.
             pass
+
+
+def _dispatch_end_iso() -> str:
+    # Do not round a dispatch window down to the previous second. A protected
+    # file can change and the receipt can arrive in that same second.
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _slugify(value: str, fallback: str = "run", max_len: int = 24) -> str:
@@ -3849,7 +3891,7 @@ class MaoStore:
             new_ended_at = (
                 ended_at
                 if ended_at is not None
-                else (now if is_terminal and row["ended_at"] is None else row["ended_at"])
+                else (_dispatch_end_iso() if is_terminal and row["ended_at"] is None else row["ended_at"])
             )
             new_last_failure = last_failure if last_failure is not None else row["last_failure"]
             if is_terminal:
@@ -3896,7 +3938,7 @@ class MaoStore:
     ) -> tuple[bool, dict[str, Any]]:
         """Atomically settle an unsettled dispatch; returns (claimed, dispatch)."""
         _validate_enum(status, TERMINAL_DISPATCH_STATUSES, "terminal dispatch status")
-        now = ended_at or utc_now_iso()
+        now = ended_at or _dispatch_end_iso()
         with self._connect(write=True) as conn:
             row = self._get_dispatch_row(conn, dispatch_id)
             if row["status"] in TERMINAL_DISPATCH_STATUSES:
@@ -5453,6 +5495,7 @@ class MaoStore:
                 signal = classify_failure(summary_clean)
                 if signal:
                     self._insert_failure_conn(conn, dispatch_id, signal[0], "receipt", signal[1])
+            ended_at = _dispatch_end_iso()
             if settled_status == "completed" and dispatch_row["status"] in (
                 "unverified",
                 "circuit_broken",
@@ -5462,7 +5505,7 @@ class MaoStore:
                     "failure_count = 0, last_failure = NULL, "
                     "progress_note = NULL, progress_updated_at = NULL "
                     "WHERE dispatch_id = ?",
-                    (settled_status, now, dispatch_id),
+                    (settled_status, ended_at, dispatch_id),
                 )
             elif settled_status == "failed" and dispatch_row["status"] in (
                 "unverified",
@@ -5490,14 +5533,14 @@ class MaoStore:
                     "failure_count = ?, last_failure = ?, "
                     "progress_note = NULL, progress_updated_at = NULL "
                     "WHERE dispatch_id = ?",
-                    (settled_status, now, restored_fc, summary_clean, dispatch_id),
+                    (settled_status, ended_at, restored_fc, summary_clean, dispatch_id),
                 )
             else:
                 conn.execute(
                     "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
                     "progress_note = NULL, progress_updated_at = NULL "
                     "WHERE dispatch_id = ?",
-                    (settled_status, now, dispatch_id),
+                    (settled_status, ended_at, dispatch_id),
                 )
             self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             conn.execute(
