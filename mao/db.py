@@ -1104,8 +1104,15 @@ class MaoStore:
         conn: sqlite3.Connection,
         message_ids: list[str],
         acked_by: str = DEFAULT_COORDINATOR_RECIPIENT,
+        *,
+        run_id: str | None = None,
+        recipient: str | None = None,
     ) -> list[dict[str, Any]]:
         acked_by_clean = _require_non_empty_str(acked_by, "acked_by")
+        scoped_run = _require_non_empty_str(run_id, "run_id") if run_id is not None else None
+        scoped_recipient = (
+            _require_non_empty_str(recipient, "recipient") if recipient is not None else None
+        )
         ids = _validate_str_list(message_ids, "message_ids")
         if not ids:
             return []
@@ -1113,22 +1120,55 @@ class MaoStore:
         deduped = list(dict.fromkeys(ids))
         placeholders = ",".join("?" for _ in deduped)
         existing_rows = conn.execute(
-            f"SELECT message_id FROM messages WHERE message_id IN ({placeholders})",
+            f"SELECT message_id, run_id, recipient FROM messages WHERE message_id IN ({placeholders})",
             tuple(deduped),
         ).fetchall()
-        found_ids = {r["message_id"] for r in existing_rows}
-        missing = [mid for mid in deduped if mid not in found_ids]
+        row_by_id = {r["message_id"]: r for r in existing_rows}
+        missing = [mid for mid in deduped if mid not in row_by_id]
         if missing:
             raise NotFoundError(
                 f"Message(s) not found: {', '.join(missing)}",
                 details={"missing_message_ids": missing},
             )
 
+        out_of_scope_run = [
+            mid for mid in deduped if scoped_run is not None and row_by_id[mid]["run_id"] != scoped_run
+        ]
+        out_of_scope_recipient = [
+            mid
+            for mid in deduped
+            if scoped_recipient is not None and row_by_id[mid]["recipient"] != scoped_recipient
+        ]
+        out_of_scope_set = set(out_of_scope_run) | set(out_of_scope_recipient)
+        out_of_scope = [mid for mid in deduped if mid in out_of_scope_set]
+        if out_of_scope:
+            reasons: list[str] = []
+            if out_of_scope_run:
+                reasons.append(f"run_id != {scoped_run!r}")
+            if out_of_scope_recipient:
+                reasons.append(f"recipient != {scoped_recipient!r}")
+            raise ValidationError(
+                f"Message(s) outside ack scope ({', '.join(reasons)}): {', '.join(out_of_scope)}",
+                details={
+                    "out_of_scope_message_ids": out_of_scope,
+                    "run_id": scoped_run,
+                    "recipient": scoped_recipient,
+                },
+            )
+
         now = utc_now_iso()
+        update_clauses = [f"message_id IN ({placeholders})", "acked_at IS NULL"]
+        update_params: list[Any] = [now, acked_by_clean, *deduped]
+        if scoped_run is not None:
+            update_clauses.append("run_id = ?")
+            update_params.append(scoped_run)
+        if scoped_recipient is not None:
+            update_clauses.append("recipient = ?")
+            update_params.append(scoped_recipient)
         conn.execute(
             f"UPDATE messages SET acked_at = ?, acked_by = ? "
-            f"WHERE message_id IN ({placeholders}) AND acked_at IS NULL",
-            (now, acked_by_clean, *deduped),
+            f"WHERE {' AND '.join(update_clauses)}",
+            tuple(update_params),
         )
 
         rows = conn.execute(
@@ -2900,10 +2940,21 @@ class MaoStore:
             return [_deserialize_message(r) for r in rows]
 
     def ack_messages(
-        self, message_ids: list[str], acked_by: str = DEFAULT_COORDINATOR_RECIPIENT
+        self,
+        message_ids: list[str],
+        acked_by: str = DEFAULT_COORDINATOR_RECIPIENT,
+        *,
+        run_id: str | None = None,
+        recipient: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._connect(write=True) as conn:
-            return self._ack_messages_conn(conn, message_ids, acked_by=acked_by)
+            return self._ack_messages_conn(
+                conn,
+                message_ids,
+                acked_by=acked_by,
+                run_id=run_id,
+                recipient=recipient,
+            )
 
     def check_inbox(
         self,
@@ -2930,7 +2981,11 @@ class MaoStore:
             acked_list: list[dict[str, Any]] = []
             if ack_ids:
                 acked_list = self._ack_messages_conn(
-                    conn, ack_ids, acked_by=recipient_clean
+                    conn,
+                    ack_ids,
+                    acked_by=recipient_clean,
+                    run_id=run_id,
+                    recipient=recipient_clean,
                 )
 
             if validated_types is not None and not validated_types:
@@ -2967,7 +3022,11 @@ class MaoStore:
             if auto_ack and messages:
                 msg_ids = [m["message_id"] for m in messages]
                 messages = self._ack_messages_conn(
-                    conn, msg_ids, acked_by=recipient_clean
+                    conn,
+                    msg_ids,
+                    acked_by=recipient_clean,
+                    run_id=run_id,
+                    recipient=recipient_clean,
                 )
 
             return {"acked": acked_list, "messages": messages, "has_more": has_more}

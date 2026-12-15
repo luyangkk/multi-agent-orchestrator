@@ -490,6 +490,96 @@ class TestMessagesAndInbox(unittest.TestCase):
         self.assertEqual(acked_again[0]["acked_at"], first_ts)
         self.assertEqual(acked_again[0]["acked_by"], "coord-a")
 
+    def test_check_inbox_ack_scoped_to_run_and_recipient_atomically(self) -> None:
+        run_b = self.store.create_run(name="Msg Run B", run_id="run-msg-b")
+        m_a_coord = self.store.send_message(
+            self.run["run_id"], "worker_done", recipient="coordinator", subject="A coord"
+        )
+        m_a_worker = self.store.send_message(
+            self.run["run_id"], "info", recipient="worker-1", subject="A worker"
+        )
+        m_b_coord = self.store.send_message(
+            run_b["run_id"], "worker_done", recipient="coordinator", subject="B coord"
+        )
+        m_b_worker = self.store.send_message(
+            run_b["run_id"], "info", recipient="worker-1", subject="B worker"
+        )
+
+        # 1. Cross-run --ack fails atomically (neither valid B msg nor foreign A msg is acked)
+        with self.assertRaises(ValidationError) as ctx_run:
+            self.store.check_inbox(
+                run_id=run_b["run_id"],
+                recipient="coordinator",
+                ack_ids=[m_b_coord["message_id"], m_a_coord["message_id"]],
+            )
+        self.assertEqual(
+            ctx_run.exception.details.get("out_of_scope_message_ids"),
+            [m_a_coord["message_id"]],
+        )
+
+        # 2. Cross-recipient --ack within the same run fails atomically
+        with self.assertRaises(ValidationError) as ctx_recip:
+            self.store.check_inbox(
+                run_id=self.run["run_id"],
+                recipient="coordinator",
+                ack_ids=[m_a_coord["message_id"], m_a_worker["message_id"]],
+            )
+        self.assertEqual(
+            ctx_recip.exception.details.get("out_of_scope_message_ids"),
+            [m_a_worker["message_id"]],
+        )
+
+        # 3. Cross-recipient --ack with run_id=None still fails atomically
+        with self.assertRaises(ValidationError) as ctx_global_recip:
+            self.store.check_inbox(
+                run_id=None,
+                recipient="coordinator",
+                ack_ids=[m_a_coord["message_id"], m_b_worker["message_id"]],
+            )
+        self.assertEqual(
+            ctx_global_recip.exception.details.get("out_of_scope_message_ids"),
+            [m_b_worker["message_id"]],
+        )
+
+        # All four messages must remain unacked after all rejected calls
+        all_unacked = {m["message_id"] for m in self.store.list_messages(unacked_only=True)}
+        self.assertEqual(
+            all_unacked,
+            {
+                m_a_coord["message_id"],
+                m_a_worker["message_id"],
+                m_b_coord["message_id"],
+                m_b_worker["message_id"],
+            },
+        )
+
+        # 4. In-scope check_inbox(run_id=None, recipient="coordinator") acks coordinator msgs across runs
+        res_coord = self.store.check_inbox(
+            run_id=None,
+            recipient="coordinator",
+            ack_ids=[m_a_coord["message_id"], m_b_coord["message_id"]],
+        )
+        self.assertEqual(
+            [m["message_id"] for m in res_coord["acked"]],
+            [m_a_coord["message_id"], m_b_coord["message_id"]],
+        )
+        self.assertTrue(all(m["acked_at"] is not None for m in res_coord["acked"]))
+
+        # 5. In-scope check_inbox(run_id=run_b, recipient="worker-1") acks m_b_worker only
+        res_wb = self.store.check_inbox(
+            run_id=run_b["run_id"],
+            recipient="worker-1",
+            ack_ids=[m_b_worker["message_id"]],
+        )
+        self.assertEqual([m["message_id"] for m in res_wb["acked"]], [m_b_worker["message_id"]])
+
+        # 6. Scoped ack_messages rejects wrong run; unscoped ack_messages still acks globally
+        with self.assertRaises(ValidationError):
+            self.store.ack_messages([m_a_worker["message_id"]], run_id=run_b["run_id"])
+        acked_global = self.store.ack_messages([m_a_worker["message_id"]])
+        self.assertEqual([m["message_id"] for m in acked_global], [m_a_worker["message_id"]])
+        self.assertEqual(self.store.list_messages(unacked_only=True), [])
+
 
 class TestReceiptsAndVerification(unittest.TestCase):
     """Standardized receipt payload, worker_done event, exactly-once, stale rejection, and verification sync."""
