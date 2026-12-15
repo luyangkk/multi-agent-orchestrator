@@ -1,6 +1,6 @@
 # mao 通用多 Agent 能力判断与派发方案
 
-> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1–3 已实现 backlog 1–3。后验更新、试派、按需探针与 worktree 隔离仍在计划中。
+> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1–4 已实现 backlog 1–4（含后验证据汇总与影子推荐对照）。按需探针与 worktree 隔离仍在计划中。
 > 来源为 Codex 与 agy 的互盲方案、交叉答辩、Codex 裁决（`2026-12-15-general-routing-codex-adjudication-02`）和 Muse 整合。
 > 下文描述目标设计。第 9 节列出已实现的 CLI 操作。编排者负责核实证据、预留资源、审批和派发。
 
@@ -84,14 +84,14 @@
 1. **Batch 1 已实现** · L0 预检、五类失败台账、池锁与冷却。
 2. **Batch 2 已实现** · 独立验收契约与三态判定。检查测试篡改、空断言和验后改树，保留证据包作为质量标签的真值来源。
 3. **Batch 3 已实现** · 三实体注册表、只读快照、纯函数选择器、回放与并发不变量测试。同步修正 Batch 2 的执行器、归责窗口、台账原子性及漂移证据，见下文。
-4. **计划中** · 低风险试派 + 后验更新（影子推荐与人工选择对照）。
+4. **Batch 4 已实现** · 后验证据汇总与影子推荐对照（按单元×维度×任务族×角色与近 60 天窗口计算 `(n,s)` 与 Beta 下界 `L`，直接导出 Batch 3 选择器输入；记录计划推荐与实际选择对照，无派发副作用）。
 5. **计划中** · 按需探针（廉价池漂移复测）+ worktree 写隔离。
 
 能力维度上限为 6，模板上限为 5。范围排除插件市场、在线 RL、黑盒 bandit 和自动抓榜单。编排者保留覆盖权。[agy+Muse]
 
 ### Batch 1 操作说明
 
-所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7–v9 表和索引、核对完整性及外键，再更新版本号。健康 v6–v8 的原表和记录保持不变。升级前同步更新所有节点，旧程序会拒绝打开更高版本的库。
+所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7–v10 表和索引、核对完整性及外键，再更新版本号。健康 v6–v9 的原表和记录保持不变。升级前同步更新所有节点，旧程序会拒绝打开更高版本的库。
 
 #### L0 本地预检
 
@@ -111,7 +111,7 @@ mao ledger record --class INFRA --reason "runner lacks execute permission" --jso
 mao ledger list --class INFRA --limit 20 --json
 ```
 
-两条命令均可加 `--dispatch <已存在的派发 ID>`，查询默认取最近 50 条。手工原因只写脱敏证据。派发终态和失败回执在原事务内同步记账。启动或权限错误记 INFRA，429、限流或额度耗尽记 QUOTA，超时或缺回执记 TRUNCATION。缺回执时尝试从普通日志文件末尾 4 KiB 识别更具体的配额或权限信号。结算条目只含固定原因码。记录反映结算当时的信号，迟到回执仍按原流程处理。未知原因不猜测。Batch 2 契约证伪自动登记 CONTRACT_VIOLATION 或 QUALITY，其他独立审查结论可手工登记。仅经核验的 QUALITY 可计入能力，台账不计算统计指标，也不改变熔断或任务签核状态。
+两条命令均可加 `--dispatch <已存在的派发 ID>`，查询默认取最近 50 条。手工原因只写脱敏证据。派发终态和失败回执在原事务内同步记账。启动或权限错误记 INFRA，429、限流或额度耗尽记 QUOTA，超时或缺回执记 TRUNCATION。缺回执时尝试从普通日志文件末尾 4 KiB 识别更具体的配额或权限信号。结算条目只含固定原因码。记录反映结算当时的信号，迟到回执仍按原流程处理。未知原因不猜测。Batch 2 契约证伪自动登记 CONTRACT_VIOLATION 或 QUALITY，其他独立审查结论可手工登记。仅经核验的 QUALITY 可计入能力，原始台账本身不计算统计指标，也不改变熔断或任务签核状态；后验统计与导出见下方 Batch 4 的 `mao evidence` 命令。
 
 #### 共享配额池
 
@@ -245,7 +245,7 @@ mao plan --requirement requirement.json --strategy-version routing-v1 \
 }
 ```
 
-- 调用方按第 3–4 节先切分同任务族、版本、难度和验收条件的近 60 天证据，独立核验、去重。选择器不读台账。无标记的 `{n,s}` 断言为已筛选汇总，0 ≤ s ≤ n ≤ 1,000,000。质量失败计入 n 而不计入 s。交付率单独按限时完整回执统计。若某桶带非空 failure_class（含 TRUNCATION）、verified=false 或 verdict 为 unverified/refuted，整桶按零有效样本处理，不能用它表示干净汇总。无法从裸计数辨别内部混入的无效样本。
+- 调用方可使用 Batch 4 的 `mao evidence export --task-family <族>` 直接生成本格式（也可经 `mao registry snapshot --evidence <文件>` 传入），或按第 3–4 节手工提供同任务族、版本、难度和验收条件的近 60 天独立核验去重汇总。选择器本身不读台账。无标记的 `{n,s}` 断言为已筛选汇总，0 ≤ s ≤ n ≤ 1,000,000。质量失败计入 n 而不计入 s。交付率单独按限时完整回执统计。若某桶带非空 failure_class（含 TRUNCATION）、verified=false 或 verdict 为 unverified/refuted，整桶按零有效样本处理，不能用它表示干净汇总。无法从裸计数辨别内部混入的无效样本。
 - evidence 按单元、effort、stats 索引，未分档用 default，声明多档时各自提供记录。每个必需维度独立过门，审查维度必须同时有 defect_recall、clean_pass。若另有审查总分或同名角色指标也需过门。任务或单元要求交付率、或单元任一档提供 delivery 时，选中档必须独立通过交付门。缺证据按零样本，不跨档借用。
 - 低风险沿用普通统计门。按第 4 节计算 Beta 的 10% 分位，普通需 n≥5 且 L≥0.55，高风险需 n≥10 且 L≥0.75。角色 dims 中的数值为附加 L 下限，取与风险门槛的较大者。先验分不参与正式候选过滤、排序或 Beta 计算。
 
@@ -274,6 +274,74 @@ mao plan --requirement requirement.json --strategy-version routing-v1 \
 5. shadow 最多推荐一个未过主审指标、仍满足权限与独立性且有余量的补查者，优先避开高稀缺池，再比较先验最低分和稳定 ID。不可签核、不可阻塞主线，360 秒无首件或 600 秒无回执隔离。它不占用 PICK 的预留，实际补查须另行预留并执行隔离策略。
 6. 按 reservations 中的 wave_id、pool_id、units 调用 `mao pool reserve`，全计划复用同一 plan_id，每池一次，同池多角色串行共用一个单位。仅 adjudication=true 可加 `--adjudication`。确认全部预留成功、角色独立及环境仍有效后才由协调者启动。计划本身不预留、不派发。
 7. 保存两份输入、策略版本、代码版本和输出。`mao.selector.plan(requirement, strategy_version, snapshot)` 无 I/O、时钟、随机数或输入修改。snapshot_sha256 和 requirement_sha256 按与契约相同的规范 JSON 计算。相同输入即使对象键重排也可重放，数组顺序属于输入。重新生成快照会改变时间或用量。哈希只用于校对，不能证明数据真实或仍有效。
+
+### Batch 4 后验证据汇总与影子对照
+
+#### 归因与后验统计
+
+```bash
+# 为已存在的派发记录路由归因（契约结论、失败台账与回执自动汇总）
+mao evidence record --dispatch "$DISPATCH_ID" --unit writer \
+  --task-family mechanical --role author --dimension mechanical_execution \
+  --deadline-seconds 300 --json
+
+# 审查/裁决/研究等无契约场景：每个维度均须先 record 归因（可在 record 时一并传入结论，或事后用 verdict 补录）
+mao evidence record --dispatch "$REVIEW_DISPATCH_ID" --unit checker \
+  --task-family mechanical --role lead_reviewer --dimension defect_recall \
+  --verdict verified --verdict-source independent_review --json
+mao evidence record --dispatch "$REVIEW_DISPATCH_ID" --unit checker \
+  --task-family mechanical --role lead_reviewer --dimension clean_pass --json
+mao evidence verdict --dispatch "$REVIEW_DISPATCH_ID" \
+  --dimension clean_pass --verdict verified --verdict-source independent_review --json
+
+# 查询近 60 天分层统计（支持 --as-of 固定回放时刻）
+mao evidence stats --task-family mechanical --window-days 60 --json
+mao evidence list --unit writer --limit 20 --json
+```
+
+- **质量样本规则**：仅统计近 60 天窗口 `[as_of − window_days, as_of]` 内的首次尝试（`attempt = 1` 且 `retry_of IS NULL`），且须经独立核验（`verified` 记成功，`refuted` 记失败）。`TRUNCATION`、`QUOTA`、`INFRA` 绝不扣减质量；`CONTRACT_VIOLATION` 单列至 `compliance`（`compliance_rate`、`violations`、`L`）；`unverified`、`internal-only` 回执与重试均计入 `excluded` 而不入 `(n,s)`。契约证据在读取时校验 SHA-256，验后漂移降级为 `unverified`，已证伪后漂移保留 `previous_refuted`。
+- **统计下界复用**：所有 `L` 值直接调用 `mao.selector.beta_lower(n, s)` 与 `BASE_GATES`，不另写近似公式（`4/5 → 0.490`、`9/10 → 0.690`、`13/14 → 0.764`）。
+- **交付与耗时 P90**：每派一票（按 `dispatch_id` 去重，含重试），按 `unit × effort × harness × model × mode × task_family × deadline_seconds` 分组。无截断、限时内完成且 `outcome=succeeded` 的回执记交付成功；`p90_seconds` 取已完成回执耗时的最近秩 P90（`sorted[ceil(0.9*k)-1]`），另报 `startup_rate` 与 `truncation_rate` 诊断。
+- **资源与节点信号隔离**：`resource` 汇总池级实时状态与窗口内 `QUOTA`/`TRUNCATION` 计数，`node_health` 汇总节点级 `INFRA` 计数，均与质量完全分离。
+
+#### 直接导出给 Batch 3 选择器
+
+```bash
+# 方式一：合并外部 measurements，直接作为 registry snapshot 的 --inputs
+mao evidence export --task-family mechanical --measurements measurements.json \
+  --json > inputs.json
+mao registry snapshot --wave-id wave-01 --preflight local=local-l0.json \
+  --inputs inputs.json --json > snapshot.json
+
+# 方式二：单独导出 evidence，由 registry snapshot --evidence 直接消费
+mao evidence export --task-family mechanical --json > evidence.json
+mao registry snapshot --wave-id wave-01 --preflight local=local-l0.json \
+  --inputs measurements.json --evidence evidence.json --json > snapshot.json
+
+mao plan --requirement requirement.json --strategy-version routing-v1 \
+  --snapshot snapshot.json --json > plan.json
+```
+
+- `export` 必填 `--task-family`，仅输出注册表中存在的单元及已声明 `effort_tiers`，并在返回前通过 `mao.selector.validate_evidence` 校验。同一 `(unit, effort, dimension)` 下若混有多个角色、验收版本、难度或 CLI 版本，或同一 `(unit, effort)` 的交付样本混有多个 `deadline_seconds`、`mode`、`harness` 或 `model` 可用性分组，命令均拒绝静默合并（返回冲突错误），需显式筛选（如 `--deadline-seconds`、`--mode` 等）。
+
+#### 影子推荐对照
+
+```bash
+# 记录计划推荐与实际选择（仅记录，不修改计划、不预留池、不派发）
+mao shadow record --plan-file plan.json \
+  --actual-path direct-write \
+  --actual-role author=writer:default --actual-role lead_reviewer=checker:default \
+  --task "$TASK_ID" --dispatch "$DISPATCH_ID" --task-family mechanical \
+  --override-reason "coordinator matched plan" --json
+
+# 事后补充结果并生成命中率与分歧报告
+mao shadow outcome "$COMPARISON_ID" --outcome verified --notes "all checks passed" --json
+mao shadow list --disagreements-only --json
+mao shadow report --task-family mechanical --json
+```
+
+- 支持 `--actual-file <json>`、内联 `--actual-path`/`--actual-role` 或 `--actual-frozen`；`report` 统计总次数、`exact_match` 命中率、`unit_match` 命中率、按 `planned/frozen` 和 `agreed/disagreed` 的结果分布、按角色一致率及完整分歧列表。
+- **安全与升级**：v10 仅追加 `dispatch_evidence`、`shadow_comparisons` 两表及 4 个索引，兼容保留全部 v9 数据并经完整性与外键核查。`evidence record/verdict` 与 `shadow record/outcome` 仅允许协调者调用（检测到 worker 环境变量时拒绝写入）。
 
 ## 10. 分歧裁决表
 

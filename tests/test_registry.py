@@ -12,6 +12,7 @@ from unittest import mock
 from mao import registry
 from mao.db import MaoStore, _SCHEMA_STATEMENTS
 from mao.errors import ConflictError, MaoError, ValidationError
+from mao.models import SCHEMA_VERSION
 from mao.routing_data import effective_node, validate_site
 from mao.selector import plan
 from tests.test_general_routing import RoutingTest
@@ -242,7 +243,7 @@ class MigrationTest(RoutingTest):
             self.assertEqual((pool["scarcity"], pool["reserve_floor"], pool["active_units"]), ("low", 0, 1))
             self.assertTrue(store.reserve_pool("old", "plan")["replayed"])
             with closing(sqlite3.connect(self.db)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
                 self.assertFalse(conn.execute("PRAGMA foreign_key_check").fetchall())
                 for name, rows in self.rows.items():
                     self.assertEqual(conn.execute(f"SELECT * FROM {name}").fetchall(), rows)
@@ -264,4 +265,4 @@ class MigrationTest(RoutingTest):
             conn.execute("UPDATE pool_reservations SET pool_id='old'")
             conn.commit()
         self.state = self.copy
-        self.assertEqual(self.cli("db", "recover-upgrade")["schema_version"], 9)
+        self.assertEqual(self.cli("db", "recover-upgrade")["schema_version"], SCHEMA_VERSION)

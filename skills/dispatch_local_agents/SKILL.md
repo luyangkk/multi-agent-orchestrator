@@ -75,23 +75,52 @@ The coordinator makes these routing decisions.
    `inputs.json` under `measurements`. The snapshot intersects measured and
    declared permissions. Missing tools are denied. Advisory access cannot
    meet an enforced requirement. L0 flags alone establish no tool privileges.
-3. Supply `inputs.json` evidence for this task family, acceptance version,
-   effort tier and execution conditions. Use independently verified first
-   attempts for quality, separate recall and clean-pass evidence for review,
-   and on-time complete receipts for delivery. Exclude unverified or truncated
-   work from quality samples. Never borrow evidence from another effort tier.
-   The ledger does not compute these counts.
+3. Record dispatch evidence attributions and export posterior evidence for
+   this task family, acceptance version, effort tier and execution conditions
+   using `mao evidence`. Quality counts only independently verified/refuted
+   first attempts within the 60-day window (`INFRA`, `QUOTA`, and `TRUNCATION`
+   never deduct quality; `CONTRACT_VIOLATION` is tracked separately in
+   `compliance_rate`; `internal-only` and `unverified` work are excluded).
+   Review splits `defect_recall` and `clean_pass` (each attributed dimension
+   requires its own `mao evidence record`, either with inline `--verdict` or
+   followed by `mao evidence verdict`); delivery counts every settled
+   dispatch's on-time complete receipt rate and P90 duration; pool and node
+   resource signals stay separate. Never borrow evidence across effort tiers or
+   silently merge incompatible quality strata or delivery availability groups.
+
+   ```bash
+   mao evidence record --dispatch "$DISPATCH_ID" --unit writer \
+     --task-family mechanical --role author --dimension mechanical_execution \
+     --deadline-seconds 300 --json
+   mao evidence stats --task-family mechanical --json
+   mao evidence export --task-family mechanical --json > evidence.json
+   ```
+
 4. Put required role dimensions, risk, tools, sensitivity, permissible paths,
    deadline budget, prior authors and independence constraints in
    `requirement.json`. Only allow a patch path if an independently isolated
    executor can apply it under the same contract. Save both input files,
-   the strategy and code versions, and the output for replay.
+   the strategy and code versions, and the output for replay. Pass the
+   exported evidence directly via `--evidence` (or bundle `--measurements`
+   during `mao evidence export` and pass as `--inputs`):
 
    ```bash
    mao registry snapshot --wave-id wave-01 --preflight local=local-l0.json \
-     --inputs inputs.json --json > snapshot.json
+     --inputs measurements.json --evidence evidence.json --json > snapshot.json
    mao plan --requirement requirement.json --snapshot snapshot.json \
      --strategy-version routing-v1 --json > plan.json
+   ```
+
+   To evaluate planner recommendations against coordinator choices in shadow
+   mode without altering plans or dispatching, record comparisons and inspect
+   hit rates and disagreements:
+
+   ```bash
+   mao shadow record --plan-file plan.json --actual-path direct-write \
+     --actual-role author=writer --actual-role lead_reviewer=checker \
+     --task "$TASK_ID" --dispatch "$DISPATCH_ID" --task-family mechanical --json
+   mao shadow outcome "$COMPARISON_ID" --outcome verified --json
+   mao shadow report --task-family mechanical --json
    ```
 
 5. Check `status` even on exit 0. Read `PICK` for the whole assignment,
@@ -379,5 +408,32 @@ If no replacement qualifies, wait or split off independently verifiable work.
   adjudication. A release returns lanes and leaves wave usage intact.
 - `registry validate` and `plan` run without opening the database. Planning
   consumes a frozen snapshot. Keep its hash and verify the snapshot is still
-  applicable before reserving. No posterior updates, active probes or
-  workspace isolation are performed by planning.
+  applicable before reserving. No active probes or workspace isolation are
+  performed by planning.
+
+## mao v10 semantics (2026-12-15 routing Batch 4)
+
+- v10 additively adds `dispatch_evidence` and `shadow_comparisons` (plus four
+  indexes). Existing v9 rows are preserved untouched; both `MaoStore` and
+  `mao db recover-upgrade` validate completeness and foreign keys before
+  bumping the schema version. Upgrade all clients sharing the state DB.
+- `mao evidence record|verdict|list|stats|export` aggregates posterior counts
+  over the rolling 60-day window from sealed `contract_evidence` (re-verifying
+  SHA-256 hashes), `failure_ledger`, `receipts`, and explicit independent
+  non-contract verdicts (`independent_review`, `blind_adjudication`,
+  `citation_check`, `receipt`). Beta lower bounds reuse `mao.selector.beta_lower`.
+  Only first attempts (`attempt = 1`, `retry_of IS NULL`) enter quality;
+  `INFRA`/`QUOTA`/`TRUNCATION` never deduct quality; `CONTRACT_VIOLATION` is
+  reported separately as `compliance_rate`; pool and node signals remain
+  isolated from quality.
+- `mao evidence export --task-family <fam>` emits Batch 3 selector-ready JSON
+  validated by `validate_evidence`, directly consumable via
+  `mao registry snapshot --evidence` (or `--inputs` with `--measurements`),
+  and fails closed on conflicting quality strata or delivery availability
+  groups (e.g. mixed `--deadline-seconds`, `--mode`, `harness`, or `model`)
+  rather than merging silently.
+- `mao shadow record|outcome|show|list|report` logs plan recommendations vs
+  actual chosen assignments and outcomes with hit rates and disagreement lists.
+  Recording is purely observational (zero dispatch, pool, or plan side effects).
+  Evidence and shadow write commands are coordinator-only (worker env markers
+  fail closed with `SafetyError`).

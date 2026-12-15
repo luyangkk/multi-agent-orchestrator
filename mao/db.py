@@ -347,7 +347,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     _QUESTIONS_TABLE_SQL,
     _MUTATION_RECEIPTS_TABLE_SQL,
-    # v7 through v9 are additive. Both upgrade paths validate these statements
+    # v7 through v10 are additive. Both upgrade paths validate these statements
     # against the required objects below before stamping user_version.
     """
     CREATE TABLE IF NOT EXISTS failure_ledger (
@@ -432,6 +432,57 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         profile TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS dispatch_evidence (
+        attribution_id INTEGER PRIMARY KEY,
+        dispatch_id TEXT NOT NULL REFERENCES dispatches(dispatch_id),
+        unit_id TEXT NOT NULL,
+        effort TEXT NOT NULL DEFAULT 'default',
+        task_family TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('author','lead_reviewer','adjudicator','executor','research')),
+        dimension TEXT NOT NULL CHECK(dimension IN ('coupled_implementation','mechanical_execution','adversarial_review','adjudication','verifiable_research','long_context_multimodal','defect_recall','clean_pass')),
+        mode TEXT NOT NULL DEFAULT 'default',
+        deadline_seconds REAL CHECK(deadline_seconds IS NULL OR deadline_seconds > 0),
+        acceptance_version TEXT,
+        difficulty TEXT,
+        cli_version TEXT,
+        verdict TEXT CHECK(verdict IS NULL OR verdict IN ('verified','refuted','unverified')),
+        verdict_source TEXT CHECK(verdict_source IS NULL OR verdict_source IN ('independent_review','blind_adjudication','citation_check','receipt')),
+        verdict_at TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        UNIQUE(dispatch_id, dimension)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS shadow_comparisons (
+        comparison_id TEXT PRIMARY KEY,
+        task_id TEXT REFERENCES tasks(task_id),
+        dispatch_id TEXT REFERENCES dispatches(dispatch_id),
+        task_family TEXT,
+        risk TEXT CHECK(risk IS NULL OR risk IN ('low','normal','high')),
+        strategy_version TEXT NOT NULL,
+        snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256) = 64),
+        requirement_sha256 TEXT NOT NULL CHECK(length(requirement_sha256) = 64),
+        plan_status TEXT NOT NULL CHECK(plan_status IN ('planned','frozen')),
+        recommended_path TEXT,
+        recommended_roles_json TEXT NOT NULL,
+        actual_path TEXT,
+        actual_roles_json TEXT NOT NULL,
+        exact_match INTEGER NOT NULL CHECK(exact_match IN (0, 1)),
+        unit_match INTEGER NOT NULL CHECK(unit_match IN (0, 1)),
+        disagreement_json TEXT NOT NULL,
+        override_reason TEXT NOT NULL DEFAULT '',
+        outcome TEXT CHECK(outcome IS NULL OR outcome IN ('verified','refuted','unverified','cancelled')),
+        outcome_notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        outcome_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_dispatch_evidence_dispatch ON dispatch_evidence(dispatch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_dispatch_evidence_bucket ON dispatch_evidence(unit_id, effort, dimension, task_family, role)",
+    "CREATE INDEX IF NOT EXISTS idx_shadow_comparisons_created ON shadow_comparisons(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_shadow_comparisons_task ON shadow_comparisons(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_contracts_task ON contracts(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_contract_evidence ON contract_evidence(contract_id, evidence_id)",
     "CREATE INDEX IF NOT EXISTS idx_failure_ledger_dispatch ON failure_ledger(dispatch_id, entry_id)",
@@ -456,9 +507,55 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 9
+_DB_SCHEMA_VERSION = 10
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    "dispatch_evidence": frozenset(
+        {
+            "attribution_id",
+            "dispatch_id",
+            "unit_id",
+            "effort",
+            "task_family",
+            "role",
+            "dimension",
+            "mode",
+            "deadline_seconds",
+            "acceptance_version",
+            "difficulty",
+            "cli_version",
+            "verdict",
+            "verdict_source",
+            "verdict_at",
+            "notes",
+            "created_at",
+        }
+    ),
+    "shadow_comparisons": frozenset(
+        {
+            "comparison_id",
+            "task_id",
+            "dispatch_id",
+            "task_family",
+            "risk",
+            "strategy_version",
+            "snapshot_sha256",
+            "requirement_sha256",
+            "plan_status",
+            "recommended_path",
+            "recommended_roles_json",
+            "actual_path",
+            "actual_roles_json",
+            "exact_match",
+            "unit_match",
+            "disagreement_json",
+            "override_reason",
+            "outcome",
+            "outcome_notes",
+            "created_at",
+            "outcome_at",
+        }
+    ),
     "pool_policies": frozenset({"pool_id", "scarcity", "reserve_floor", "account_plan"}),
     "capability_profiles": frozenset({"id", "content_json"}),
     "runtime_nodes": frozenset({"id", "content_json"}),
@@ -657,6 +754,20 @@ _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
+    "dispatch_evidence": (
+        "REFERENCES dispatches(dispatch_id)",
+        "CHECK(role IN",
+        "CHECK(dimension IN",
+        "UNIQUE(dispatch_id, dimension)",
+    ),
+    "shadow_comparisons": (
+        "comparison_id TEXT PRIMARY KEY",
+        "REFERENCES tasks(task_id)",
+        "REFERENCES dispatches(dispatch_id)",
+        "CHECK(length(snapshot_sha256) = 64)",
+        "CHECK(length(requirement_sha256) = 64)",
+        "CHECK(plan_status IN",
+    ),
     "pool_policies": (
         "pool_id TEXT PRIMARY KEY REFERENCES quota_pools(pool_id) ON DELETE CASCADE",
         "CHECK(scarcity IN", "CHECK(reserve_floor >= 0)",
@@ -692,6 +803,10 @@ _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
 
 _REQUIRED_INDEXES: frozenset[str] = frozenset(
     {
+        "idx_dispatch_evidence_dispatch",
+        "idx_dispatch_evidence_bucket",
+        "idx_shadow_comparisons_created",
+        "idx_shadow_comparisons_task",
         "idx_contracts_task",
         "idx_contract_evidence",
         "idx_failure_ledger_dispatch",

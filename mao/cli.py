@@ -19,6 +19,18 @@ from mao.contracts import (
 )
 from mao.db import MaoStore
 from mao.errors import MaoError, ValidationError
+from mao.evidence import (
+    DEFAULT_WINDOW_DAYS,
+    EVIDENCE_DIMENSIONS,
+    EVIDENCE_ROLES,
+    VERDICTS,
+    VERDICT_SOURCES,
+    compute_stats,
+    export_evidence,
+    list_evidence,
+    record_evidence,
+    record_verdict,
+)
 from mao.models import (
     ADAPTER_NAMES,
     DEFAULT_COORDINATOR_RECIPIENT,
@@ -43,6 +55,17 @@ from mao.models import (
 from mao.preflight import DEFAULT_TTL, preflight
 from mao.routing_data import COLLECTION, identifier, validate_site
 from mao.selector import plan
+from mao.shadow import (
+    PLAN_STATUSES,
+    SHADOW_OUTCOMES,
+    VALID_PATHS,
+    comparison_report,
+    list_comparisons,
+    parse_actual_file,
+    record_comparison,
+    record_outcome,
+    show_comparison,
+)
 from mao._supervisor import is_pid_alive
 from mao.worker import (
     WorkerManager,
@@ -329,6 +352,126 @@ def _build_parser() -> argparse.ArgumentParser:
             command.add_argument("--wave-id", default="default")
             command.add_argument("--preflight", action="append", default=[], metavar="HOST=FILE")
             command.add_argument("--inputs", help="JSON with external measurements and evidence.")
+            command.add_argument("--evidence", help="Evidence JSON exported by 'mao evidence export'.")
+
+    p_evidence = sub.add_parser("evidence", parents=[common], help="Posterior evidence aggregation and export.")
+    evidence_sub = p_evidence.add_subparsers(dest="action", required=True)
+
+    p_ev_rec = evidence_sub.add_parser("record", parents=[common], allow_abbrev=False,
+                                       help="Attribute a dispatch to a routing unit, dimension, task family and role.")
+    p_ev_rec.add_argument("--dispatch", dest="dispatch_id", required=True, help="Existing dispatch ID.")
+    p_ev_rec.add_argument("--unit", dest="unit_id", required=True, help="Routing unit ID.")
+    p_ev_rec.add_argument("--task-family", required=True, help="Task family identifier.")
+    p_ev_rec.add_argument("--role", choices=EVIDENCE_ROLES, required=True, help="Assigned role.")
+    p_ev_rec.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, required=True, help="Capability or review metric.")
+    p_ev_rec.add_argument("--effort", default=None, help="Effort tier (defaults to worker effort or 'default').")
+    p_ev_rec.add_argument("--mode", default="default", help="Execution mode label (default: default).")
+    p_ev_rec.add_argument("--deadline-seconds", type=float, default=None, help="Delivery deadline in seconds.")
+    p_ev_rec.add_argument("--acceptance-version", default=None, help="Acceptance suite version tag.")
+    p_ev_rec.add_argument("--difficulty", default=None, help="Task difficulty bucket.")
+    p_ev_rec.add_argument("--cli-version", default=None, help="Observed CLI version tag.")
+    p_ev_rec.add_argument("--verdict", choices=VERDICTS, default=None, help="Optional independent non-contract verdict.")
+    p_ev_rec.add_argument("--verdict-source", choices=VERDICT_SOURCES, default=None, help="Source of independent verdict.")
+    p_ev_rec.add_argument("--verdict-at", default=None, help="ISO-8601 UTC timestamp for independent verdict.")
+    p_ev_rec.add_argument("--notes", default="", help="Short non-sensitive attribution notes.")
+
+    p_ev_verdict = evidence_sub.add_parser("verdict", parents=[common], allow_abbrev=False,
+                                           help="Attach an independent non-contract verdict to an existing attribution.")
+    p_ev_verdict.add_argument("--dispatch", dest="dispatch_id", required=True, help="Existing dispatch ID.")
+    p_ev_verdict.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, required=True, help="Attributed dimension.")
+    p_ev_verdict.add_argument("--verdict", choices=VERDICTS, required=True, help="Independent verdict.")
+    p_ev_verdict.add_argument("--verdict-source", choices=VERDICT_SOURCES, default=None, help="Source of verdict.")
+    p_ev_verdict.add_argument("--verdict-at", default=None, help="ISO-8601 UTC timestamp for verdict.")
+    p_ev_verdict.add_argument("--notes", default=None, help="Optional non-sensitive notes.")
+
+    p_ev_list = evidence_sub.add_parser("list", parents=[common], allow_abbrev=False,
+                                        help="List recorded dispatch evidence attributions.")
+    p_ev_list.add_argument("--unit", dest="unit_id", default=None)
+    p_ev_list.add_argument("--dispatch", dest="dispatch_id", default=None)
+    p_ev_list.add_argument("--task-family", default=None)
+    p_ev_list.add_argument("--role", choices=EVIDENCE_ROLES, default=None)
+    p_ev_list.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, default=None)
+    p_ev_list.add_argument("--limit", type=int, default=50)
+
+    p_ev_stats = evidence_sub.add_parser("stats", parents=[common], allow_abbrev=False,
+                                         help="Compute windowed posterior quality, compliance, delivery and resource stats.")
+    p_ev_stats.add_argument("--unit", dest="unit_id", default=None)
+    p_ev_stats.add_argument("--task-family", default=None)
+    p_ev_stats.add_argument("--role", choices=EVIDENCE_ROLES, default=None)
+    p_ev_stats.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, default=None)
+    p_ev_stats.add_argument("--effort", default=None)
+    p_ev_stats.add_argument("--mode", default=None)
+    p_ev_stats.add_argument("--acceptance-version", default=None)
+    p_ev_stats.add_argument("--difficulty", default=None)
+    p_ev_stats.add_argument("--cli-version", default=None)
+    p_ev_stats.add_argument("--wave-id", default="default")
+    p_ev_stats.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
+    p_ev_stats.add_argument("--as-of", default=None, help="Reference UTC ISO timestamp for replay.")
+
+    p_ev_export = evidence_sub.add_parser("export", parents=[common], allow_abbrev=False,
+                                          help="Export Batch 3 selector-ready evidence JSON for a task family.")
+    p_ev_export.add_argument("--task-family", required=True)
+    p_ev_export.add_argument("--role", choices=EVIDENCE_ROLES, default=None)
+    p_ev_export.add_argument("--unit", dest="unit_id", default=None)
+    p_ev_export.add_argument("--mode", default=None)
+    p_ev_export.add_argument("--deadline-seconds", type=float, default=None)
+    p_ev_export.add_argument("--acceptance-version", default=None)
+    p_ev_export.add_argument("--difficulty", default=None)
+    p_ev_export.add_argument("--cli-version", default=None)
+    p_ev_export.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
+    p_ev_export.add_argument("--as-of", default=None, help="Reference UTC ISO timestamp for replay.")
+    p_ev_export.add_argument("--measurements", default=None,
+                             help="Optional node measurements JSON to include alongside evidence.")
+
+    p_shadow = sub.add_parser("shadow", parents=[common],
+                              help="Record and report shadow plan recommendation comparisons.")
+    shadow_sub = p_shadow.add_subparsers(dest="action", required=True)
+
+    p_sh_rec = shadow_sub.add_parser("record", parents=[common], allow_abbrev=False,
+                                     help="Record a plan recommendation vs actual chosen assignment.")
+    p_sh_rec.add_argument("--plan-file", required=True, help="JSON output from 'mao plan'.")
+    p_sh_rec.add_argument("--actual-file", default=None, help="JSON describing actual chosen assignment.")
+    p_sh_rec.add_argument("--actual-path", choices=VALID_PATHS, default=None, help="Actual execution path.")
+    p_sh_rec.add_argument("--actual-role", action="append", default=[], metavar="ROLE=UNIT[:EFFORT]",
+                          help="Actual role assignment (repeatable).")
+    p_sh_rec.add_argument("--actual-frozen", action="store_true", default=False,
+                          help="Coordinator also froze / did not dispatch.")
+    p_sh_rec.add_argument("--task", dest="task_id", default=None, help="Optional existing task ID.")
+    p_sh_rec.add_argument("--dispatch", dest="dispatch_id", default=None, help="Optional existing dispatch ID.")
+    p_sh_rec.add_argument("--task-family", default=None, help="Task family label.")
+    p_sh_rec.add_argument("--risk", choices=("low", "normal", "high"), default=None, help="Task risk level.")
+    p_sh_rec.add_argument("--override-reason", default="", help="Rationale when differing from plan.")
+    p_sh_rec.add_argument("--outcome", choices=SHADOW_OUTCOMES, default=None, help="Observed outcome if known.")
+    p_sh_rec.add_argument("--outcome-notes", default="", help="Optional outcome notes.")
+    p_sh_rec.add_argument("--id", dest="comparison_id", default=None, help="Explicit comparison ID.")
+
+    p_sh_out = shadow_sub.add_parser("outcome", parents=[common], allow_abbrev=False,
+                                     help="Record the final outcome on an existing shadow comparison.")
+    p_sh_out.add_argument("comparison_id")
+    p_sh_out.add_argument("--outcome", choices=SHADOW_OUTCOMES, required=True)
+    p_sh_out.add_argument("--notes", default="")
+
+    p_sh_show = shadow_sub.add_parser("show", parents=[common], allow_abbrev=False,
+                                      help="Show a recorded shadow comparison.")
+    p_sh_show.add_argument("comparison_id")
+
+    p_sh_list = shadow_sub.add_parser("list", parents=[common], allow_abbrev=False,
+                                      help="List recorded shadow comparisons.")
+    p_sh_list.add_argument("--task-family", default=None)
+    p_sh_list.add_argument("--strategy-version", default=None)
+    p_sh_list.add_argument("--plan-status", choices=PLAN_STATUSES, default=None)
+    p_sh_list.add_argument("--outcome", choices=SHADOW_OUTCOMES, default=None)
+    p_sh_list.add_argument("--disagreements-only", action="store_true", default=False)
+    p_sh_list.add_argument("--limit", type=int, default=50)
+
+    p_sh_rep = shadow_sub.add_parser("report", parents=[common], allow_abbrev=False,
+                                     help="Summarize shadow hit rate, outcome breakdown and disagreements.")
+    p_sh_rep.add_argument("--task-family", default=None)
+    p_sh_rep.add_argument("--strategy-version", default=None)
+    p_sh_rep.add_argument("--plan-status", choices=PLAN_STATUSES, default=None)
+    p_sh_rep.add_argument("--outcome", choices=SHADOW_OUTCOMES, default=None)
+    p_sh_rep.add_argument("--window-days", type=int, default=None)
+    p_sh_rep.add_argument("--as-of", default=None)
 
     p_preflight = sub.add_parser("preflight", parents=[common], help="Probe local agent CLIs.")
     p_preflight.add_argument("--refresh", action="store_true", help="Bypass the cached probes.")
@@ -1068,7 +1211,18 @@ def _registry_command(args: argparse.Namespace, state_dir: Path) -> dict:
             if not path or host in reports:
                 raise ValidationError("Provide --preflight HOST=FILE once per host")
             reports[identifier(host, "host")] = _routing_file(path)
-        return registry.snapshot(store, args.wave_id, reports, _routing_file(args.inputs) if args.inputs else {})
+        inputs = _routing_file(args.inputs) if args.inputs else {}
+        if getattr(args, "evidence", None):
+            if "evidence" in inputs:
+                raise ValidationError("Provide evidence in either --inputs or --evidence, not both")
+            ev_file = _routing_file(args.evidence)
+            if "measurements" in ev_file:
+                raise ValidationError(
+                    "Pass a combined measurements+evidence file via --inputs instead of --evidence"
+                )
+            ev_payload = ev_file["evidence"] if set(ev_file.keys()) == {"evidence"} else ev_file
+            inputs = dict(inputs, evidence=ev_payload)
+        return registry.snapshot(store, args.wave_id, reports, inputs)
     return registry.entity(store, args.action, args.kind, key=getattr(args, "key", None), item=item)
 
 
@@ -1106,9 +1260,261 @@ def _handle_contract(args: argparse.Namespace, store: MaoStore, as_json: bool) -
     return 0
 
 
+def _parse_actual_roles(items: list[str]) -> dict[str, dict[str, str]]:
+    roles: dict[str, dict[str, str]] = {}
+    for entry in items:
+        role, sep, rhs = entry.partition("=")
+        if not sep or not role or not rhs:
+            raise ValidationError(f"Expected ROLE=UNIT[:EFFORT], got {entry!r}")
+        if role in roles:
+            raise ValidationError(f"Duplicate --actual-role for {role!r}")
+        parts = rhs.split(":")
+        if len(parts) > 2 or not parts[0] or (len(parts) == 2 and not parts[1]):
+            raise ValidationError(f"Expected ROLE=UNIT[:EFFORT], got {entry!r}")
+        roles[role] = {"unit_id": parts[0], "effort": parts[1] if len(parts) == 2 else "default"}
+    return roles
+
+
+def _handle_evidence(args: argparse.Namespace, store: MaoStore, as_json: bool) -> int:
+    action = args.action
+    if action == "record":
+        data = record_evidence(
+            store,
+            dispatch_id=args.dispatch_id,
+            unit_id=args.unit_id,
+            task_family=args.task_family,
+            role=args.role,
+            dimension=args.dimension,
+            effort=args.effort,
+            mode=args.mode,
+            deadline_seconds=args.deadline_seconds,
+            acceptance_version=args.acceptance_version,
+            difficulty=args.difficulty,
+            cli_version=args.cli_version,
+            verdict=args.verdict,
+            verdict_source=args.verdict_source,
+            verdict_at=args.verdict_at,
+            notes=args.notes,
+        )
+        verb = "Replayed" if data["replayed"] else "Recorded"
+        summary = (
+            f"{verb} evidence attribution {data['attribution_id']} "
+            f"(dispatch={data['dispatch_id']}, unit={data['unit_id']}, "
+            f"dim={data['dimension']}, family={data['task_family']}, role={data['role']})"
+        )
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "verdict":
+        data = record_verdict(
+            store,
+            dispatch_id=args.dispatch_id,
+            dimension=args.dimension,
+            verdict=args.verdict,
+            verdict_source=args.verdict_source,
+            verdict_at=args.verdict_at,
+            notes=args.notes,
+        )
+        verb = "Replayed" if data["replayed"] else "Recorded"
+        summary = f"{verb} verdict {data['verdict']} for {data['dispatch_id']} ({data['dimension']})"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "list":
+        rows = list_evidence(
+            store,
+            unit_id=args.unit_id,
+            dispatch_id=args.dispatch_id,
+            task_family=args.task_family,
+            role=args.role,
+            dimension=args.dimension,
+            limit=args.limit,
+        )
+        table = _format_table(
+            ["ID", "DISPATCH", "UNIT", "EFFORT", "FAMILY", "ROLE", "DIMENSION", "VERDICT"],
+            [
+                [
+                    str(r["attribution_id"]),
+                    r["dispatch_id"],
+                    r["unit_id"],
+                    r["effort"],
+                    r["task_family"],
+                    r["role"],
+                    r["dimension"],
+                    r["verdict"] or "-",
+                ]
+                for r in rows
+            ],
+        )
+        _print_output({"attributions": rows}, as_json=as_json, human_text=table)
+        return 0
+    if action == "stats":
+        data = compute_stats(
+            store,
+            unit_id=args.unit_id,
+            task_family=args.task_family,
+            role=args.role,
+            dimension=args.dimension,
+            effort=args.effort,
+            mode=args.mode,
+            acceptance_version=args.acceptance_version,
+            difficulty=args.difficulty,
+            cli_version=args.cli_version,
+            wave_id=args.wave_id,
+            window_days=args.window_days,
+            as_of=args.as_of,
+        )
+        q_table = _format_table(
+            ["UNIT", "EFFORT", "FAMILY", "ROLE", "DIMENSION", "S/N", "L", "ORD", "HIGH"],
+            [
+                [
+                    q["unit_id"],
+                    q["effort"],
+                    q["task_family"],
+                    q["role"],
+                    q["dimension"],
+                    f"{q['s']}/{q['n']}",
+                    f"{q['L']:.3f}",
+                    "pass" if q["gates"]["ordinary"]["passed"] else "fail",
+                    "pass" if q["gates"]["high"]["passed"] else "fail",
+                ]
+                for q in data["quality"]
+            ],
+        )
+        header = f"Window: {data['window']['since']} .. {data['window']['as_of']} ({data['window']['window_days']}d)"
+        _print_output(data, as_json=as_json, human_text=f"{header}\n{q_table}")
+        return 0
+    if action == "export":
+        measurements = _routing_file(args.measurements) if args.measurements else None
+        data = export_evidence(
+            store,
+            task_family=args.task_family,
+            role=args.role,
+            unit_id=args.unit_id,
+            mode=args.mode,
+            deadline_seconds=args.deadline_seconds,
+            acceptance_version=args.acceptance_version,
+            difficulty=args.difficulty,
+            cli_version=args.cli_version,
+            window_days=args.window_days,
+            as_of=args.as_of,
+            measurements=measurements,
+        )
+        _print_output(data, as_json=as_json)
+        return 0
+    raise ValidationError(f"Unsupported evidence action: {action!r}")
+
+
+def _handle_shadow(args: argparse.Namespace, store: MaoStore, as_json: bool) -> int:
+    action = args.action
+    if action == "record":
+        plan_data = _routing_file(args.plan_file)
+        has_inline = bool(args.actual_path or args.actual_role or args.actual_frozen)
+        if args.actual_file and has_inline:
+            raise ValidationError("Provide either --actual-file or inline --actual-* flags, not both")
+        if not args.actual_file and not has_inline:
+            raise ValidationError("Provide actual assignment via --actual-file, --actual-frozen, or --actual-path/--actual-role")
+        if args.actual_file:
+            act_path, act_roles, act_frozen = parse_actual_file(_routing_file(args.actual_file))
+        else:
+            act_frozen = bool(args.actual_frozen)
+            act_path = args.actual_path
+            act_roles = _parse_actual_roles(args.actual_role) if args.actual_role else None
+        data = record_comparison(
+            store,
+            plan_data=plan_data,
+            actual_path=act_path,
+            actual_roles=act_roles,
+            actual_frozen=act_frozen,
+            task_id=args.task_id,
+            dispatch_id=args.dispatch_id,
+            task_family=args.task_family,
+            risk=args.risk,
+            override_reason=args.override_reason,
+            outcome=args.outcome,
+            outcome_notes=args.outcome_notes,
+            comparison_id=args.comparison_id,
+        )
+        match_str = "HIT" if data["exact_match"] else f"DISAGREE ({','.join(data['disagreement_reasons'])})"
+        summary = f"Recorded shadow comparison {data['comparison_id']}: {match_str}"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "outcome":
+        data = record_outcome(store, args.comparison_id, outcome=args.outcome, notes=args.notes)
+        verb = "Replayed" if data["replayed"] else "Recorded"
+        summary = f"{verb} outcome {data['outcome']} on {data['comparison_id']}"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "show":
+        data = show_comparison(store, args.comparison_id)
+        _print_output(data, as_json=as_json)
+        return 0
+    if action == "list":
+        rows = list_comparisons(
+            store,
+            task_family=args.task_family,
+            strategy_version=args.strategy_version,
+            plan_status=args.plan_status,
+            outcome=args.outcome,
+            disagreements_only=bool(args.disagreements_only),
+            limit=args.limit,
+        )
+        table = _format_table(
+            ["ID", "STATUS", "MATCH", "FAMILY", "OUTCOME", "REASONS"],
+            [
+                [
+                    r["comparison_id"],
+                    r["plan_status"],
+                    "hit" if r["exact_match"] else "diff",
+                    r["task_family"] or "-",
+                    r["outcome"] or "pending",
+                    ",".join(r["disagreement_reasons"]) or "-",
+                ]
+                for r in rows
+            ],
+        )
+        _print_output({"comparisons": rows}, as_json=as_json, human_text=table)
+        return 0
+    if action == "report":
+        data = comparison_report(
+            store,
+            task_family=args.task_family,
+            strategy_version=args.strategy_version,
+            plan_status=args.plan_status,
+            outcome=args.outcome,
+            window_days=args.window_days,
+            as_of=args.as_of,
+        )
+        rate = f"{data['hit_rate']:.1%}" if data["hit_rate"] is not None else "n/a"
+        header = (
+            f"Shadow report: total={data['total']} hits={data['hits']} "
+            f"disagreements={data['disagreements_count']} hit_rate={rate}"
+        )
+        table = _format_table(
+            ["ID", "PLAN_STATUS", "FAMILY", "OUTCOME", "DISAGREEMENT"],
+            [
+                [
+                    d["comparison_id"],
+                    d["plan_status"],
+                    d["task_family"] or "-",
+                    d["outcome"] or "pending",
+                    ",".join(d["disagreement_reasons"]),
+                ]
+                for d in data["disagreements"]
+            ],
+        )
+        _print_output(data, as_json=as_json, human_text=f"{header}\n{table}")
+        return 0
+    raise ValidationError(f"Unsupported shadow action: {action!r}")
+
+
 def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, as_json: bool) -> int:
     group = args.group
     action = getattr(args, "action", None)
+
+    if group == "evidence":
+        return _handle_evidence(args, store, as_json)
+
+    if group == "shadow":
+        return _handle_shadow(args, store, as_json)
 
     if group == "contract":
         return _handle_contract(args, store, as_json)
