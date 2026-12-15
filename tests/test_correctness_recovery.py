@@ -15,9 +15,14 @@ import time
 import unittest
 from unittest import mock
 
-from mao._supervisor import _is_proc_stat_dead, is_pid_alive, terminate_process_group
+from mao._supervisor import (
+    _is_proc_stat_dead,
+    is_pid_alive,
+    settle_exited_worker,
+    terminate_process_group,
+)
 from mao.db import MaoStore
-from mao.errors import ConflictError
+from mao.errors import BlockedError, ConflictError
 from mao.models import SCHEMA_VERSION, utc_now_iso
 from mao.worker import WorkerManager
 
@@ -1576,6 +1581,302 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             self.store.list_messages(run_id=run["run_id"], kinds=["escalation"]),
             [],
         )
+
+    # ------------------------------------------------------------------
+    # 8. Batch 3 regressions: A-02 (remote unverified breaker & failed receipt ingest)
+    # ------------------------------------------------------------------
+
+    def test_a02_remote_third_attempt_unverified_allows_manual_ingest_while_blocking_retries(self) -> None:
+        run = self.store.create_run(name="A02 Remote Breaker", run_id="run-a02")
+
+        # --- Case A: 3rd remote attempt succeeds and is ingested manually ---
+        up_dir, up_brief = self._brief("a02-up")
+        down_dir, down_brief = self._brief("a02-down")
+        t_up = self.store.create_task(run["run_id"], "a02-up", str(up_brief), task_dir=str(up_dir), task_id="A02_UP")
+        t_down = self.store.create_task(
+            run["run_id"],
+            "a02-down",
+            str(down_brief),
+            task_dir=str(down_dir),
+            depends_on=["A02_UP"],
+            task_id="A02_DOWN",
+        )
+
+        # Attempts 1 & 2 fail unverified on remote host -> failure_count=1, 2
+        d1 = self.store.create_dispatch(t_up["task_id"])
+        w1 = self.store.register_worker(
+            d1["dispatch_id"],
+            adapter="generic",
+            host="macbook",
+            workdir="/remote/work",
+            command=["ssh", "macbook", "true"],
+            log_file=str(up_dir / "a02-1.log"),
+            status="running",
+        )
+        res1 = settle_exited_worker(
+            self.store, worker_id=w1["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
+        )
+        self.assertEqual(res1["dispatch"]["status"], "unverified")
+        self.assertEqual(res1["dispatch"]["failure_count"], 1)
+
+        d2 = self.store.create_dispatch(t_up["task_id"], retry_of=d1["dispatch_id"])
+        w2 = self.store.register_worker(
+            d2["dispatch_id"],
+            adapter="generic",
+            host="macbook",
+            workdir="/remote/work",
+            command=["ssh", "macbook", "true"],
+            log_file=str(up_dir / "a02-2.log"),
+            status="running",
+        )
+        res2 = settle_exited_worker(
+            self.store, worker_id=w2["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
+        )
+        self.assertEqual(res2["dispatch"]["status"], "unverified")
+        self.assertEqual(res2["dispatch"]["failure_count"], 2)
+
+        # Attempt 3 exits normally on remote host: MUST remain 'unverified' (NOT auto circuit_broken!)
+        d3 = self.store.create_dispatch(t_up["task_id"], retry_of=d2["dispatch_id"])
+        w3 = self.store.register_worker(
+            d3["dispatch_id"],
+            adapter="generic",
+            host="macbook",
+            workdir="/remote/work",
+            command=["ssh", "macbook", "true"],
+            log_file=str(up_dir / "a02-3.log"),
+            status="running",
+        )
+        res3 = settle_exited_worker(
+            self.store, worker_id=w3["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
+        )
+        self.assertEqual(res3["dispatch"]["status"], "unverified")
+        self.assertEqual(res3["dispatch"]["failure_count"], 3)
+        self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "failed")
+
+        # Escalation notes awaiting remote receipt (not circuit_broken)
+        escs3 = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+            if m["dispatch_id"] == d3["dispatch_id"]
+        ]
+        self.assertEqual(len(escs3), 1)
+        self.assertFalse(escs3[0]["payload"]["circuit_broken"])
+        self.assertTrue(escs3[0]["payload"].get("awaiting_remote_receipt"))
+
+        # Retrying WITHOUT ingesting a receipt or reopening MUST still raise BlockedError!
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(t_up["task_id"])
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(t_up["task_id"], retry_of=d3["dispatch_id"])
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(t_up["task_id"], retry_of=d1["dispatch_id"])
+
+        # Manual receipt ingest (outcome='succeeded') SUCCEEDS and unlocks downstream dependent!
+        rcpt3 = self.store.record_receipt(
+            d3["dispatch_id"], "succeeded", "Remote 3rd attempt succeeded"
+        )
+        self.assertEqual(rcpt3["receipt"]["outcome"], "succeeded")
+        d3_after = self.store.get_dispatch(d3["dispatch_id"])
+        self.assertEqual(d3_after["status"], "completed")
+        self.assertEqual(d3_after["failure_count"], 0)
+        self.assertIsNone(d3_after["last_failure"])
+        self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "completed")
+        self.assertEqual(self.store.get_task(t_down["task_id"])["status"], "ready")
+
+        # --- Case B: 3rd remote attempt explicitly reports outcome='failed' -> restores failure_count=2 ---
+        tb_dir, tb_brief = self._brief("a02-remote-fail")
+        tb = self.store.create_task(run["run_id"], "a02-remote-fail", str(tb_brief), task_dir=str(tb_dir))
+        prev = None
+        for idx in range(1, 4):
+            di = self.store.create_dispatch(tb["task_id"], retry_of=prev)
+            wi = self.store.register_worker(
+                di["dispatch_id"],
+                adapter="generic",
+                host="macbook",
+                workdir="/remote/work",
+                command=["ssh", "macbook", "true"],
+                log_file=str(tb_dir / f"b-{idx}.log"),
+                status="running",
+            )
+            settle_exited_worker(
+                self.store, worker_id=wi["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
+            )
+            prev = di["dispatch_id"]
+        assert prev is not None
+        self.assertEqual(self.store.get_dispatch(prev)["status"], "unverified")
+        self.assertEqual(self.store.get_dispatch(prev)["failure_count"], 3)
+
+        self.store.record_receipt(prev, "failed", "Explicit remote test failure")
+        d_fail = self.store.get_dispatch(prev)
+        self.assertEqual(d_fail["status"], "failed")
+        self.assertEqual(d_fail["failure_count"], 2)
+        self.assertEqual(d_fail["last_failure"], "Explicit remote test failure")
+        self.assertEqual(self.store.get_task(tb["task_id"])["status"], "failed")
+
+        # Because explicit failed receipt did NOT advance breaker, attempt 4 is allowed with failure_count=2!
+        d4 = self.store.create_dispatch(tb["task_id"], retry_of=prev)
+        self.assertEqual(d4["failure_count"], 2)
+
+        # --- Case C: Remote 3rd attempt timeout/spawn_failed STILL immediately trips circuit_broken ---
+        tc_dir, tc_brief = self._brief("a02-remote-to")
+        tc = self.store.create_task(run["run_id"], "a02-remote-to", str(tc_brief), task_dir=str(tc_dir))
+        prev_c = None
+        for idx in range(1, 3):
+            dc = self.store.create_dispatch(tc["task_id"], retry_of=prev_c)
+            self.store.claim_dispatch_terminal(dc["dispatch_id"], "failed", last_failure=f"err {idx}", increment_failure=True)
+            prev_c = dc["dispatch_id"]
+        dc3 = self.store.create_dispatch(tc["task_id"], retry_of=prev_c)
+        wc3 = self.store.register_worker(
+            dc3["dispatch_id"],
+            adapter="generic",
+            host="macbook",
+            workdir="/remote/work",
+            command=["ssh", "macbook", "sleep"],
+            log_file=str(tc_dir / "c3.log"),
+            status="running",
+        )
+        settled_to = self.store.settle_worker_and_dispatch(
+            wc3["worker_id"],
+            "timed_out",
+            dispatch_status="failed",
+            termination_reason="timeout",
+            last_failure="Remote timed out",
+            increment_failure=True,
+        )
+        self.assertEqual(settled_to["dispatch"]["status"], "circuit_broken")
+        self.assertEqual(settled_to["dispatch"]["failure_count"], 3)
+        with self.assertRaises(ConflictError):
+            self.store.record_receipt(dc3["dispatch_id"], "succeeded", "Late after timeout")
+
+        # --- Case D: Reopen after remote 3rd unverified resets series; old unverified-at-3 stays blocked ---
+        td_dir, td_brief = self._brief("a02-reopen")
+        td = self.store.create_task(run["run_id"], "a02-reopen", str(td_brief), task_dir=str(td_dir))
+        prev_d = None
+        for idx in range(1, 4):
+            dd = self.store.create_dispatch(td["task_id"], retry_of=prev_d)
+            wd = self.store.register_worker(
+                dd["dispatch_id"],
+                adapter="generic",
+                host="macbook",
+                workdir="/remote/work",
+                command=["ssh", "macbook", "true"],
+                log_file=str(td_dir / f"d-{idx}.log"),
+                status="running",
+            )
+            settle_exited_worker(
+                self.store, worker_id=wd["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
+            )
+            prev_d = dd["dispatch_id"]
+        assert prev_d is not None
+        self.store.reopen_task(td["task_id"], notes="Confirmed no receipt on remote")
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(td["task_id"], retry_of=prev_d)
+        fresh = self.store.create_dispatch(td["task_id"])
+        self.assertEqual(fresh["failure_count"], 0)
+        self.assertIsNone(fresh["retry_of"])
+
+        # --- Case E: Legacy pre-fix remote normal_exit circuit_broken allows ingest; local/spawn_failed stay fenced ---
+        te_dir, te_brief = self._brief("a02-legacy-cb")
+        te = self.store.create_task(run["run_id"], "a02-legacy-cb", str(te_brief), task_dir=str(te_dir))
+        de = self.store.create_dispatch(te["task_id"])
+        we = self.store.register_worker(
+            de["dispatch_id"],
+            adapter="generic",
+            host="macbook",
+            workdir="/remote/work",
+            command=["ssh", "macbook", "true"],
+            log_file=str(te_dir / "e.log"),
+            status="running",
+        )
+        self.store.claim_worker_terminal(
+            we["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
+        )
+        self.store.claim_dispatch_terminal(
+            de["dispatch_id"], "circuit_broken", last_failure="Legacy auto-break", increment_failure=False
+        )
+        self.store.record_receipt(de["dispatch_id"], "succeeded", "Recovered legacy remote receipt")
+        self.assertEqual(self.store.get_dispatch(de["dispatch_id"])["status"], "completed")
+        self.assertEqual(self.store.get_dispatch(de["dispatch_id"])["failure_count"], 0)
+
+        # Local normal_exit circuit_broken remains strictly fenced
+        tl_dir, tl_brief = self._brief("a02-local-cb")
+        tl = self.store.create_task(run["run_id"], "a02-local-cb", str(tl_brief), task_dir=str(tl_dir))
+        dl = self.store.create_dispatch(tl["task_id"])
+        wl = self.store.register_worker(
+            dl["dispatch_id"],
+            adapter="generic",
+            host="local",
+            workdir=str(tl_dir),
+            command=["/bin/true"],
+            log_file=str(tl_dir / "l.log"),
+            status="running",
+        )
+        self.store.claim_worker_terminal(
+            wl["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
+        )
+        self.store.claim_dispatch_terminal(
+            dl["dispatch_id"], "circuit_broken", last_failure="Local 3 strikes", increment_failure=False
+        )
+        with self.assertRaises(ConflictError):
+            self.store.record_receipt(dl["dispatch_id"], "succeeded", "Should stay fenced locally")
+
+    def test_a02_explicit_failed_receipt_on_unverified_resets_failure_count_and_last_failure(self) -> None:
+        run = self.store.create_run(name="A02 Failed Receipt", run_id="run-a02-fail")
+        t_dir, brief = self._brief("a02-exp-fail")
+        task = self.store.create_task(run["run_id"], "a02-exp-fail", str(brief), task_dir=str(t_dir))
+
+        # 4 consecutive attempts: each exits unverified (failure_count -> 1), then ingests explicit
+        # outcome='failed' receipt -> failure_count resets to 0 and last_failure becomes the summary.
+        prev = None
+        for idx in range(1, 5):
+            d = self.store.create_dispatch(task["task_id"], retry_of=prev)
+            self.assertEqual(d["failure_count"], 0)
+            w = self.store.register_worker(
+                d["dispatch_id"],
+                adapter="generic",
+                host="macbook",
+                workdir="/remote/work",
+                command=["ssh", "macbook", "true"],
+                log_file=str(t_dir / f"exp-{idx}.log"),
+                status="running",
+            )
+            settle_exited_worker(
+                self.store, worker_id=w["worker_id"], exit_code=1, termination_reason="normal_exit", receipt_file=None
+            )
+            unv = self.store.get_dispatch(d["dispatch_id"])
+            self.assertEqual(unv["status"], "unverified")
+            self.assertEqual(unv["failure_count"], 1)
+            self.assertIn("without completion receipt", unv["last_failure"])
+
+            summary = f"Attempt {idx}: explicit worker failure reason"
+            self.store.record_receipt(d["dispatch_id"], "failed", summary)
+            after = self.store.get_dispatch(d["dispatch_id"])
+            self.assertEqual(after["status"], "failed")
+            self.assertEqual(after["failure_count"], 0)
+            self.assertEqual(after["last_failure"], summary)
+            prev = d["dispatch_id"]
+
+        # When attempt 1 genuinely failed with infra failure (failure_count=1) and attempt 2 exits
+        # unverified (failure_count=2) then ingests explicit outcome='failed', failure_count restores
+        # back to 1 (preserving attempt 1's infra failure, undoing only attempt 2's unverified increment).
+        t2_dir, b2 = self._brief("a02-preserve-prior")
+        t2 = self.store.create_task(run["run_id"], "a02-preserve-prior", str(b2), task_dir=str(t2_dir))
+        da = self.store.create_dispatch(t2["task_id"])
+        self.store.claim_dispatch_terminal(da["dispatch_id"], "failed", last_failure="timeout 1", increment_failure=True)
+        self.assertEqual(self.store.get_dispatch(da["dispatch_id"])["failure_count"], 1)
+
+        db = self.store.create_dispatch(t2["task_id"], retry_of=da["dispatch_id"])
+        self.assertEqual(db["failure_count"], 1)
+        self.store.claim_dispatch_terminal(
+            db["dispatch_id"], "unverified", last_failure="Exited without receipt", increment_failure=True
+        )
+        self.assertEqual(self.store.get_dispatch(db["dispatch_id"])["failure_count"], 2)
+
+        self.store.record_receipt(db["dispatch_id"], "failed", "Explicit test failure on attempt 2")
+        db_after = self.store.get_dispatch(db["dispatch_id"])
+        self.assertEqual(db_after["status"], "failed")
+        self.assertEqual(db_after["failure_count"], 1)
+        self.assertEqual(db_after["last_failure"], "Explicit test failure on attempt 2")
 
 
 if __name__ == "__main__":

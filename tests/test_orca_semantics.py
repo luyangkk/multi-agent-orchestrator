@@ -16,7 +16,7 @@ import tempfile
 import time
 import unittest
 
-from mao._supervisor import is_pid_alive, terminate_process_group
+from mao._supervisor import is_pid_alive, settle_exited_worker, terminate_process_group
 from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, ValidationError
 from mao.models import ACTIVE_WORKER_STATUSES
@@ -1507,6 +1507,90 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         self.assertEqual(rc_live, 5)
         assert err_live is not None
         self.assertEqual(err_live["error"]["code"], "conflict")
+
+    def test_cli_remote_third_attempt_receipt_ingest_succeeded_and_failed(self) -> None:
+        _, run, _, _ = self._run_mao("run", "create", "--name", "Remote Ingest CLI")
+        assert run is not None
+        run_id = run["run_id"]
+        store = MaoStore(self.state_dir)
+
+        for slug, outcome, expected_status, expected_fc in (
+            ("rem-ing-ok", "succeeded", "completed", 0),
+            ("rem-ing-fail", "failed", "failed", 2),
+        ):
+            with self.subTest(slug=slug, outcome=outcome):
+                tdir = self.tasks_dir / slug
+                tdir.mkdir(parents=True, exist_ok=True)
+                brief = tdir / "TASK.md"
+                brief.write_text(f"# {slug}\n", encoding="utf-8")
+                _, task, _, _ = self._run_mao(
+                    "task", "create", "--run", run_id, "--slug", slug,
+                    "--brief", str(brief), "--task-dir", str(tdir),
+                )
+                assert task is not None
+                prev = None
+                for idx in range(1, 4):
+                    d = store.create_dispatch(task["task_id"], retry_of=prev)
+                    w = store.register_worker(
+                        d["dispatch_id"],
+                        adapter="generic",
+                        host="macbook",
+                        workdir="/remote/work",
+                        command=["ssh", "macbook", "true"],
+                        log_file=str(tdir / f"{idx}.log"),
+                        status="running",
+                    )
+                    settle_exited_worker(
+                        store,
+                        worker_id=w["worker_id"],
+                        exit_code=0,
+                        termination_reason="normal_exit",
+                        receipt_file=None,
+                    )
+                    prev = d["dispatch_id"]
+                assert prev is not None
+
+                # Retry via CLI is blocked (exit 6) while unverified at 3 failures
+                rc_blk, err_blk, _, _ = self._run_mao(
+                    "dispatch", "create", "--task", task["task_id"], expect_ok=False
+                )
+                self.assertEqual(rc_blk, 6)
+                assert err_blk is not None
+                self.assertEqual(err_blk["error"]["code"], "blocked")
+
+                # Manual CLI `mao receipt ingest` succeeds!
+                rcpt_file = tdir / f"{prev}.receipt.json"
+                summary_text = f"Remote {outcome} summary for {slug}"
+                rcpt_file.write_text(
+                    json.dumps(
+                        {
+                            "dispatch_id": prev,
+                            "outcome": outcome,
+                            "summary": summary_text,
+                            "files_changed": [],
+                            "remaining_work": "",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                _, ingested, _, _ = self._run_mao(
+                    "receipt", "ingest", "--dispatch", prev, "--file", str(rcpt_file)
+                )
+                assert ingested is not None
+                self.assertEqual(ingested["receipt"]["outcome"], outcome)
+
+                _, disp_after, _, _ = self._run_mao("dispatch", "show", prev)
+                assert disp_after is not None
+                self.assertEqual(disp_after["status"], expected_status)
+                self.assertEqual(disp_after["failure_count"], expected_fc)
+                if outcome == "failed":
+                    self.assertEqual(disp_after["last_failure"], summary_text)
+                    # Retry via CLI now succeeds because explicit failed receipt did not trip breaker
+                    _, d4, _, _ = self._run_mao("dispatch", "create", "--task", task["task_id"])
+                    assert d4 is not None
+                    self.assertEqual(d4["failure_count"], 2)
+                else:
+                    self.assertIsNone(disp_after["last_failure"])
 
 
 if __name__ == "__main__":

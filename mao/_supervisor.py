@@ -16,6 +16,7 @@ from mao.db import MaoStore
 from mao.errors import ConflictError, MaoError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
+    DEFAULT_CIRCUIT_BREAK_FAILURES,
     DEFAULT_COORDINATOR_RECIPIENT,
     RECEIPT_OUTCOMES,
     TERMINAL_DISPATCH_STATUSES,
@@ -297,12 +298,26 @@ def _build_unverified_escalation_kwargs(
     exit_code: int | None = None,
     receipt_file: str | None = None,
     process_lost: bool = False,
+    host: str = "local",
 ) -> dict[str, Any]:
-    cb_note = (
-        f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
-        if disp_after["status"] == "circuit_broken"
-        else ""
-    )
+    awaiting_remote_receipt = host != "local" and disp_after["status"] == "unverified"
+    if disp_after["status"] == "circuit_broken":
+        cb_note = (
+            f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+        )
+    elif awaiting_remote_receipt and int(disp_after["failure_count"]) >= DEFAULT_CIRCUIT_BREAK_FAILURES:
+        cb_note = (
+            " Remote receipt was not auto-ingested; run 'mao receipt ingest' to settle "
+            "(further retries are blocked at "
+            f"{disp_after['failure_count']} consecutive failures until receipt ingestion or 'mao task reopen')."
+        )
+    elif awaiting_remote_receipt:
+        cb_note = (
+            " Remote receipt was not auto-ingested; run 'mao receipt ingest' "
+            "if the worker wrote a receipt on the remote host."
+        )
+    else:
+        cb_note = ""
     if process_lost and exit_code is None:
         body = (
             f"Worker {worker_id} (dispatch {dispatch_id}) is no longer alive "
@@ -322,6 +337,8 @@ def _build_unverified_escalation_kwargs(
         "failure_count": disp_after["failure_count"],
         "circuit_broken": disp_after["status"] == "circuit_broken",
     }
+    if awaiting_remote_receipt:
+        payload["awaiting_remote_receipt"] = True
     if exit_code is not None:
         payload["exit_code"] = exit_code
     if receipt_file is not None:
@@ -418,6 +435,7 @@ def settle_exited_worker(
                     exit_code=exit_code,
                     receipt_file=receipt_file,
                     process_lost=process_lost,
+                    host=worker_after["host"],
                 )
                 store._send_message_conn(conn, run_id, **msg_kwargs)
 
@@ -685,6 +703,7 @@ def reconcile_stranded_worker(
                         exit_code=rc,
                         receipt_file=receipt_file,
                         process_lost=process_lost,
+                        host=worker["host"],
                     )
                     store._send_message_conn(conn, run_id, **msg_kwargs)
 

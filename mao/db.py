@@ -99,6 +99,44 @@ _LEGAL_DISPATCH_TRANSITIONS: dict[str, frozenset[str]] = {
     "circuit_broken": frozenset({"circuit_broken"}),
 }
 
+
+def _is_dispatch_circuit_broken(row: sqlite3.Row) -> bool:
+    """Return True when a dispatch blocks retries under the 3-strike circuit breaker."""
+    return row["status"] == "circuit_broken" or (
+        row["status"] == "unverified"
+        and int(row["failure_count"]) >= DEFAULT_CIRCUIT_BREAK_FAILURES
+    )
+
+
+def _format_breaker_error(
+    *, task_id: str, disp_row: sqlite3.Row, retry_of: str | None = None
+) -> BlockedError:
+    disp_id = disp_row["dispatch_id"]
+    fc = int(disp_row["failure_count"])
+    last_err = disp_row["last_failure"] or "unknown"
+    details: dict[str, Any] = {
+        "task_id": task_id,
+        "dispatch_id": disp_id,
+        "status": disp_row["status"],
+        "failure_count": fc,
+        "last_failure": disp_row["last_failure"],
+    }
+    if retry_of is not None:
+        details["retry_of"] = retry_of
+    if disp_row["status"] == "unverified":
+        return BlockedError(
+            f"Task {task_id!r} has reached {fc} consecutive failure(s) on unverified "
+            f"dispatch {disp_id!r} (last error: {last_err}); ingest its completion receipt "
+            "via 'mao receipt ingest' or reopen the task explicitly before retrying.",
+            details=details,
+        )
+    return BlockedError(
+        f"Task {task_id!r} is circuit-broken on dispatch {disp_id!r} after "
+        f"{fc} consecutive failure(s) (last error: {last_err}); "
+        f"reopen task {task_id!r} explicitly before starting a fresh attempt.",
+        details=details,
+    )
+
 _DISPATCHES_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS dispatches (
         dispatch_id TEXT PRIMARY KEY,
@@ -2000,32 +2038,13 @@ class MaoStore:
                     raise ValidationError(
                         f"retry_of dispatch {retry_clean!r} does not exist for task {task_id!r}"
                     )
-                if retry_row["status"] == "circuit_broken":
-                    raise BlockedError(
-                        f"Dispatch {retry_clean!r} is circuit-broken after "
-                        f"{retry_row['failure_count']} consecutive failure(s) "
-                        f"(last error: {retry_row['last_failure'] or 'unknown'}); "
-                        f"reopen task {task_id!r} explicitly before starting a fresh attempt.",
-                        details={
-                            "task_id": task_id,
-                            "retry_of": retry_clean,
-                            "failure_count": int(retry_row["failure_count"]),
-                            "last_failure": retry_row["last_failure"],
-                        },
+                if _is_dispatch_circuit_broken(retry_row):
+                    raise _format_breaker_error(
+                        task_id=task_id, disp_row=retry_row, retry_of=retry_clean
                     )
-                if current_disp is not None and current_disp["status"] == "circuit_broken":
-                    raise BlockedError(
-                        f"Task {task_id!r} is circuit-broken on dispatch {current_disp['dispatch_id']!r} "
-                        f"after {current_disp['failure_count']} consecutive failure(s) "
-                        f"(last error: {current_disp['last_failure'] or 'unknown'}); "
-                        f"reopen the task explicitly before retrying.",
-                        details={
-                            "task_id": task_id,
-                            "dispatch_id": current_disp["dispatch_id"],
-                            "retry_of": retry_clean,
-                            "failure_count": int(current_disp["failure_count"]),
-                            "last_failure": current_disp["last_failure"],
-                        },
+                if current_disp is not None and _is_dispatch_circuit_broken(current_disp):
+                    raise _format_breaker_error(
+                        task_id=task_id, disp_row=current_disp, retry_of=retry_clean
                     )
                 if current_dispatch_id is None:
                     raise ConflictError(
@@ -2050,19 +2069,8 @@ class MaoStore:
                 resolved_retry_of = retry_clean
                 inherited_failures = int(retry_row["failure_count"])
             elif current_disp is not None:
-                if current_disp["status"] == "circuit_broken":
-                    raise BlockedError(
-                        f"Task {task_id!r} is circuit-broken on dispatch {current_disp['dispatch_id']!r} "
-                        f"after {current_disp['failure_count']} consecutive failure(s) "
-                        f"(last error: {current_disp['last_failure'] or 'unknown'}); "
-                        f"reopen the task explicitly before retrying.",
-                        details={
-                            "task_id": task_id,
-                            "dispatch_id": current_disp["dispatch_id"],
-                            "failure_count": int(current_disp["failure_count"]),
-                            "last_failure": current_disp["last_failure"],
-                        },
-                    )
+                if _is_dispatch_circuit_broken(current_disp):
+                    raise _format_breaker_error(task_id=task_id, disp_row=current_disp)
                 resolved_retry_of = current_disp["dispatch_id"]
                 inherited_failures = int(current_disp["failure_count"])
             else:
@@ -2250,7 +2258,20 @@ class MaoStore:
             if increment_failure:
                 failure_count += 1
                 if failure_count >= circuit_break_threshold:
-                    target_status = "circuit_broken"
+                    # Remote SSH workers skip local receipt auto-ingestion, so an
+                    # unverified exit must not auto-trip circuit_broken and lock out
+                    # manual `mao receipt ingest`. Retries remain blocked by
+                    # create_dispatch() until receipt ingestion or explicit reopen.
+                    defer_remote_break = False
+                    if status == "unverified":
+                        w_row = conn.execute(
+                            "SELECT host FROM workers WHERE dispatch_id = ?",
+                            (dispatch_id,),
+                        ).fetchone()
+                        if w_row is not None and w_row["host"] != "local":
+                            defer_remote_break = True
+                    if not defer_remote_break:
+                        target_status = "circuit_broken"
             new_last_failure = last_failure if last_failure is not None else row["last_failure"]
             cur = conn.execute(
                 "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
@@ -3504,20 +3525,35 @@ class MaoStore:
             ).fetchone():
                 raise ConflictError("Receipt already recorded for dispatch")
 
+            worker_row = conn.execute(
+                "SELECT worker_id, host, status, termination_reason "
+                "FROM workers WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
+
             # Enforce terminal dispatch/worker fencing: abandoned, stopped, timed_out,
             # failed, completed, and circuit_broken dispatches can never be overwritten
-            # by a late receipt. Only active ('created'/'running'/'stalled') dispatches
-            # or an 'unverified' dispatch awaiting manual receipt ingestion may record.
-            if dispatch_row["status"] in ("completed", "failed", "stopped", "circuit_broken"):
+            # by a late receipt. Only active ('created'/'running'/'stalled') dispatches,
+            # an 'unverified' dispatch awaiting manual receipt ingestion, or a legacy
+            # remote normal-exit dispatch marked circuit_broken before receipt ingest
+            # may record a receipt.
+            allow_remote_cb_ingest = (
+                dispatch_row["status"] == "circuit_broken"
+                and worker_row is not None
+                and worker_row["host"] != "local"
+                and worker_row["status"] in ("exited", "released")
+                and worker_row["termination_reason"] == "normal_exit"
+            )
+            if (
+                dispatch_row["status"] in ("completed", "failed", "stopped", "circuit_broken")
+                and not allow_remote_cb_ingest
+            ):
                 raise ConflictError(
                     f"Cannot record receipt for settled dispatch {dispatch_id!r} "
                     f"(status={dispatch_row['status']!r})",
                     details={"dispatch_id": dispatch_id, "status": dispatch_row["status"]},
                 )
 
-            worker_row = conn.execute(
-                "SELECT worker_id, status FROM workers WHERE dispatch_id = ?", (dispatch_id,)
-            ).fetchone()
             if worker_row is not None and worker_row["status"] in (
                 "stopped",
                 "timed_out",
@@ -3566,13 +3602,44 @@ class MaoStore:
                 raise ConflictError("Receipt already recorded for dispatch") from exc
 
             settled_status = "completed" if outcome == "succeeded" else "failed"
-            if settled_status == "completed" and dispatch_row["status"] == "unverified":
+            if settled_status == "completed" and dispatch_row["status"] in (
+                "unverified",
+                "circuit_broken",
+            ):
                 conn.execute(
                     "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
                     "failure_count = 0, last_failure = NULL, "
                     "progress_note = NULL, progress_updated_at = NULL "
                     "WHERE dispatch_id = ?",
                     (settled_status, now, dispatch_id),
+                )
+            elif settled_status == "failed" and dispatch_row["status"] in (
+                "unverified",
+                "circuit_broken",
+            ):
+                # Explicit worker outcome='failed' receipts must not advance the
+                # circuit breaker: roll back the unverified failure_count penalty
+                # and replace the stale unverified last_failure text with the summary.
+                current_fc = int(dispatch_row["failure_count"])
+                inherited_fc = 0
+                if dispatch_row["retry_of"] is not None:
+                    parent_row = conn.execute(
+                        "SELECT failure_count FROM dispatches WHERE dispatch_id = ?",
+                        (dispatch_row["retry_of"],),
+                    ).fetchone()
+                    if parent_row is not None:
+                        inherited_fc = int(parent_row["failure_count"])
+                restored_fc = (
+                    max(inherited_fc, current_fc - 1)
+                    if current_fc > inherited_fc
+                    else current_fc
+                )
+                conn.execute(
+                    "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
+                    "failure_count = ?, last_failure = ?, "
+                    "progress_note = NULL, progress_updated_at = NULL "
+                    "WHERE dispatch_id = ?",
+                    (settled_status, now, restored_fc, summary_clean, dispatch_id),
                 )
             else:
                 conn.execute(
