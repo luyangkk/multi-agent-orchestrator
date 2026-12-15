@@ -16,6 +16,7 @@ from mao.models import TERMINAL_DISPATCH_STATUSES, utc_now_iso
 from mao.registry import _read_site
 from mao.routing_data import (
     DIMS,
+    _reject_secret_text,
     _reject_secrets,
     effective_nodes,
     identifier,
@@ -151,6 +152,7 @@ def record_evidence(
             identifier(val, field_name)
     if not isinstance(notes, str):
         raise ValidationError("notes must be a string")
+    _reject_secret_text(notes, "notes")
 
     resolved_source: str | None = None
     resolved_verdict_at: str | None = None
@@ -180,6 +182,38 @@ def record_evidence(
         else:
             resolved_effort = effort
         identifier(resolved_effort, "effort")
+
+        current_metadata = {
+            "unit_id": unit_id,
+            "effort": resolved_effort,
+            "task_family": task_family,
+            "role": role,
+            "mode": mode,
+            "deadline_seconds": deadline,
+        }
+        related_rows = conn.execute(
+            "SELECT * FROM dispatch_evidence WHERE dispatch_id = ? AND dimension <> ? "
+            "ORDER BY attribution_id ASC",
+            (dispatch_id, dimension),
+        ).fetchall()
+        for related in related_rows:
+            conflict_fields = [
+                field
+                for field in current_metadata
+                if related[field] != current_metadata[field]
+            ]
+            if conflict_fields:
+                raise ConflictError(
+                    f"Evidence attribution for dispatch {dispatch_id!r} disagrees across dimensions "
+                    f"on {', '.join(conflict_fields)}",
+                    details={
+                        "reason": "cross_dimension_attribution_mismatch",
+                        "dispatch_id": dispatch_id,
+                        "dimension": dimension,
+                        "existing_dimension": related["dimension"],
+                        "conflicting_fields": conflict_fields,
+                    },
+                )
 
         unit_row = conn.execute(
             "SELECT content_json FROM routing_units WHERE id = ?", (unit_id,)
@@ -267,8 +301,10 @@ def record_verdict(
     identifier(dispatch_id, "dispatch_id")
     require(dimension in EVIDENCE_DIMENSIONS, f"dimension must be one of {', '.join(EVIDENCE_DIMENSIONS)}")
     require(verdict in VERDICTS, f"verdict must be one of {', '.join(VERDICTS)}")
-    if notes is not None and not isinstance(notes, str):
-        raise ValidationError("notes must be a string")
+    if notes is not None:
+        if not isinstance(notes, str):
+            raise ValidationError("notes must be a string")
+        _reject_secret_text(notes, "notes")
     if verdict_at is not None:
         timestamp(verdict_at)
 
@@ -577,11 +613,31 @@ def _aggregate_internal(
 
         ledger_entries = ledger_by_dispatch.get(disp_id, [])
         contract_info = contract_by_dispatch.get(disp_id)
-        cv_entries = [e for e in ledger_entries if e["failure_class"] == "CONTRACT_VIOLATION"]
-        op_entries = [e for e in ledger_entries if e["failure_class"] in ("INFRA", "QUOTA", "TRUNCATION")]
-        qual_entries = [
-            e for e in ledger_entries if e["failure_class"] == "QUALITY" and e["source"] == "manual"
+        # Only in-window ledger events take precedence over a current independent sample.
+        # Older rows remain available to compliance/delivery/resource aggregation below.
+        all_cv_entries = [e for e in ledger_entries if e["failure_class"] == "CONTRACT_VIOLATION"]
+        all_op_entries = [
+            e for e in ledger_entries if e["failure_class"] in ("INFRA", "QUOTA", "TRUNCATION")
         ]
+        all_qual_entries = [
+            e for e in ledger_entries
+            if e["failure_class"] == "QUALITY" and e["source"] == "manual"
+        ]
+        cv_entries = [
+            e for e in all_cv_entries
+            if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
+        ]
+        op_entries = [
+            e for e in all_op_entries
+            if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
+        ]
+        qual_entries = [
+            e for e in all_qual_entries
+            if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
+        ]
+        has_outside_ledger_precedence = bool(
+            all_cv_entries or all_op_entries or all_qual_entries
+        )
 
         # 1a. CONTRACT_VIOLATION -> separate compliance_rate, never deducts quality.
         if cv_entries or (contract_info and contract_info["kind"] == "contract_violation"):
@@ -689,6 +745,10 @@ def _aggregate_internal(
                 )
             else:
                 bucket["excluded"]["unverified"] += 1
+            continue
+
+        if has_outside_ledger_precedence:
+            bucket["excluded"]["outside_window"] += 1
             continue
 
         ev_ts = _parse_ts(row["d_ended_at"] or row["d_created_at"])

@@ -299,7 +299,8 @@ mao evidence stats --task-family mechanical --window-days 60 --json
 mao evidence list --unit writer --limit 20 --json
 ```
 
-- **质量样本规则**：仅统计近 60 天窗口 `[as_of − window_days, as_of]` 内的首次尝试（`attempt = 1` 且 `retry_of IS NULL`），且须经独立核验（`verified` 记成功，`refuted` 记失败）。`TRUNCATION`、`QUOTA`、`INFRA` 绝不扣减质量；`CONTRACT_VIOLATION` 单列至 `compliance`（`compliance_rate`、`violations`、`L`）；`unverified`、`internal-only` 回执与重试均计入 `excluded` 而不入 `(n,s)`。契约证据在读取时校验 SHA-256，验后漂移降级为 `unverified`，已证伪后漂移保留 `previous_refuted`。
+- **质量样本规则**：仅统计近 60 天窗口 `[as_of − window_days, as_of]` 内的首次尝试（`attempt = 1` 且 `retry_of IS NULL`），且须经独立核验（`verified` 记成功，`refuted` 记失败）。`TRUNCATION`、`QUOTA`、`INFRA` 绝不扣减质量；`CONTRACT_VIOLATION` 单列至 `compliance`（`compliance_rate`、`violations`、`L`）；`unverified`、`internal-only` 回执与重试均计入 `excluded` 而不入 `(n,s)`。只有窗口内的运维、`CONTRACT_VIOLATION` 和手工 `QUALITY` 台账行行使上述优先级；窗口外旧行不再遮蔽当前窗口内的独立 verdict、核验回执或契约样本，窗口内手工 `QUALITY` 仍对已验证契约失败关闭。契约证据在读取时校验 SHA-256，验后漂移降级为 `unverified`，已证伪后漂移保留 `previous_refuted`。
+- **跨维度归因一致性**：同一 `dispatch_id` 可记录多个 `dimension`，但 `unit_id`、`effort`、`task_family`、`role`、`mode`、`deadline_seconds` 必须一致；冲突返回结构化 `conflict`（含 `conflicting_fields` 与 `existing_dimension`）。相同维度的幂等重放不变，不同维度可分别记录 verdict 和 notes。
 - **统计下界复用**：所有 `L` 值直接调用 `mao.selector.beta_lower(n, s)` 与 `BASE_GATES`，不另写近似公式（`4/5 → 0.490`、`9/10 → 0.690`、`13/14 → 0.764`）。
 - **交付与耗时 P90**：每派一票（按 `dispatch_id` 去重，含重试），按 `unit × effort × harness × model × mode × task_family × deadline_seconds` 分组。无截断、限时内完成且 `outcome=succeeded` 的回执记交付成功；`p90_seconds` 取已完成回执耗时的最近秩 P90（`sorted[ceil(0.9*k)-1]`），另报 `startup_rate` 与 `truncation_rate` 诊断。
 - **资源与节点信号隔离**：`resource` 汇总池级实时状态与窗口内 `QUOTA`/`TRUNCATION` 计数，`node_health` 汇总节点级 `INFRA` 计数，均与质量完全分离。
@@ -341,7 +342,7 @@ mao shadow report --task-family mechanical --json
 ```
 
 - 支持 `--actual-file <json>`、内联 `--actual-path`/`--actual-role` 或 `--actual-frozen`；`report` 统计总次数、`exact_match` 命中率、`unit_match` 命中率、按 `planned/frozen` 和 `agreed/disagreed` 的结果分布、按角色一致率及完整分歧列表。
-- **安全与升级**：v10 仅追加 `dispatch_evidence`、`shadow_comparisons` 两表及 4 个索引，兼容保留全部 v9 数据并经完整性与外键核查。`evidence record/verdict` 与 `shadow record/outcome` 仅允许协调者调用（检测到 worker 环境变量时拒绝写入）。
+- **安全与升级**：v10 仅追加 `dispatch_evidence`、`shadow_comparisons` 两表及 4 个索引，兼容保留全部 v9 数据并经完整性与外键核查。`evidence record/verdict` 与 `shadow record/outcome` 仅允许协调者调用（检测到 worker 环境变量时拒绝写入）。证据 notes、shadow `override_reason` 和 outcome notes 在持久化前拒绝明显的凭据赋值、Bearer token 与私钥标记；正常讨论 token 使用或 authorization 流程的非敏感文字不受影响。
 
 ## 10. 分歧裁决表
 

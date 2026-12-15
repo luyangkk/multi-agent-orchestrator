@@ -14,7 +14,16 @@ from mao.db import MaoStore
 from mao.errors import ConflictError, NotFoundError, ValidationError
 from mao.evidence import _in_range, _parse_ts, _resolve_window
 from mao.models import utc_now_iso, validate_safe_id
-from mao.routing_data import DIRECT, PATCH, _reject_secrets, fields, identifier, integer, require
+from mao.routing_data import (
+    DIRECT,
+    PATCH,
+    _reject_secret_text,
+    _reject_secrets,
+    fields,
+    identifier,
+    integer,
+    require,
+)
 from mao.selector import BASE_GATES, ROLES
 
 
@@ -205,8 +214,10 @@ def record_comparison(
         require(risk in tuple(BASE_GATES), "risk must be low, normal or high")
     if not isinstance(override_reason, str):
         raise ValidationError("override_reason must be a string")
+    _reject_secret_text(override_reason, "override_reason")
     if not isinstance(outcome_notes, str):
         raise ValidationError("outcome_notes must be a string")
+    _reject_secret_text(outcome_notes, "outcome_notes")
     if outcome is not None:
         require(outcome in SHADOW_OUTCOMES, f"outcome must be one of {', '.join(SHADOW_OUTCOMES)}")
     elif outcome_notes:
@@ -291,6 +302,7 @@ def record_outcome(
     require(outcome in SHADOW_OUTCOMES, f"outcome must be one of {', '.join(SHADOW_OUTCOMES)}")
     if not isinstance(notes, str):
         raise ValidationError("notes must be a string")
+    _reject_secret_text(notes, "notes")
 
     with store._connect(write=True) as conn:
         row = conn.execute(

@@ -12,9 +12,9 @@ import sys
 import time
 from unittest import mock
 
-from mao import evidence as evidence_mod, registry
+from mao import evidence as evidence_mod, registry, routing_data
 from mao.db import MaoStore, _SCHEMA_STATEMENTS
-from mao.errors import ConflictError, MaoError
+from mao.errors import ConflictError, MaoError, ValidationError
 from mao.models import SCHEMA_VERSION
 from mao.selector import beta_lower, plan
 from tests.test_general_routing import RoutingTest
@@ -290,6 +290,111 @@ class EvidenceStatsTest(_EvidenceBase):
         self.assertEqual((out_win["n"], out_win["s"]), (0, 0))
         self.assertEqual(out_win["excluded"]["outside_window"], 1)
 
+    def test_old_operational_and_cv_ledger_rows_do_not_hide_current_samples(self):
+        as_of = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        old_ts = _iso(as_of - timedelta(days=61))
+        cases = [
+            ("old_infra_verdict", "INFRA", "verdict"),
+            ("old_quota_verdict", "QUOTA", "verdict"),
+            ("old_truncation_verdict", "TRUNCATION", "verdict"),
+            ("old_cv_verdict", "CONTRACT_VIOLATION", "verdict"),
+            ("old_infra_receipt", "INFRA", "receipt"),
+            ("old_cv_receipt", "CONTRACT_VIOLATION", "receipt"),
+        ]
+        for name, failure_class, sample_kind in cases:
+            with self.subTest(failure_class=failure_class, sample_kind=sample_kind):
+                tid = self._new_task(name)
+                did = self._new_dispatch(tid, name)
+                self.store.record_failure(
+                    failure_class, f"synthetic {failure_class} ledger entry", dispatch_id=did
+                )
+                with closing(sqlite3.connect(self.store.db_path)) as conn:
+                    conn.execute(
+                        "UPDATE failure_ledger SET created_at = ? WHERE dispatch_id = ?",
+                        (old_ts, did),
+                    )
+                    conn.commit()
+
+                if sample_kind == "receipt":
+                    self.store.record_receipt(did, "succeeded", "synthetic verified receipt")
+                    self.store.verify_receipt(did, status="verified", notes="synthetic independent check")
+                record_args = [
+                    "evidence", "record", "--dispatch", did, "--unit", "writer",
+                    "--task-family", name, "--role", "author", "--dimension", EXECUTE,
+                ]
+                if sample_kind == "verdict":
+                    record_args.extend([
+                        "--verdict", "verified", "--verdict-source", "independent_review",
+                        "--verdict-at", _iso(as_of - timedelta(hours=1)),
+                    ])
+                self.cli(*record_args)
+                q, = self.cli(
+                    "evidence", "stats", "--task-family", name, "--as-of", _iso(as_of)
+                )["quality"]
+                self.assertEqual((q["n"], q["s"]), (1, 1))
+                self.assertEqual(q["excluded"]["outside_window"], 0)
+
+    def test_in_window_operational_and_cv_ledger_rows_still_exclude_quality(self):
+        as_of = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        recent_ts = _iso(as_of - timedelta(days=1))
+        expected_exclusion = {
+            "INFRA": "infra",
+            "QUOTA": "quota",
+            "TRUNCATION": "truncation",
+            "CONTRACT_VIOLATION": "contract_violation",
+        }
+        for failure_class, excluded_key in expected_exclusion.items():
+            name = f"recent_{failure_class.lower()}"
+            with self.subTest(failure_class=failure_class):
+                tid = self._new_task(name)
+                did = self._new_dispatch(tid, name)
+                self.store.record_failure(
+                    failure_class, f"synthetic {failure_class} ledger entry", dispatch_id=did
+                )
+                with closing(sqlite3.connect(self.store.db_path)) as conn:
+                    conn.execute(
+                        "UPDATE failure_ledger SET created_at = ? WHERE dispatch_id = ?",
+                        (recent_ts, did),
+                    )
+                    conn.commit()
+                self.cli(
+                    "evidence", "record", "--dispatch", did, "--unit", "writer",
+                    "--task-family", name, "--role", "author", "--dimension", EXECUTE,
+                    "--verdict", "verified", "--verdict-source", "independent_review",
+                    "--verdict-at", _iso(as_of - timedelta(hours=1)),
+                )
+                q, = self.cli(
+                    "evidence", "stats", "--task-family", name, "--as-of", _iso(as_of)
+                )["quality"]
+                self.assertEqual((q["n"], q["s"]), (0, 0))
+                self.assertEqual(q["excluded"][excluded_key], 1)
+
+    def test_manual_quality_window_with_verified_contract(self):
+        as_of = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        for name, ledger_age, expected_n, expected_s in (
+            ("old_quality_contract", timedelta(days=61), 1, 1),
+            ("recent_quality_contract", timedelta(days=1), 1, 0),
+        ):
+            with self.subTest(name=name):
+                tid = self._new_task(name)
+                did = self._new_dispatch(tid, name)
+                self._contract_verify(tid, did, pass_check=True)
+                self.store.record_failure("QUALITY", "synthetic manual quality disproof", dispatch_id=did)
+                with closing(sqlite3.connect(self.store.db_path)) as conn:
+                    conn.execute(
+                        "UPDATE failure_ledger SET created_at = ? WHERE dispatch_id = ?",
+                        (_iso(as_of - ledger_age), did),
+                    )
+                    conn.commit()
+                self.cli(
+                    "evidence", "record", "--dispatch", did, "--unit", "writer",
+                    "--task-family", name, "--role", "author", "--dimension", EXECUTE,
+                )
+                q, = self.cli(
+                    "evidence", "stats", "--task-family", name, "--as-of", _iso(as_of)
+                )["quality"]
+                self.assertEqual((q["n"], q["s"]), (expected_n, expected_s))
+
     def test_beta_lower_recomputation_known_values_and_roles(self):
         as_of = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
         # Verify 4/5 -> 0.490 (ordinary fail), 9/10 -> 0.690 (high fail), 13/14 -> 0.764 (high pass)
@@ -421,6 +526,145 @@ class EvidenceStatsTest(_EvidenceBase):
         )
         listed = self.cli("evidence", "list", "--dispatch", did)["attributions"]
         self.assertEqual(len(listed), 1)
+
+    def test_cross_dimension_attribution_conflicts_and_replay(self):
+        self._import_two_unit_site()
+        field_args = {
+            "unit_id": ("--unit", "writer", "other"),
+            "effort": ("--effort", "default", "high"),
+            "task_family": ("--task-family", "mechanical", "other_family"),
+            "role": ("--role", "author", "lead_reviewer"),
+            "mode": ("--mode", "default", "patch"),
+            "deadline_seconds": ("--deadline-seconds", "120", "300"),
+        }
+        for field, (flag, original, changed) in field_args.items():
+            name = f"attr_{field}"
+            with self.subTest(field=field):
+                tid = self._new_task(name)
+                did = self._new_dispatch(tid, name)
+                common = {
+                    "--unit": "writer",
+                    "--effort": "default",
+                    "--task-family": "mechanical",
+                    "--role": "author",
+                    "--mode": "default",
+                    "--deadline-seconds": "120",
+                }
+                common[flag] = original
+                record_args = ["evidence", "record", "--dispatch", did]
+                for key, value in common.items():
+                    record_args.extend([key, value])
+                record_args.extend(["--dimension", EXECUTE])
+                self.cli(*record_args)
+
+                conflicting_args = ["evidence", "record", "--dispatch", did]
+                for key, value in common.items():
+                    conflicting_args.extend([key, changed if key == flag else value])
+                conflicting_args.extend(["--dimension", "clean_pass"])
+                err = self.cli(*conflicting_args, code=5)
+                self.assertEqual(err["code"], "conflict")
+                self.assertEqual(err["details"]["reason"], "cross_dimension_attribution_mismatch")
+                self.assertEqual(err["details"]["conflicting_fields"], [field])
+                self.assertEqual(err["details"]["existing_dimension"], EXECUTE)
+                listed = self.cli("evidence", "list", "--dispatch", did)["attributions"]
+                self.assertEqual([row["dimension"] for row in listed], [EXECUTE])
+
+        tid = self._new_task("attr_allowed")
+        did = self._new_dispatch(tid, "attr_allowed")
+        shared_args = [
+            "evidence", "record", "--dispatch", did, "--unit", "writer",
+            "--effort", "default", "--task-family", "mechanical", "--role", "author",
+            "--mode", "default", "--deadline-seconds", "120",
+        ]
+        first = self.cli(*shared_args, "--dimension", EXECUTE)
+        second = self.cli(*shared_args, "--dimension", "clean_pass", "--notes", "independent dimension")
+        self.assertFalse(second["replayed"])
+        self.assertEqual(second["dimension"], "clean_pass")
+        replay = self.cli(*shared_args, "--dimension", EXECUTE)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["attribution_id"], first["attribution_id"])
+
+    def test_evidence_notes_secret_hardening_and_benign_security_prose(self):
+        tid = self._new_task("secret_notes")
+        did = self._new_dispatch(tid, "secret_notes")
+        rejected_notes = [
+            "api_key = synthetic-example-value",
+            "used Bearer synthetic-example-token for the synthetic check",
+            "-----BEGIN PRIVATE KEY-----",
+        ]
+        for notes in rejected_notes:
+            with self.subTest(notes=notes):
+                err = self.cli(
+                    "evidence", "record", "--dispatch", did, "--unit", "writer",
+                    "--task-family", "security_notes", "--role", "author", "--dimension", EXECUTE,
+                    "--notes", notes, code=2,
+                )
+                self.assertEqual(err["code"], "validation_error")
+                self.assertNotIn("synthetic-example-value", err["message"])
+        self.assertEqual(self.cli("evidence", "list", "--dispatch", did)["attributions"], [])
+
+        clean_notes = "Reviewed token handling and authorization scope; no credential material."
+        rec = self.cli(
+            "evidence", "record", "--dispatch", did, "--unit", "writer",
+            "--task-family", "security_notes", "--role", "author", "--dimension", EXECUTE,
+            "--notes", clean_notes,
+        )
+        self.assertEqual(rec["notes"], clean_notes)
+
+        bad_verdict_notes = "password: synthetic-example-password"
+        self.cli(
+            "evidence", "verdict", "--dispatch", did, "--dimension", EXECUTE,
+            "--verdict", "verified", "--notes", bad_verdict_notes, code=2,
+        )
+        listed = self.cli("evidence", "list", "--dispatch", did)["attributions"]
+        self.assertIsNone(listed[0]["verdict"])
+        verified = self.cli(
+            "evidence", "verdict", "--dispatch", did, "--dimension", EXECUTE,
+            "--verdict", "verified", "--notes", "authorization: verified; token rotation reviewed",
+        )
+        self.assertEqual(verified["verdict"], "verified")
+
+    def test_bearer_prose_allowlist_and_credential_detection(self):
+        benign_words = (
+            "auth", "authentication", "header", "scheme", "flow", "prefix",
+            "credentials", "redacted", "none", "placeholder", "token", "tokens",
+        )
+        for word in benign_words:
+            with self.subTest(word=word):
+                routing_data._reject_secret_text(
+                    f"Reviewed Bearer {word} handling in the security flow", "notes"
+                )
+
+        rejected_notes = (
+            "Bearer opaque-example-credential",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c2lnbmF0dXJl",
+            "Bearer synthetic-example-token",
+        )
+        for notes in rejected_notes:
+            with self.subTest(notes=notes):
+                with self.assertRaises(ValidationError):
+                    routing_data._reject_secret_text(notes, "notes")
+
+    def test_assignment_allowlist_requires_complete_standalone_value(self):
+        allowed_values = (
+            "none", "null", "redacted", "removed", "placeholder", "allowed",
+            "denied", "granted", "required", "optional", "verified", "valid",
+            "invalid", "ok", "okay",
+        )
+        for value in allowed_values:
+            with self.subTest(value=value):
+                routing_data._reject_secret_text(f"token={value}", "notes")
+
+        rejected_notes = (
+            "token=ok-synthetic",
+            "api_key=valid.synthetic",
+            "password=none-synthetic",
+            "Bearer token-synthetic",
+        )
+        for notes in rejected_notes:
+            with self.subTest(notes=notes):
+                with self.assertRaises(ValidationError):
+                    routing_data._reject_secret_text(notes, "notes")
 
     def test_documented_multi_dimension_review_verdict_workflow(self):
         self._import_two_unit_site()
@@ -874,6 +1118,47 @@ class ShadowComparisonTest(_EvidenceBase):
         secret_plan = dict(frozen, api_key="secret-value")
         self.cli("shadow", "record", "--plan-file", self._file(secret_plan, "sec.json"), "--actual-frozen", code=2)
 
+    def test_free_form_shadow_notes_secret_hardening(self):
+        _, frozen = self._sample_plans()
+        frozen_file = self._file(frozen, "frozen-secret-notes.json")
+        rejected = [
+            ("cmp-secret-override", ["--override-reason", "token=synthetic-example-token"]),
+            ("cmp-secret-outcome", [
+                "--outcome", "verified", "--outcome-notes", "-----BEGIN RSA PRIVATE KEY-----",
+            ]),
+        ]
+        for comparison_id, extra_args in rejected:
+            with self.subTest(comparison_id=comparison_id):
+                self.cli(
+                    "shadow", "record", "--id", comparison_id, "--plan-file", frozen_file,
+                    "--actual-frozen", "--task-family", "build", *extra_args, code=2,
+                )
+                self.cli("shadow", "show", comparison_id, code=3)
+
+        clean = self.cli(
+            "shadow", "record", "--id", "cmp-clean-notes", "--plan-file", frozen_file,
+            "--actual-frozen", "--task-family", "build",
+            "--override-reason", "reviewed token handling and authorization scope",
+            "--outcome", "cancelled", "--outcome-notes", "authorization and token rotation checked",
+        )
+        self.assertEqual(clean["override_reason"], "reviewed token handling and authorization scope")
+
+        self.cli(
+            "shadow", "record", "--id", "cmp-pending-notes", "--plan-file", frozen_file,
+            "--actual-frozen", "--task-family", "build",
+        )
+        self.cli(
+            "shadow", "outcome", "cmp-pending-notes", "--outcome", "refuted",
+            "--notes", "Bearer synthetic-example-outcome-token", code=2,
+        )
+        pending = self.cli("shadow", "show", "cmp-pending-notes")
+        self.assertIsNone(pending["outcome"])
+        updated = self.cli(
+            "shadow", "outcome", "cmp-pending-notes", "--outcome", "refuted",
+            "--notes", "reviewed authorization evidence and token handling",
+        )
+        self.assertEqual(updated["outcome_notes"], "reviewed authorization evidence and token handling")
+
 
 class EvidenceMigrationTest(RoutingTest):
     def setUp(self):
@@ -916,6 +1201,84 @@ class EvidenceMigrationTest(RoutingTest):
                     self.assertEqual(conn.execute(f"SELECT * FROM {table}").fetchall(), rows)
             self.assertTrue(MaoStore.inspect_upgrade_conflicts(self.copy)["already_current"])
             self.assertEqual(upgraded.get_pool("shared")["active_units"], 1)
+
+    def test_v10_ddl_completeness_rejects_and_allows_table_repair(self):
+        repairer = MaoStore(self.copy)
+        create_sql = {
+            table: next(
+                sql for sql in _SCHEMA_STATEMENTS
+                if sql.lstrip().startswith(f"CREATE TABLE IF NOT EXISTS {table} ")
+            )
+            for table in ("dispatch_evidence", "shadow_comparisons")
+        }
+        verdict_clause = (
+            "verdict TEXT CHECK(verdict IS NULL OR verdict IN "
+            "('verified','refuted','unverified')),"
+        )
+        outcome_clause = (
+            "outcome TEXT CHECK(outcome IS NULL OR outcome IN "
+            "('verified','refuted','unverified','cancelled')),"
+        )
+        exact_clause = "exact_match INTEGER NOT NULL CHECK(exact_match IN (0, 1)),"
+        cases = [
+            (
+                "dispatch_evidence",
+                create_sql["dispatch_evidence"]
+                .replace(verdict_clause, "verdict TEXT,")
+                .replace("UNIQUE(dispatch_id, dimension)", "UNIQUE(dispatch_id)"),
+                ("CHECK(verdict IS NULL OR verdict IN", "UNIQUE(dispatch_id, dimension)"),
+            ),
+            (
+                "shadow_comparisons",
+                create_sql["shadow_comparisons"]
+                .replace(outcome_clause, "outcome TEXT,")
+                .replace(exact_clause, "exact_match INTEGER NOT NULL,"),
+                ("CHECK(outcome IS NULL OR outcome IN", "CHECK(exact_match IN (0, 1))"),
+            ),
+        ]
+        for table, incomplete_ddl, expected_tokens in cases:
+            with self.subTest(table=table):
+                case_dir = self.root / f"ddl-gap-{table}"
+                case_dir.mkdir()
+                case_db = case_dir / "state.db"
+                with closing(sqlite3.connect(self.db)) as src, closing(sqlite3.connect(case_db)) as dst:
+                    src.backup(dst)
+                with closing(sqlite3.connect(case_db)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    repairer._rebuild_table_preserving_columns(conn, table, incomplete_ddl)
+                    for statement in _SCHEMA_STATEMENTS:
+                        if statement.lstrip().startswith("CREATE INDEX"):
+                            conn.execute(statement)
+                    conn.commit()
+
+                info = MaoStore.inspect_upgrade_conflicts(case_dir)
+                self.assertFalse(info["schema_complete"])
+                self.assertFalse(info["already_current"])
+                self.assertTrue(
+                    set(expected_tokens).issubset(set(info["missing_constraints"][table])),
+                    info["missing_constraints"],
+                )
+                with self.assertRaises(MaoError) as raised:
+                    MaoStore(case_dir)
+                self.assertTrue(
+                    set(expected_tokens).issubset(
+                        set(raised.exception.details["missing_constraints"][table])
+                    )
+                )
+
+                with closing(sqlite3.connect(case_db)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    repairer._rebuild_table_preserving_columns(conn, table, create_sql[table])
+                    for statement in _SCHEMA_STATEMENTS:
+                        if statement.lstrip().startswith("CREATE INDEX"):
+                            conn.execute(statement)
+                    conn.commit()
+                MaoStore(case_dir)
+                repaired = MaoStore.inspect_upgrade_conflicts(case_dir)
+                self.assertTrue(repaired["schema_complete"])
+                self.assertTrue(repaired["already_current"])
 
     def test_v10_incomplete_migration_rolls_back_and_recover_upgrade_succeeds(self):
         partial = tuple(sql for sql in _SCHEMA_STATEMENTS if "idx_shadow_comparisons_task" not in sql)

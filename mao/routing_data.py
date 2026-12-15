@@ -28,6 +28,22 @@ _SECRET = re.compile(
     r"secret|password|passwd|token|credential|api[_-]?key|private[_-]?key|cookie|authorization|bearer",
     re.I,
 )
+_SECRET_TEXT_ASSIGNMENT = re.compile(
+    r"\b(?:secret|password|passwd|token|credential|api[_-]?key|private[_-]?key|cookie|authorization)\b"
+    r"\s*[:=]\s*['\"]?"
+    r"(?!(?:none|null|redacted|removed|placeholder|allowed|denied|granted|required|optional|"
+    r"verified|valid|invalid|ok|okay)(?![^\s,;'\"]))"
+    r"[^\s,;'\"]+",
+    re.I,
+)
+_BEARER_TOKEN = re.compile(
+    r"\bbearer\s+"
+    r"(?!(?:authentication|auth|header|scheme|flow|prefix|credentials|redacted|none|"
+    r"placeholder|tokens?)(?![A-Za-z0-9._~+/=-]))"
+    r"[A-Za-z0-9._~+/=-]+",
+    re.I,
+)
+_PRIVATE_KEY_MARKER = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", re.I)
 _VERSION = re.compile(
     r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}"
     r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
@@ -104,6 +120,16 @@ def _reject_secrets(value: Any) -> None:
     elif isinstance(value, list):
         for item in value:
             _reject_secrets(item)
+
+
+def _reject_secret_text(value: str, field_name: str) -> None:
+    """Reject obvious credential material in free-form text without banning security vocabulary."""
+    require(
+        _SECRET_TEXT_ASSIGNMENT.search(value) is None
+        and _BEARER_TOKEN.search(value) is None
+        and _PRIVATE_KEY_MARKER.search(value) is None,
+        f"{field_name} must not contain credential assignments, bearer tokens, or private-key markers",
+    )
 
 
 def validate_entity(kind: str, item: dict) -> None:

@@ -85,8 +85,14 @@ The coordinator makes these routing decisions.
    requires its own `mao evidence record`, either with inline `--verdict` or
    followed by `mao evidence verdict`); delivery counts every settled
    dispatch's on-time complete receipt rate and P90 duration; pool and node
-   resource signals stay separate. Never borrow evidence across effort tiers or
-   silently merge incompatible quality strata or delivery availability groups.
+   resource signals stay separate. Multiple dimensions for one dispatch must
+   repeat the same `unit_id`, `effort`, `task_family`, `role`, `mode`, and
+   `deadline_seconds`; conflicting metadata is rejected, while identical
+   metadata and idempotent replay remain allowed. Only in-window ledger rows
+   take quality precedence, so old operational/CV/manual-quality entries do not
+   hide a current independent sample; in-window fail-closed rules are unchanged.
+   Never borrow evidence across effort tiers or silently merge incompatible
+   quality strata or delivery availability groups.
 
    ```bash
    mao evidence record --dispatch "$DISPATCH_ID" --unit writer \
@@ -122,6 +128,11 @@ The coordinator makes these routing decisions.
    mao shadow outcome "$COMPARISON_ID" --outcome verified --json
    mao shadow report --task-family mechanical --json
    ```
+
+   Evidence notes, `--override-reason`, and outcome notes must be sanitized:
+   obvious credential assignments, bearer tokens, and private-key markers are
+   rejected before persistence. Ordinary prose about token handling or
+   authorization is fine; do not paste secrets into any free-form field.
 
 5. Check `status` even on exit 0. Read `PICK` for the whole assignment,
    `NEXT` for up to three other complete plans and `SKIP` for rejected
