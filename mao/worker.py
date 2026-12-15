@@ -379,11 +379,15 @@ class WorkerManager:
                 open_gates=open_gates,
                 prompt_prefix=prompt_prefix,
             )
-            eff_log = (
-                canonicalize_local_path(log_file, "log_file")
-                if log_file is not None and log_file.strip()
-                else str(Path(effective_task_dir) / f"{real_disp_id}.log")
-            )
+            if log_file is not None and log_file.strip():
+                eff_log = canonicalize_local_path(log_file, "log_file")
+            elif host == "local":
+                eff_log = str(Path(effective_task_dir) / f"{real_disp_id}.log")
+            else:
+                eff_log = canonicalize_local_path(
+                    str(Path(self.store.state_dir) / "logs" / f"{real_disp_id}.log"),
+                    "log_file",
+                )
             spec_holder.append(rendered)
             log_file_holder.append(eff_log)
             return {
@@ -454,6 +458,9 @@ class WorkerManager:
         spec_written = False
         try:
             ensure_private_dir(specs_dir, reject_symlink=True)
+            managed_logs_dir = Path(canonicalize_local_path(str(self.store.state_dir), "state_dir")) / "logs"
+            if Path(effective_log_file).parent == managed_logs_dir:
+                ensure_private_dir(managed_logs_dir, reject_symlink=True)
             spec_fd = open_regular_nofollow(
                 spec_path,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL,
@@ -899,7 +906,10 @@ class WorkerManager:
             ):
                 disp = self.store.get_dispatch(dispatch_id)
                 receipt_file = (
-                    str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
+                    str(
+                        Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
+                        / f"{dispatch_id}.receipt.json"
+                    )
                     if is_local
                     else None
                 )
@@ -927,7 +937,10 @@ class WorkerManager:
             now = utc_now_iso()
             disp = self.store.get_dispatch(dispatch_id)
             receipt_file = (
-                str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
+                str(
+                    Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
+                    / f"{dispatch_id}.receipt.json"
+                )
                 if is_local
                 else None
             )

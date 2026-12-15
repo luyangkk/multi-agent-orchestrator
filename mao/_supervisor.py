@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from mao.db import MaoStore
-from mao.errors import ConflictError, MaoError, ValidationError
+from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
     DEFAULT_CIRCUIT_BREAK_FAILURES,
@@ -25,6 +25,8 @@ from mao.models import (
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
     _is_proc_stat_dead,
+    canonicalize_local_path,
+    ensure_private_dir,
     is_pid_alive,
     open_regular_nofollow,
     read_bounded_utf8_fd,
@@ -704,7 +706,10 @@ def reconcile_stranded_worker(
                 )
         else:
             receipt_file = (
-                str(Path(disp["task_dir"]) / f"{dispatch_id}.receipt.json")
+                str(
+                    Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
+                    / f"{dispatch_id}.receipt.json"
+                )
                 if worker["host"] == "local"
                 else None
             )
@@ -784,7 +789,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     timeout_sec = int(raw_spec["timeout_sec"])
 
     log_path = Path(log_file)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
 
     merged_env = os.environ.copy()
     merged_env.update(spec_env)
@@ -817,15 +821,21 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             reconcile_stranded_worker(store, worker_id)
         return 0
 
+    managed_logs_dir = Path(canonicalize_local_path(str(state_dir), "state_dir")) / "logs"
     try:
+        if log_path.parent == managed_logs_dir:
+            ensure_private_dir(log_path.parent, reject_symlink=True)
+        else:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
         log_fd = open_regular_nofollow(
             log_path,
             os.O_WRONLY | os.O_CREAT | os.O_APPEND,
             0o600,
             harden_mode=0o600,
         )
-    except OSError as exc:
+    except (OSError, SafetyError) as exc:
         now = utc_now_iso()
+        err_no = getattr(exc, "errno", None)
 
         def _log_open_fail_msg(
             _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
@@ -850,7 +860,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     "worker_id": worker_id,
                     "dispatch_id": dispatch_id,
                     "error": str(exc),
-                    "errno": exc.errno,
+                    "errno": err_no,
                     "log_file": log_file,
                     "failure_count": disp_after["failure_count"],
                     "circuit_broken": disp_after["status"] == "circuit_broken",

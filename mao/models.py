@@ -185,6 +185,20 @@ def canonicalize_local_path(path_value: str, field_name: str = "path") -> str:
     return os.path.abspath(os.path.expanduser(path_value.strip()))
 
 
+def normalize_task_path(
+    path_value: str, field_name: str = "path", *, remote: bool = False
+) -> str:
+    """Normalize a task path without prematurely expanding '~' for potential remote hosts."""
+    if not isinstance(path_value, str) or not path_value.strip():
+        raise ValidationError(f"{field_name} must be a non-empty string")
+    if "\x00" in path_value:
+        raise ValidationError(f"{field_name} must not contain NUL bytes")
+    cleaned = path_value.strip()
+    if remote or cleaned.startswith("~"):
+        return cleaned
+    return os.path.abspath(cleaned)
+
+
 def harden_private_dir(dir_path: Path, *, reject_symlink: bool = False) -> None:
     """Enforce POSIX 0o700 permissions on a mao-managed directory and reject unsafe foreign-owned dirs."""
     if os.name == "nt":

@@ -7,7 +7,7 @@ import hashlib
 import heapq
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import sqlite3
@@ -47,6 +47,7 @@ from mao.models import (
     ensure_private_dir,
     harden_private_dir,
     is_pid_alive,
+    normalize_task_path,
     utc_now_iso,
     utc_today_str,
     validate_safe_id,
@@ -1507,19 +1508,23 @@ class MaoStore:
         result_file: str | None = None,
         depends_on: list[str] | None = None,
         task_id: str | None = None,
+        remote: bool = False,
     ) -> dict[str, Any]:
         slug_clean = validate_safe_id(slug, "slug")
-        brief_clean = canonicalize_local_path(
-            _require_non_empty_str(brief_path, "brief_path"), "brief_path"
+        brief_clean = normalize_task_path(
+            _require_non_empty_str(brief_path, "brief_path"), "brief_path", remote=remote
         )
         title_clean = slug_clean if title is None else _require_non_empty_str(title, "title")
-        resolved_task_dir = (
-            str(Path(brief_clean).parent)
-            if task_dir is None or not str(task_dir).strip()
-            else canonicalize_local_path(str(task_dir), "task_dir")
-        )
+        if task_dir is None or not str(task_dir).strip():
+            resolved_task_dir = (
+                str(PurePosixPath(brief_clean).parent)
+                if remote or brief_clean.startswith("~")
+                else str(Path(brief_clean).parent)
+            )
+        else:
+            resolved_task_dir = normalize_task_path(str(task_dir), "task_dir", remote=remote)
         resolved_result_file = (
-            canonicalize_local_path(str(result_file), "result_file")
+            normalize_task_path(str(result_file), "result_file", remote=remote)
             if result_file is not None and str(result_file).strip()
             else (None if result_file is None else str(result_file))
         )

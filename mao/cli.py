@@ -32,6 +32,7 @@ from mao.models import (
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
     canonicalize_local_path,
+    normalize_task_path,
     open_regular_nofollow,
     read_bounded_utf8_fd,
 )
@@ -352,6 +353,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Upstream task ID(s) required before this task becomes ready (repeatable or comma-separated).",
     )
     p_task_create.add_argument("--id", dest="task_id", default=None, help="Explicit task ID.")
+    p_task_create.add_argument(
+        "--remote",
+        action="store_true",
+        default=False,
+        help="Treat --brief, --task-dir, and --result-file as remote host paths without local cwd/tilde canonicalization.",
+    )
 
     p_task_dep = task_sub.add_parser("add-dep", parents=[common], help="Add a DAG dependency between tasks.")
     p_task_dep.add_argument("task_id", help="Downstream task ID.")
@@ -843,17 +850,17 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
         if action == "create":
             deps = _parse_csv_list(args.depends_on)
             norm_brief = (
-                canonicalize_local_path(args.brief, "brief_path")
+                normalize_task_path(args.brief, "brief_path", remote=args.remote)
                 if args.brief and args.brief.strip()
                 else args.brief
             )
             norm_task_dir = (
-                canonicalize_local_path(args.task_dir, "task_dir")
+                normalize_task_path(args.task_dir, "task_dir", remote=args.remote)
                 if args.task_dir is not None and args.task_dir.strip()
                 else args.task_dir
             )
             norm_result_file = (
-                canonicalize_local_path(args.result_file, "result_file")
+                normalize_task_path(args.result_file, "result_file", remote=args.remote)
                 if args.result_file is not None and args.result_file.strip()
                 else args.result_file
             )
@@ -880,6 +887,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     result_file=norm_result_file,
                     depends_on=deps,
                     task_id=args.task_id,
+                    remote=args.remote,
                 ),
             )
             out_task = dict(task, replayed=True) if replayed else task

@@ -426,5 +426,302 @@ class TestP004MalformedReceiptIsolation(unittest.TestCase):
         self.assertIn("receipt auto-ingest failed before hard timeout", log_text)
 
 
+class TestA01CrossOsSshPaths(unittest.TestCase):
+    """A-01: Cross-OS SSH default log path, clean mkdir error settlement, and remote '~' preservation."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="mao-test-a01-")
+        self.tmp_dir = Path(self._tmp.name)
+        self.state_dir = self.tmp_dir / "state"
+        self.store = MaoStore(self.state_dir)
+        self.wm = WorkerManager(self.store)
+
+    def tearDown(self) -> None:
+        for sup_proc in list(self.wm._spawned_supervisors.values()):
+            if sup_proc.poll() is None:
+                try:
+                    terminate_process_group(
+                        sup_proc.pid, os.getpgid(sup_proc.pid), grace_sec=1.0, proc=sup_proc
+                    )
+                except OSError:
+                    pass
+        self.wm._reap_finished_supervisors()
+        self._tmp.cleanup()
+
+    def test_a01_cross_os_ssh_default_log_uses_private_state_logs_dir(self) -> None:
+        fake_bin = self.tmp_dir / "fake-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        ssh_invoked_marker = self.tmp_dir / "ssh_was_invoked"
+        fake_ssh = fake_bin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(ssh_invoked_marker)!r}).write_text(' '.join(sys.argv), encoding='utf-8')\n"
+            "print('remote-ssh-hello')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
+        ssh_env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+        rc_run, out_run, err_run = _run_cli(
+            "run", "create", "--name", "a01-cross-os", state_dir=self.state_dir
+        )
+        self.assertEqual(rc_run, 0, err_run)
+        run_id = json.loads(out_run)["run_id"]
+
+        # Use a cross-OS remote path that cannot be mkdir'd locally (parent is a regular file on any OS)
+        local_blocker = self.tmp_dir / "cannot_be_dir"
+        local_blocker.write_text("file\n", encoding="utf-8")
+        remote_task_dir = f"{local_blocker}/remote-task-1"
+        remote_brief = f"{remote_task_dir}/TASK.md"
+
+        rc_task, out_task, err_task = _run_cli(
+            "task",
+            "create",
+            "--run",
+            run_id,
+            "--slug",
+            "remote-task-1",
+            "--brief",
+            remote_brief,
+            "--task-dir",
+            remote_task_dir,
+            state_dir=self.state_dir,
+        )
+        self.assertEqual(rc_task, 0, err_task)
+        task = json.loads(out_task)
+
+        # Launch over SSH WITHOUT --log-file
+        rc_start, out_start, err_start = _run_cli(
+            "worker",
+            "start",
+            "--task",
+            task["task_id"],
+            "--agent",
+            "generic",
+            "--host",
+            "ubuntu-box",
+            "--wait",
+            "--",
+            "/bin/true",
+            state_dir=self.state_dir,
+            extra_env=ssh_env,
+        )
+        self.assertEqual(rc_start, 0, err_start)
+        started = json.loads(out_start)
+        worker = started["worker"]
+        disp = started["dispatch"]
+
+        self.assertTrue(ssh_invoked_marker.is_file(), "SSH binary must be invoked on default remote launch")
+        self.assertEqual(worker["status"], "exited")
+        self.assertEqual(worker["exit_code"], 0)
+        self.assertEqual(worker["termination_reason"], "normal_exit")
+
+        expected_logs_dir = self.state_dir.resolve() / "logs"
+        expected_log_path = expected_logs_dir / f"{disp['dispatch_id']}.log"
+        self.assertEqual(Path(worker["log_file"]).resolve(), expected_log_path)
+        self.assertTrue(expected_logs_dir.is_dir())
+        self.assertTrue(expected_log_path.is_file())
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(expected_logs_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(expected_log_path.stat().st_mode), 0o600)
+
+        # `mao worker read` reads the SSH output from the local managed log file
+        rc_read, out_read, err_read = _run_cli(
+            "worker", "read", worker["worker_id"], state_dir=self.state_dir
+        )
+        self.assertEqual(rc_read, 0, err_read)
+        self.assertIn("remote-ssh-hello", json.loads(out_read)["log_tail"])
+
+    def test_a01_supervisor_mkdir_failure_settles_cleanly_with_os_error(self) -> None:
+        run = self.store.create_run("a01-mkdir", "mkdir error settlement")
+        task_dir = self.tmp_dir / "tasks" / "mkdir-fail"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        brief = task_dir / "TASK.md"
+        brief.write_text("# Brief\n", encoding="utf-8")
+        task = self.store.create_task(run["run_id"], "mkdir-fail", str(brief), task_dir=str(task_dir))
+
+        # Regular file used as parent dir guarantees OSError on mkdir across macOS and Linux
+        file_blocker = self.tmp_dir / "file-not-dir"
+        file_blocker.write_text("blocker\n", encoding="utf-8")
+        impossible_log = str(file_blocker / "nested" / "worker.log")
+
+        res = self.wm.start_worker(
+            task["task_id"],
+            adapter="generic",
+            log_file=impossible_log,
+            command_template=[sys.executable, "-c", "print('never')"],
+            timeout_sec=10,
+            wait=True,
+        )
+        self.assertTrue(res["settled"])
+        self.assertEqual(res["worker"]["status"], "exited")
+        self.assertEqual(res["worker"]["termination_reason"], "spawn_failed")
+        self.assertEqual(res["worker"]["exit_code"], 126)
+        self.assertEqual(res["dispatch"]["status"], "failed")
+        last_failure = res["dispatch"]["last_failure"] or ""
+        self.assertIn("Refused unsafe or unopenable log file", last_failure)
+        self.assertIn(impossible_log, last_failure)
+        self.assertNotIn("Supervisor exited with code 1", last_failure)
+
+        escs = self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+        self.assertTrue(
+            any(
+                m["subject"] == "Worker failed to start"
+                and m["payload"].get("errno") is not None
+                and impossible_log in m["body"]
+                for m in escs
+            ),
+            f"Expected clean spawn_failed escalation with real errno, got {escs}",
+        )
+
+    def test_a01_remote_tilde_paths_not_expanded_locally_and_expand_remotely(self) -> None:
+        from mao.adapters import render_launch_spec, wrap_ssh_command
+
+        rc_run, out_run, err_run = _run_cli(
+            "run", "create", "--name", "a01-tilde", state_dir=self.state_dir
+        )
+        self.assertEqual(rc_run, 0, err_run)
+        run_id = json.loads(out_run)["run_id"]
+
+        # 1. Tilde paths passed to `task create` must NOT expand against coordinator's local HOME
+        rc_t1, out_t1, err_t1 = _run_cli(
+            "task",
+            "create",
+            "--run",
+            run_id,
+            "--slug",
+            "tilde-remote",
+            "--brief",
+            "~/remote-work/TASK.md",
+            "--task-dir",
+            "~/remote-work",
+            "--result-file",
+            "~/remote-work/OUT.md",
+            state_dir=self.state_dir,
+        )
+        self.assertEqual(rc_t1, 0, err_t1)
+        t1 = json.loads(out_t1)
+        self.assertEqual(t1["brief_path"], "~/remote-work/TASK.md")
+        self.assertEqual(t1["task_dir"], "~/remote-work")
+        self.assertEqual(t1["result_file"], "~/remote-work/OUT.md")
+
+        # 2. Omitting --task-dir with ~/... brief derives ~/... parent without local expansion
+        rc_t2, out_t2, err_t2 = _run_cli(
+            "task",
+            "create",
+            "--run",
+            run_id,
+            "--slug",
+            "tilde-inferred",
+            "--brief",
+            "~/remote-work/sub/TASK.md",
+            state_dir=self.state_dir,
+        )
+        self.assertEqual(rc_t2, 0, err_t2)
+        t2 = json.loads(out_t2)
+        self.assertEqual(t2["task_dir"], "~/remote-work/sub")
+
+        # 3. `--remote` also preserves relative remote paths without prepending local cwd
+        rc_t3, out_t3, err_t3 = _run_cli(
+            "task",
+            "create",
+            "--run",
+            run_id,
+            "--slug",
+            "rel-remote",
+            "--remote",
+            "--brief",
+            "workspace/job1/TASK.md",
+            "--task-dir",
+            "workspace/job1",
+            state_dir=self.state_dir,
+        )
+        self.assertEqual(rc_t3, 0, err_t3)
+        t3 = json.loads(out_t3)
+        self.assertEqual(t3["brief_path"], "workspace/job1/TASK.md")
+        self.assertEqual(t3["task_dir"], "workspace/job1")
+
+        # 4. SSH wrapper expands ~/... via remote $HOME safely (including spaces/quotes, no injection)
+        fake_remote_home = self.tmp_dir / "fake-remote-home"
+        remote_sub = fake_remote_home / "work dir" / "it's ok"
+        remote_sub.mkdir(parents=True, exist_ok=True)
+        spec = render_launch_spec(
+            adapter="generic",
+            host="ubuntu-box",
+            brief_path="~/work dir/it's ok/TASK.md",
+            dispatch_id="2026-12-15-tilde-01",
+            task_id=t1["task_id"],
+            run_id=run_id,
+            task_dir="~/work dir/it's ok",
+            workdir="~/work dir/it's ok",
+            state_dir=str(self.state_dir),
+            result_file="~/work dir/it's ok/OUT.md",
+            command_template=[
+                sys.executable,
+                "-c",
+                "import json, os; print(json.dumps({'cwd': os.getcwd(), 'td': os.environ['MAO_TASK_DIR'], 'rcpt': os.environ['MAO_RECEIPT_FILE']}))",
+            ],
+            timeout_sec=10,
+        )
+        remote_script = spec.exec_command[-1]
+        self.assertIn('cd "$HOME"/', remote_script)
+        self.assertIn('export MAO_TASK_DIR="$HOME"/', remote_script)
+        proc = subprocess.run(
+            ["/bin/sh", "-c", remote_script],
+            env={"HOME": str(fake_remote_home), "PATH": os.environ.get("PATH", "")},
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        observed = json.loads(proc.stdout.strip())
+        self.assertEqual(Path(observed["cwd"]).resolve(), remote_sub.resolve())
+        self.assertEqual(Path(observed["td"]).resolve(), remote_sub.resolve())
+        self.assertEqual(
+            Path(observed["rcpt"]).resolve(),
+            (remote_sub / "2026-12-15-tilde-01.receipt.json").resolve(),
+        )
+
+        # Injection check: shell metacharacters after ~/ must stay literally quoted
+        inj_cmd = wrap_ssh_command(
+            "ubuntu-box",
+            ["echo", "ok"],
+            workdir="~/$(echo PWNED);touch /tmp/should-not-run",
+            env={"MAO_TASK_DIR": "~/$(echo PWNED)"},
+        )
+        self.assertIn("cd \"$HOME\"/'$(echo PWNED);touch /tmp/should-not-run' || exit 126", inj_cmd[-1])
+        self.assertIn("export MAO_TASK_DIR=\"$HOME\"/'$(echo PWNED)'", inj_cmd[-1])
+
+        # 5. Control: local worker on a ~/... task still expands ~ against local HOME at launch
+        fake_local_home = self.tmp_dir / "fake-local-home"
+        local_sub = fake_local_home / "local-tilde-task"
+        local_sub.mkdir(parents=True, exist_ok=True)
+        (local_sub / "TASK.md").write_text("# Local Tilde Brief\n", encoding="utf-8")
+        t_local = self.store.create_task(
+            run_id,
+            "tilde-local",
+            "~/local-tilde-task/TASK.md",
+            task_dir="~/local-tilde-task",
+        )
+        self.assertEqual(t_local["task_dir"], "~/local-tilde-task")
+        with mock.patch.dict(os.environ, {"HOME": str(fake_local_home)}):
+            dry_local = self.wm.start_worker(
+                t_local["task_id"],
+                adapter="generic",
+                host="local",
+                command_template=[sys.executable, "-c", "print('ok')"],
+                dry_run=True,
+            )
+        self.assertEqual(
+            Path(dry_local["launch_spec"]["workdir"]).resolve(), local_sub.resolve()
+        )
+        self.assertEqual(
+            Path(dry_local["launch_spec"]["env"]["MAO_BRIEF_PATH"]).resolve(),
+            (local_sub / "TASK.md").resolve(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

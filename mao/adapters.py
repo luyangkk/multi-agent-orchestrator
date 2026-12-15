@@ -41,6 +41,15 @@ _DOLLAR_NOT_HOME_RE = re.compile(r"\$(?!HOME(?![A-Za-z0-9_]))")
 _SKIP_PERMISSIONS_FLAG_RE = re.compile(
     r"(?<![A-Za-z0-9_-])--dangerously-skip-permissions(?![A-Za-z0-9_-])"
 )
+_TILDE_USER_RE = re.compile(r"^~([A-Za-z0-9._-]+)(?:/(.*))?$")
+_REMOTE_TILDE_ENV_KEYS = frozenset(
+    {
+        "MAO_TASK_DIR",
+        "MAO_BRIEF_PATH",
+        "MAO_RECEIPT_FILE",
+        "MAO_RESULT_FILE",
+    }
+)
 
 # Zero-dependency POSIX process-group timeout fallback for remote hosts lacking
 # GNU timeout / Homebrew gtimeout (e.g., stock macOS). Contains no single quotes
@@ -326,6 +335,22 @@ def build_worker_prompt(
     return body
 
 
+def _quote_remote_path_expr(path: str) -> str:
+    """Quote a remote POSIX path while safely allowing remote-side '~' expansion."""
+    if path == "~":
+        return '"$HOME"'
+    if path.startswith("~/"):
+        rest = path[2:]
+        return f'"$HOME"/{shlex.quote(rest)}' if rest else '"$HOME"'
+    match = _TILDE_USER_RE.fullmatch(path)
+    if match is not None:
+        user, rest = match.group(1), match.group(2)
+        if rest:
+            return f"~{user}/{shlex.quote(rest)}"
+        return f"~{user}"
+    return shlex.quote(path)
+
+
 def wrap_ssh_command(
     host: str,
     command: Sequence[str],
@@ -352,9 +377,12 @@ def wrap_ssh_command(
         val = str(env[key])
         if "\x00" in val:
             raise ValidationError(f"Environment variable {key!r} must not contain NUL bytes")
-        script_parts.append(f"export {key}={shlex.quote(val)}")
+        if key in _REMOTE_TILDE_ENV_KEYS and val.startswith("~"):
+            script_parts.append(f"export {key}={_quote_remote_path_expr(val)}")
+        else:
+            script_parts.append(f"export {key}={shlex.quote(val)}")
 
-    script_parts.append(f"cd {shlex.quote(safe_workdir)} || exit 126")
+    script_parts.append(f"cd {_quote_remote_path_expr(safe_workdir)} || exit 126")
 
     quoted_cmd = " ".join(shlex.quote(str(arg)) for arg in command)
     if timeout_sec is not None:
