@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -166,6 +167,184 @@ class TestDecisionGates(unittest.TestCase):
         self.store.record_receipt(disp["dispatch_id"], "succeeded", "All done")
         with self.assertRaises(ConflictError):
             self.store.create_gate("MULTI", "Late gate?")
+
+    def test_gate_fences_active_workers_and_blocks_succeeded_receipt_while_open(self) -> None:
+        # 1. Active supervised workers in starting, running, and stalled all refuse create_gate
+        for w_status in ("starting", "running", "stalled"):
+            with self.subTest(worker_status=w_status):
+                tid = f"T-{w_status}"
+                t = self.store.create_task(
+                    self.run["run_id"], f"act-{w_status}", self._brief(f"act-{w_status}"), task_id=tid
+                )
+                d = self.store.create_dispatch(tid)
+                init_status = "running" if w_status == "stalled" else w_status
+                w = self.store.register_worker(
+                    d["dispatch_id"],
+                    adapter="generic",
+                    workdir=t["task_dir"],
+                    command=["/bin/true"],
+                    log_file=str(self.tmp_dir / f"{w_status}.log"),
+                    status=init_status,
+                )
+                if w_status == "stalled":
+                    self.store.claim_worker_stall(w["worker_id"])
+
+                expected_task_status = "dispatched" if w_status == "starting" else "running"
+                self.assertEqual(self.store.get_task(tid)["status"], expected_task_status)
+
+                with self.assertRaises(ConflictError):
+                    self.store.create_gate(tid, "Hold on?", category="spending")
+
+                # Task remains intact with zero gates created
+                self.assertEqual(self.store.get_task(tid)["status"], expected_task_status)
+                self.assertEqual(self.store.list_gates(task_id=tid), [])
+
+        # 2. Dispatched task with NO worker row may still be gated, but cannot start a worker
+        #    or record a succeeded receipt until the gate is resolved.
+        t_up = self.store.create_task(self.run["run_id"], "disp-up", self._brief("disp-up"), task_id="DISP-UP")
+        self.store.create_task(
+            self.run["run_id"],
+            "disp-down",
+            self._brief("disp-down"),
+            depends_on=["DISP-UP"],
+            task_id="DISP-DOWN",
+        )
+        d_up = self.store.create_dispatch("DISP-UP")
+        gate = self.store.create_gate("DISP-UP", "Approve external send?", options=["ok", "no"], category="sending")
+        self.assertEqual(self.store.get_task("DISP-UP")["status"], "blocked")
+
+        # Cannot register active worker while gate is open
+        with self.assertRaises(BlockedError):
+            self.store.register_worker(
+                d_up["dispatch_id"],
+                adapter="generic",
+                workdir=t_up["task_dir"],
+                command=["/bin/true"],
+                log_file=str(self.tmp_dir / "disp-up.log"),
+                status="starting",
+            )
+
+        # Cannot complete task with succeeded receipt while gate is open
+        with self.assertRaises(BlockedError):
+            self.store.record_receipt(d_up["dispatch_id"], "succeeded", "Bypass gate")
+        self.assertEqual(self.store.get_task("DISP-UP")["status"], "blocked")
+        self.assertEqual(self.store.get_task("DISP-DOWN")["status"], "pending")
+        self.assertFalse(self.store.has_receipt(d_up["dispatch_id"]))
+
+        # Resolving gate restores task to 'dispatched' (not 'ready') because created dispatch is current
+        res = self.store.resolve_gate(gate["gate_id"], "ok")
+        self.assertEqual(res["task_status"], "dispatched")
+        self.assertEqual(self.store.get_task("DISP-UP")["status"], "dispatched")
+
+        # Now succeeded receipt succeeds and promotes downstream dependent
+        rcpt_res = self.store.record_receipt(d_up["dispatch_id"], "succeeded", "Approved and done")
+        self.assertEqual(rcpt_res["receipt"]["outcome"], "succeeded")
+        self.assertEqual(self.store.get_task("DISP-UP")["status"], "completed")
+        self.assertEqual(self.store.get_task("DISP-DOWN")["status"], "ready")
+
+    def test_resolve_gate_and_stall_recovery_preserve_active_worker_task_status(self) -> None:
+        def _inject_legacy_open_gate(task_id: str, gate_id: str, pre_block_status: str) -> None:
+            conn = sqlite3.connect(str(self.tmp_dir / "state" / "state.db"))
+            conn.execute(
+                "INSERT INTO gates (gate_id, run_id, task_id, category, question, options_json, status, created_at) "
+                "VALUES (?, ?, ?, 'direction', 'Legacy gate?', '[\"ok\"]', 'open', '2026-01-01T00:00:00Z')",
+                (gate_id, self.run["run_id"], task_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET pre_block_status = ?, status = 'blocked' WHERE task_id = ?",
+                (pre_block_status, task_id),
+            )
+            conn.commit()
+            conn.close()
+
+        # 1. Legacy open gate on a 'stalled' worker -> resolve_gate restores 'running' (NOT 'ready')
+        t_st = self.store.create_task(self.run["run_id"], "leg-stalled", self._brief("leg-stalled"), task_id="LEG-STALLED")
+        d_st = self.store.create_dispatch("LEG-STALLED")
+        w_st = self.store.register_worker(
+            d_st["dispatch_id"],
+            adapter="generic",
+            workdir=t_st["task_dir"],
+            command=["/bin/true"],
+            log_file=str(self.tmp_dir / "leg-stalled.log"),
+            status="running",
+        )
+        self.store.claim_worker_stall(w_st["worker_id"])
+        _inject_legacy_open_gate("LEG-STALLED", "gate-leg-stalled", "running")
+
+        res_st = self.store.resolve_gate("gate-leg-stalled", "ok")
+        self.assertEqual(res_st["task_status"], "running")
+        self.assertEqual(self.store.get_task("LEG-STALLED")["status"], "running")
+        self.assertNotIn("LEG-STALLED", [t["task_id"] for t in self.store.ready_tasks(self.run["run_id"])])
+
+        # 2. Legacy open gate on a 'starting' worker -> resolve_gate restores 'dispatched' (NOT 'ready')
+        t_start = self.store.create_task(self.run["run_id"], "leg-start", self._brief("leg-start"), task_id="LEG-START")
+        d_start = self.store.create_dispatch("LEG-START")
+        self.store.register_worker(
+            d_start["dispatch_id"],
+            adapter="generic",
+            workdir=t_start["task_dir"],
+            command=["/bin/true"],
+            log_file=str(self.tmp_dir / "leg-start.log"),
+            status="starting",
+        )
+        _inject_legacy_open_gate("LEG-START", "gate-leg-start", "dispatched")
+
+        res_start = self.store.resolve_gate("gate-leg-start", "ok")
+        self.assertEqual(res_start["task_status"], "dispatched")
+        self.assertEqual(self.store.get_task("LEG-START")["status"], "dispatched")
+
+        # 3. Legacy open gate where pre_block_status='dispatched' but worker reached 'running'
+        t_prom = self.store.create_task(self.run["run_id"], "leg-prom", self._brief("leg-prom"), task_id="LEG-PROM")
+        d_prom = self.store.create_dispatch("LEG-PROM")
+        self.store.register_worker(
+            d_prom["dispatch_id"],
+            adapter="generic",
+            workdir=t_prom["task_dir"],
+            command=["/bin/true"],
+            log_file=str(self.tmp_dir / "leg-prom.log"),
+            status="running",
+        )
+        _inject_legacy_open_gate("LEG-PROM", "gate-leg-prom", "dispatched")
+
+        res_prom = self.store.resolve_gate("gate-leg-prom", "ok")
+        self.assertEqual(res_prom["task_status"], "running")
+        self.assertEqual(self.store.get_task("LEG-PROM")["status"], "running")
+
+        # 4. Stall recovery via progress note, heartbeat, and update_worker repairs drifted 'ready' task -> 'running'
+        for mode in ("note", "heartbeat", "update_worker"):
+            with self.subTest(recovery_mode=mode):
+                tid = f"REC-{mode}"
+                t_rec = self.store.create_task(
+                    self.run["run_id"], f"rec-{mode}", self._brief(f"rec-{mode}"), task_id=tid
+                )
+                d_rec = self.store.create_dispatch(tid)
+                w_rec = self.store.register_worker(
+                    d_rec["dispatch_id"],
+                    adapter="generic",
+                    workdir=t_rec["task_dir"],
+                    command=["/bin/true"],
+                    log_file=str(self.tmp_dir / f"rec-{mode}.log"),
+                    status="running",
+                )
+                self.store.claim_worker_stall(w_rec["worker_id"])
+                # Simulate drifted task status='ready' while stalled worker owns current_dispatch_id
+                conn = sqlite3.connect(str(self.tmp_dir / "state" / "state.db"))
+                conn.execute("UPDATE tasks SET status = 'ready' WHERE task_id = ?", (tid,))
+                conn.commit()
+                conn.close()
+
+                if mode == "note":
+                    self.store.record_progress_note(dispatch_id=d_rec["dispatch_id"], note="Still working")
+                elif mode == "heartbeat":
+                    self.store.send_message(
+                        self.run["run_id"], "heartbeat", dispatch_id=d_rec["dispatch_id"], task_id=tid
+                    )
+                else:
+                    self.store.update_worker(w_rec["worker_id"], status="running", stalled_alerted=0)
+
+                self.assertEqual(self.store.get_worker(w_rec["worker_id"])["status"], "running")
+                self.assertEqual(self.store.get_dispatch(d_rec["dispatch_id"])["status"], "running")
+                self.assertEqual(self.store.get_task(tid)["status"], "running")
 
 
 class TestMessagesAndInbox(unittest.TestCase):

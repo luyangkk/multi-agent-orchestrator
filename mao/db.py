@@ -1053,17 +1053,27 @@ class MaoStore:
 
         # Late heartbeats for already-settled workers must not mutate liveness timestamps.
         if kind == "heartbeat" and dispatch_id is not None:
-            conn.execute(
+            cur_w = conn.execute(
                 "UPDATE workers SET last_heartbeat_at = ?, stalled_alerted = 0, "
                 "status = CASE WHEN status = 'stalled' THEN 'running' ELSE status END "
                 "WHERE dispatch_id = ? AND status IN ('running', 'stalled')",
                 (now, dispatch_id),
             )
-            conn.execute(
+            cur_d = conn.execute(
                 "UPDATE dispatches SET status = 'running' "
                 "WHERE dispatch_id = ? AND status = 'stalled'",
                 (dispatch_id,),
             )
+            if cur_w.rowcount > 0 or cur_d.rowcount > 0:
+                conn.execute(
+                    "UPDATE tasks SET status = 'running', updated_at = ? "
+                    "WHERE current_dispatch_id = ? AND status IN ('dispatched', 'ready') "
+                    "AND EXISTS ("
+                    "  SELECT 1 FROM dispatches d "
+                    "  WHERE d.dispatch_id = tasks.current_dispatch_id AND d.status = 'running'"
+                    ")",
+                    (now, dispatch_id),
+                )
 
         msg_row = conn.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
         assert msg_row is not None
@@ -1715,6 +1725,16 @@ class MaoStore:
                 "WHERE dispatch_id = ? AND status IN ('running', 'stalled')",
                 (now, resolved_dispatch_id),
             )
+            conn.execute(
+                "UPDATE tasks SET status = 'running', updated_at = ? "
+                "WHERE task_id = ? AND current_dispatch_id = ? "
+                "AND status IN ('dispatched', 'ready') "
+                "AND EXISTS ("
+                "  SELECT 1 FROM dispatches d "
+                "  WHERE d.dispatch_id = tasks.current_dispatch_id AND d.status = 'running'"
+                ")",
+                (now, disp_row["task_id"], resolved_dispatch_id),
+            )
             return self._hydrate_dispatch(conn, self._get_dispatch_row(conn, resolved_dispatch_id))
 
     # ------------------------------------------------------------------
@@ -2174,6 +2194,17 @@ class MaoStore:
                 )
 
             if status in _ACTIVE_WORKER_STATUSES:
+                open_gates = self._open_gate_ids(conn, dispatch_row["task_id"])
+                if open_gates or task_row["status"] == "blocked":
+                    raise BlockedError(
+                        f"Cannot register active worker for task {dispatch_row['task_id']!r} "
+                        "while open gate(s) exist",
+                        details={
+                            "task_id": dispatch_row["task_id"],
+                            "dispatch_id": dispatch_id,
+                            "open_gate_ids": open_gates,
+                        },
+                    )
                 existing_active = conn.execute(
                     "SELECT worker_id, status FROM workers "
                     "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
@@ -2405,13 +2436,18 @@ class MaoStore:
                 conn.execute(
                     "UPDATE dispatches SET status = 'running', "
                     "started_at = COALESCE(started_at, ?) "
-                    "WHERE dispatch_id = ? AND status = 'created'",
+                    "WHERE dispatch_id = ? AND status IN ('created', 'stalled')",
                     (now, row["dispatch_id"]),
                 )
                 conn.execute(
                     "UPDATE tasks SET status = 'running', updated_at = ? "
-                    "WHERE task_id = ? AND status = 'dispatched'",
-                    (now, row["task_id"]),
+                    "WHERE task_id = ? AND current_dispatch_id = ? "
+                    "AND status IN ('dispatched', 'ready') "
+                    "AND EXISTS ("
+                    "  SELECT 1 FROM dispatches d "
+                    "  WHERE d.dispatch_id = tasks.current_dispatch_id AND d.status = 'running'"
+                    ")",
+                    (now, row["task_id"], row["dispatch_id"]),
                 )
 
             return _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
@@ -3043,6 +3079,21 @@ class MaoStore:
             task_row = self._get_task_row(conn, task_id)
             if task_row["status"] == "completed":
                 raise ConflictError("Cannot create gate on a completed task")
+            active_worker = conn.execute(
+                "SELECT worker_id, status FROM workers "
+                "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if active_worker is not None:
+                raise ConflictError(
+                    f"Cannot create gate on task {task_id!r} while worker {active_worker['worker_id']!r} "
+                    f"is active (status={active_worker['status']!r}); stop or settle it first.",
+                    details={
+                        "task_id": task_id,
+                        "worker_id": active_worker["worker_id"],
+                        "worker_status": active_worker["status"],
+                    },
+                )
 
             if explicit_id is not None:
                 if conn.execute(
@@ -3183,24 +3234,31 @@ class MaoStore:
             remaining_open = self._open_gate_ids(conn, task_id)
 
             if not remaining_open and task_row["status"] == "blocked":
-                restore_running = False
-                if (
-                    task_row["pre_block_status"] == "running"
-                    and task_row["current_dispatch_id"] is not None
-                ):
+                new_task_status: str | None = None
+                curr_disp_id = task_row["current_dispatch_id"]
+                if curr_disp_id is not None:
                     worker_row = conn.execute(
                         "SELECT status FROM workers WHERE dispatch_id = ?",
-                        (task_row["current_dispatch_id"],),
+                        (curr_disp_id,),
                     ).fetchone()
-                    if worker_row is not None and worker_row["status"] == "running":
-                        restore_running = True
+                    disp_row = conn.execute(
+                        "SELECT status FROM dispatches WHERE dispatch_id = ?",
+                        (curr_disp_id,),
+                    ).fetchone()
+                    if worker_row is not None and worker_row["status"] in ("running", "stalled"):
+                        new_task_status = "running"
+                    elif worker_row is not None and worker_row["status"] == "starting":
+                        new_task_status = "dispatched"
+                    elif disp_row is not None and disp_row["status"] in ("running", "stalled"):
+                        new_task_status = "running"
+                    elif disp_row is not None and disp_row["status"] == "created":
+                        new_task_status = "dispatched"
 
-                if restore_running:
-                    new_task_status = "running"
-                elif not self._unmet_dependencies(conn, task_id):
-                    new_task_status = "ready"
-                else:
-                    new_task_status = "pending"
+                if new_task_status is None:
+                    if not self._unmet_dependencies(conn, task_id):
+                        new_task_status = "ready"
+                    else:
+                        new_task_status = "pending"
 
                 conn.execute(
                     "UPDATE tasks SET status = ?, pre_block_status = NULL, "
@@ -3295,6 +3353,18 @@ class MaoStore:
                         "status": worker_row["status"],
                     },
                 )
+
+            if outcome == "succeeded":
+                open_gates = self._open_gate_ids(conn, task_id)
+                if open_gates:
+                    raise BlockedError(
+                        f"Cannot record succeeded receipt for task {task_id!r} while open gate(s) exist",
+                        details={
+                            "task_id": task_id,
+                            "dispatch_id": dispatch_id,
+                            "open_gate_ids": open_gates,
+                        },
+                    )
 
             receipt_id = f"rcpt-{dispatch_id}"
             try:
