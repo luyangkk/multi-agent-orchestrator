@@ -22,7 +22,7 @@ from mao._supervisor import (
     terminate_process_group,
 )
 from mao.db import MaoStore
-from mao.errors import BlockedError, ConflictError
+from mao.errors import BlockedError, ConflictError, SafetyError, ValidationError
 from mao.models import SCHEMA_VERSION, utc_now_iso
 from mao.worker import WorkerManager
 
@@ -1877,6 +1877,223 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(db_after["status"], "failed")
         self.assertEqual(db_after["failure_count"], 1)
         self.assertEqual(db_after["last_failure"], "Explicit test failure on attempt 2")
+
+    # ------------------------------------------------------------------
+    # 9. Batch 4 regressions: F-01 (POSIX hardening) & F-09 (O_NOFOLLOW)
+    # ------------------------------------------------------------------
+
+    def test_f01_state_dir_specs_logs_and_receipts_posix_permissions(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX file permissions are not applicable on Windows")
+
+        # 1. Newly created state_dir is 0o700 and state.db is 0o600
+        fresh_state = self.tmp_dir / "f01-fresh-state"
+        MaoStore(fresh_state)
+        self.assertEqual(stat.S_IMODE(fresh_state.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((fresh_state / "state.db").stat().st_mode), 0o600)
+
+        # 2. Pre-existing 0o777 state_dir owned by current user is tightened to 0o700
+        loose_state = self.tmp_dir / "f01-loose-state"
+        loose_state.mkdir(parents=True, exist_ok=True)
+        os.chmod(loose_state, 0o777)
+        self.assertEqual(stat.S_IMODE(loose_state.stat().st_mode), 0o777)
+        MaoStore(loose_state)
+        self.assertEqual(stat.S_IMODE(loose_state.stat().st_mode), 0o700)
+
+        # 3. Group/world-writable state_dir owned by another UID raises SafetyError
+        foreign_state = self.tmp_dir / "f01-foreign-state"
+        foreign_state.mkdir(parents=True, exist_ok=True)
+        os.chmod(foreign_state, 0o777)
+        real_uid = os.getuid()
+        with mock.patch("mao.models.os.getuid", return_value=real_uid + 1):
+            with self.assertRaises(SafetyError):
+                MaoStore(foreign_state)
+
+        # 4. specs/ is 0o700, transient spec JSON is 0o600, log file is 0o600, task_dir mode preserved
+        run = self.store.create_run(name="F01 Perms", run_id="run-f01")
+        t_dir, brief = self._brief("f01-worker")
+        os.chmod(t_dir, 0o755)
+        task = self.store.create_task(run["run_id"], "f01-worker", str(brief), task_dir=str(t_dir))
+
+        captured_spec_modes: list[int] = []
+        orig_popen = subprocess.Popen
+
+        def _inspecting_popen(cmd: list[str], *args: object, **kwargs: object) -> subprocess.Popen:
+            if "--spec-file" in cmd:
+                spec_idx = cmd.index("--spec-file")
+                sp = Path(cmd[spec_idx + 1])
+                captured_spec_modes.append(stat.S_IMODE(os.lstat(sp).st_mode))
+            return orig_popen(cmd, *args, **kwargs)
+
+        with mock.patch("mao.worker.subprocess.Popen", side_effect=_inspecting_popen):
+            started = self.wm.start_worker(
+                task["task_id"],
+                adapter="generic",
+                timeout_sec=15,
+                command_template=[sys.executable, "-c", "print('f01-log-line')"],
+                wait=True,
+            )
+
+        specs_dir = self.state_dir / "specs"
+        self.assertEqual(stat.S_IMODE(specs_dir.stat().st_mode), 0o700)
+        self.assertEqual(captured_spec_modes, [0o600])
+        log_path = Path(started["worker"]["log_file"])
+        self.assertTrue(log_path.is_file())
+        self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
+        # Existing task_dir permissions are intentionally untouched
+        self.assertEqual(stat.S_IMODE(t_dir.stat().st_mode), 0o755)
+
+        # 5. CLI receipt --write-file creates both .json and .md files with 0o600
+        from mao.cli import _write_receipt_file
+
+        rcpt_res = self.store.record_receipt(
+            started["dispatch"]["dispatch_id"], "succeeded", "Done with 0600 receipt"
+        )
+        json_out = t_dir / "written.receipt.json"
+        md_out = t_dir / "written.receipt.md"
+        _write_receipt_file(json_out, rcpt_res["receipt"])
+        _write_receipt_file(md_out, rcpt_res["receipt"])
+        self.assertEqual(stat.S_IMODE(json_out.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(md_out.stat().st_mode), 0o600)
+
+    def test_f09_log_receipt_and_spec_paths_refuse_symlinks(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink O_NOFOLLOW semantics")
+
+        run = self.store.create_run(name="F09 Symlinks", run_id="run-f09")
+        outside_dir = self.tmp_dir / "outside"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Symlinked log file outside task_dir is never written to; worker fails cleanly
+        t_log_dir, b_log = self._brief("f09-log")
+        t_log = self.store.create_task(run["run_id"], "f09-log", str(b_log), task_dir=str(t_log_dir))
+        decoy_log = outside_dir / "decoy.log"
+        decoy_log.write_text("UNTOUCHED\n", encoding="utf-8")
+        disp_log_id = "f09-log-disp-01"
+        (t_log_dir / f"{disp_log_id}.log").symlink_to(decoy_log)
+
+        res_log = self.wm.start_worker(
+            t_log["task_id"],
+            adapter="generic",
+            dispatch_id=disp_log_id,
+            timeout_sec=15,
+            command_template=[sys.executable, "-c", "print('APPENDED_BY_MAO')"],
+            wait=True,
+        )
+        self.assertEqual(decoy_log.read_text(encoding="utf-8"), "UNTOUCHED\n")
+        self.assertEqual(res_log["worker"]["status"], "exited")
+        self.assertEqual(res_log["worker"]["termination_reason"], "spawn_failed")
+        self.assertEqual(res_log["dispatch"]["status"], "failed")
+        self.assertEqual(self.store.get_task(t_log["task_id"])["status"], "failed")
+        # Reading a symlinked log file also refuses to follow it
+        read_res = self.wm.read_worker(res_log["worker"]["worker_id"])
+        self.assertEqual(read_res["byte_size"], 0)
+        self.assertEqual(read_res["log_tail"], "")
+
+        # 2. Symlinked receipt file outside task_dir is refused on auto-ingest and CLI ingest
+        t_rcpt_dir, b_rcpt = self._brief("f09-rcpt")
+        t_rcpt = self.store.create_task(run["run_id"], "f09-rcpt", str(b_rcpt), task_dir=str(t_rcpt_dir))
+        disp_rcpt_id = "f09-rcpt-disp-01"
+        external_rcpt = outside_dir / "external.receipt.json"
+        external_rcpt.write_text(
+            json.dumps(
+                {
+                    "dispatch_id": disp_rcpt_id,
+                    "outcome": "succeeded",
+                    "summary": "Should never be ingested via symlink",
+                    "files_changed": [],
+                    "remaining_work": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rcpt_link = t_rcpt_dir / f"{disp_rcpt_id}.receipt.json"
+        rcpt_link.symlink_to(external_rcpt)
+
+        res_rcpt = self.wm.start_worker(
+            t_rcpt["task_id"],
+            adapter="generic",
+            dispatch_id=disp_rcpt_id,
+            timeout_sec=15,
+            command_template=[sys.executable, "-c", "print('worker done')"],
+            wait=True,
+        )
+        self.assertFalse(self.store.has_receipt(disp_rcpt_id))
+        self.assertEqual(res_rcpt["dispatch"]["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_rcpt["task_id"])["status"], "failed")
+        escs = [
+            m
+            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
+            if m["dispatch_id"] == disp_rcpt_id
+        ]
+        self.assertTrue(
+            any("Refused unsafe completion receipt file" in m["subject"] for m in escs),
+            f"Expected symlink-refusal escalation, got: {escs}",
+        )
+
+        # CLI `receipt ingest` rejects symlinked receipt file with exit 2 (validation_error)
+        env = os.environ.copy()
+        for k in list(env):
+            if k.startswith("MAO_"):
+                env.pop(k, None)
+        env["MAO_STATE_DIR"] = str(self.state_dir)
+        ingest_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mao",
+                "--json",
+                "receipt",
+                "ingest",
+                "--dispatch",
+                disp_rcpt_id,
+                "--file",
+                str(rcpt_link),
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(ingest_proc.returncode, 2, ingest_proc.stderr)
+        self.assertEqual(json.loads(ingest_proc.stderr)["error"]["code"], "validation_error")
+
+        # `_write_receipt_file` refuses symlink target without clobbering outside decoy
+        from mao.cli import _write_receipt_file
+
+        decoy_rcpt = outside_dir / "decoy-written.json"
+        decoy_rcpt.write_text("KEEP-ME\n", encoding="utf-8")
+        write_link = t_rcpt_dir / "write-out.json"
+        write_link.symlink_to(decoy_rcpt)
+        recorded = self.store.record_receipt(disp_rcpt_id, "succeeded", "Real receipt")
+        with self.assertRaises(ValidationError):
+            _write_receipt_file(write_link, recorded["receipt"])
+        self.assertEqual(decoy_rcpt.read_text(encoding="utf-8"), "KEEP-ME\n")
+
+        # 3. Pre-planted symlink at specs/<worker_id>.json is refused via O_CREAT|O_EXCL|O_NOFOLLOW
+        t_spec_dir, b_spec = self._brief("f09-spec")
+        t_spec = self.store.create_task(run["run_id"], "f09-spec", str(b_spec), task_dir=str(t_spec_dir))
+        disp_spec_id = "f09-spec-disp-01"
+        specs_dir = self.state_dir / "specs"
+        specs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        decoy_spec = outside_dir / "decoy-spec.json"
+        decoy_spec.write_text("KEEP-SPEC\n", encoding="utf-8")
+        spec_link = specs_dir / f"wrk-{disp_spec_id}.json"
+        spec_link.symlink_to(decoy_spec)
+
+        with self.assertRaises(OSError):
+            self.wm.start_worker(
+                t_spec["task_id"],
+                adapter="generic",
+                dispatch_id=disp_spec_id,
+                timeout_sec=15,
+                command_template=[sys.executable, "-c", "print('should not launch')"],
+                wait=False,
+            )
+        self.assertEqual(decoy_spec.read_text(encoding="utf-8"), "KEEP-SPEC\n")
+        self.assertTrue(spec_link.is_symlink())
+        self.assertEqual(self.store.get_dispatch(disp_spec_id)["status"], "failed")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,8 @@ from mao.models import (
     TERMINAL_WORKER_STATUSES,
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
+    ensure_private_dir,
+    harden_private_dir,
     is_pid_alive,
     utc_now_iso,
     utc_today_str,
@@ -342,12 +344,15 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 
 
 def _harden_db_files(db_path: Path) -> None:
-    """Restrict SQLite database and WAL/SHM sidecar permissions to 0o600 on POSIX."""
+    """Restrict state_dir to 0o700 and SQLite DB/WAL/SHM files to 0o600 on POSIX."""
     if os.name == "nt":
         return
+    harden_private_dir(db_path.parent)
     for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
         try:
-            st = candidate.stat()
+            st = os.lstat(candidate)
+            if not stat.S_ISREG(st.st_mode):
+                continue
             if stat.S_IMODE(st.st_mode) != 0o600:
                 os.chmod(candidate, 0o600)
         except OSError:
@@ -554,7 +559,7 @@ class MaoStore:
 
     def __init__(self, state_dir: str | Path) -> None:
         self.state_dir = Path(state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.state_dir)
         self.db_path = self.state_dir / "state.db"
         self._tx_local = threading.local()
         self._init_schema()

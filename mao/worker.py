@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -31,6 +32,8 @@ from mao.models import (
     DEFAULT_TIMEOUT_SEC,
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
+    ensure_private_dir,
+    open_regular_nofollow,
     utc_now_iso,
     utc_today_str,
 )
@@ -179,12 +182,16 @@ def _epoch_to_iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _stat_file(path_str: str | None) -> tuple[bool, int | None, float | None]:
+def _stat_file(
+    path_str: str | None, *, follow_symlinks: bool = True
+) -> tuple[bool, int | None, float | None]:
     """Return (exists, size_bytes, mtime_epoch) for a file path."""
     if not path_str:
         return False, None, None
     try:
-        st = Path(path_str).stat()
+        st = os.stat(path_str) if follow_symlinks else os.lstat(path_str)
+        if not follow_symlinks and not stat.S_ISREG(st.st_mode):
+            return False, None, None
         return True, int(st.st_size), float(st.st_mtime)
     except OSError:
         return False, None, None
@@ -422,9 +429,18 @@ class WorkerManager:
             str(spec_path),
         ]
 
+        spec_written = False
         try:
-            specs_dir.mkdir(parents=True, exist_ok=True)
-            spec_path.write_text(json.dumps(supervisor_payload, indent=2), encoding="utf-8")
+            ensure_private_dir(specs_dir, reject_symlink=True)
+            spec_fd = open_regular_nofollow(
+                spec_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                harden_mode=0o600,
+            )
+            with os.fdopen(spec_fd, "w", encoding="utf-8") as spec_fh:
+                spec_fh.write(json.dumps(supervisor_payload, indent=2))
+            spec_written = True
             supervisor_proc = subprocess.Popen(
                 supervisor_cmd,
                 env=_build_supervisor_env(),
@@ -434,10 +450,11 @@ class WorkerManager:
                 start_new_session=True,
             )
         except Exception as exc:
-            try:
-                spec_path.unlink()
-            except OSError:
-                pass
+            if spec_written:
+                try:
+                    spec_path.unlink()
+                except OSError:
+                    pass
             now = utc_now_iso()
 
             def _launch_fail_msg(
@@ -627,7 +644,9 @@ class WorkerManager:
         dispatch_id = worker["dispatch_id"]
         is_local = worker["host"] == "local"
 
-        log_exists, log_size_opt, log_mtime = _stat_file(worker.get("log_file"))
+        log_exists, log_size_opt, log_mtime = _stat_file(
+            worker.get("log_file"), follow_symlinks=False
+        )
         log_size = log_size_opt if log_size_opt is not None else 0
         # Never stat a remote SSH result_file path on the local filesystem.
         if is_local:
@@ -1161,36 +1180,39 @@ class WorkerManager:
         start_cursor = 0
         next_cursor = 0
         truncated = False
-        if log_path.is_file():
-            try:
-                byte_size = int(log_path.stat().st_size)
+        log_lines = 0
+        log_tail = ""
+        try:
+            log_fd = open_regular_nofollow(log_path, os.O_RDONLY)
+            with os.fdopen(log_fd, "rb") as fh:
+                byte_size = int(os.fstat(fh.fileno()).st_size)
                 if cursor is not None:
                     start_cursor = min(cursor, byte_size)
-                    with open(log_path, "rb") as fh:
-                        fh.seek(start_cursor)
-                        raw = fh.read(max_bytes)
-                        if raw and start_cursor + len(raw) < byte_size:
-                            trimmed = _trim_incomplete_utf8_tail(raw)
-                            if trimmed:
-                                raw = trimmed
-                            else:
-                                expected = _utf8_expected_len(raw[0])
-                                if expected > len(raw):
-                                    raw += fh.read(expected - len(raw))
+                    fh.seek(start_cursor)
+                    raw = fh.read(max_bytes)
+                    if raw and start_cursor + len(raw) < byte_size:
+                        trimmed = _trim_incomplete_utf8_tail(raw)
+                        if trimmed:
+                            raw = trimmed
+                        else:
+                            expected = _utf8_expected_len(raw[0])
+                            if expected > len(raw):
+                                raw += fh.read(expected - len(raw))
                     next_cursor = start_cursor + len(raw)
                     truncated = next_cursor < byte_size
                     log_tail = raw.decode("utf-8", errors="replace")
                     log_lines = len(log_tail.splitlines())
                 else:
-                    content = log_path.read_text(encoding="utf-8", errors="replace")
+                    content = fh.read().decode("utf-8", errors="replace")
                     lines = content.splitlines()
                     log_lines = len(lines)
                     log_tail = "\n".join(lines[-tail:]) if tail > 0 else ""
                     next_cursor = byte_size
-            except OSError:
-                log_lines = 0
-                log_tail = ""
-        else:
+        except OSError:
+            byte_size = 0
+            start_cursor = 0
+            next_cursor = 0
+            truncated = False
             log_lines = 0
             log_tail = ""
 

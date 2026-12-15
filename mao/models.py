@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import errno
 import os
 from pathlib import Path
+import stat
+
+from mao.errors import SafetyError
 
 SCHEMA_VERSION = 3
 
@@ -118,3 +122,85 @@ def is_pid_alive(pid: int | None) -> bool:
     except OSError:
         pass
     return True
+
+
+def harden_private_dir(dir_path: Path, *, reject_symlink: bool = False) -> None:
+    """Enforce POSIX 0o700 permissions on a mao-managed directory and reject unsafe foreign-owned dirs."""
+    if os.name == "nt":
+        return
+    if reject_symlink and dir_path.is_symlink():
+        raise SafetyError(
+            f"Refused symlinked directory: {dir_path}",
+            details={"path": str(dir_path)},
+        )
+    st = dir_path.stat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "Not a directory", str(dir_path))
+    mode = stat.S_IMODE(st.st_mode)
+    current_uid = os.getuid()
+    if st.st_uid != current_uid:
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise SafetyError(
+                f"Unsafe directory {dir_path}: group/world-writable ({oct(mode)}) and not owned by current user",
+                details={
+                    "path": str(dir_path),
+                    "mode": oct(mode),
+                    "owner_uid": st.st_uid,
+                    "current_uid": current_uid,
+                },
+            )
+        return
+    if mode != 0o700:
+        try:
+            os.chmod(dir_path, 0o700)
+        except OSError:
+            # Best-effort on filesystems that reject chmod (e.g. certain mounts).
+            pass
+
+
+def ensure_private_dir(dir_path: Path, *, reject_symlink: bool = False) -> None:
+    """Create a mao-managed directory with POSIX 0o700 permissions and tighten pre-existing modes."""
+    if reject_symlink and dir_path.is_symlink():
+        raise SafetyError(
+            f"Refused symlinked directory: {dir_path}",
+            details={"path": str(dir_path)},
+        )
+    dir_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    harden_private_dir(dir_path, reject_symlink=reject_symlink)
+
+
+def open_regular_nofollow(
+    path: Path,
+    flags: int,
+    mode: int = 0o600,
+    *,
+    harden_mode: int | None = None,
+) -> int:
+    """Open a regular file without following symlinks and verify S_ISREG on the opened descriptor."""
+    path_str = str(path)
+    try:
+        lst = os.lstat(path_str)
+    except FileNotFoundError:
+        lst = None
+    if lst is not None:
+        if stat.S_ISLNK(lst.st_mode):
+            raise OSError(errno.ELOOP, "Refused symlink path", path_str)
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.EINVAL, "Refused non-regular file", path_str)
+
+    open_flags = flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path_str, open_flags, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refused non-regular file", path_str)
+        if harden_mode is not None and os.name != "nt":
+            if st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != harden_mode:
+                try:
+                    os.fchmod(fd, harden_mode)
+                except OSError:
+                    pass
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise

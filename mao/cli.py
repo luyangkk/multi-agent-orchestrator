@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -28,6 +29,7 @@ from mao.models import (
     TASK_STATUSES,
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
+    open_regular_nofollow,
 )
 from mao._supervisor import is_pid_alive
 from mao.worker import (
@@ -134,25 +136,40 @@ def _validate_wait_params(timeout: float, poll_interval: float) -> None:
 def _write_receipt_file(path: Path, receipt: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix.lower() == ".json":
-        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        return
-    files = receipt.get("files_changed") or []
-    files_md = "\n".join(f"- `{f}`" for f in files) if files else "- (none recorded)"
-    remaining = receipt.get("remaining_work") or "None."
-    content = (
-        f"# Completion Receipt: {receipt['dispatch_id']}\n\n"
-        f"- **Receipt ID:** `{receipt['receipt_id']}`\n"
-        f"- **Dispatch ID:** `{receipt['dispatch_id']}`\n"
-        f"- **Task ID:** `{receipt['task_id']}`\n"
-        f"- **Run ID:** `{receipt['run_id']}`\n"
-        f"- **Outcome:** `{receipt['outcome']}`\n"
-        f"- **Verification Status:** `{receipt['verification_status']}`\n"
-        f"- **Recorded At:** `{receipt['created_at']}`\n\n"
-        f"## Summary\n\n{receipt['summary']}\n\n"
-        f"## Files Changed\n\n{files_md}\n\n"
-        f"## Remaining Work\n\n{remaining}\n"
-    )
-    path.write_text(content, encoding="utf-8")
+        content = json.dumps(receipt, indent=2) + "\n"
+    else:
+        files = receipt.get("files_changed") or []
+        files_md = "\n".join(f"- `{f}`" for f in files) if files else "- (none recorded)"
+        remaining = receipt.get("remaining_work") or "None."
+        content = (
+            f"# Completion Receipt: {receipt['dispatch_id']}\n\n"
+            f"- **Receipt ID:** `{receipt['receipt_id']}`\n"
+            f"- **Dispatch ID:** `{receipt['dispatch_id']}`\n"
+            f"- **Task ID:** `{receipt['task_id']}`\n"
+            f"- **Run ID:** `{receipt['run_id']}`\n"
+            f"- **Outcome:** `{receipt['outcome']}`\n"
+            f"- **Verification Status:** `{receipt['verification_status']}`\n"
+            f"- **Recorded At:** `{receipt['created_at']}`\n\n"
+            f"## Summary\n\n{receipt['summary']}\n\n"
+            f"## Files Changed\n\n{files_md}\n\n"
+            f"## Remaining Work\n\n{remaining}\n"
+        )
+    try:
+        fd = open_regular_nofollow(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+            harden_mode=0o600,
+        )
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR):
+            raise ValidationError(
+                f"Refused symlink or non-regular path for --write-file ({path}): {exc}",
+                details={"path": str(path), "errno": exc.errno},
+            ) from exc
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
 
 
 def _print_output(data: Any, *, as_json: bool, human_text: str | None = None) -> None:
@@ -1686,12 +1703,24 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
         if action == "ingest":
             p = Path(args.file_path)
-            if not p.is_file():
-                raise ValidationError(f"Receipt file not found: {p}")
             try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
+                rcpt_fd = open_regular_nofollow(p, os.O_RDONLY)
+            except FileNotFoundError as exc:
+                raise ValidationError(f"Receipt file not found: {p}") from exc
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR):
+                    raise ValidationError(
+                        f"Refused symlink or non-regular receipt file {p}: {exc}",
+                        details={"path": str(p), "errno": exc.errno},
+                    ) from exc
+                raise ValidationError(f"Could not read receipt file {p}: {exc}") from exc
+            try:
+                with os.fdopen(rcpt_fd, "r", encoding="utf-8") as fh:
+                    raw = json.loads(fh.read())
             except json.JSONDecodeError as exc:
                 raise ValidationError(f"Invalid JSON in receipt file {p}: {exc}") from exc
+            except OSError as exc:
+                raise ValidationError(f"Could not read receipt file {p}: {exc}") from exc
             if not isinstance(raw, dict):
                 raise ValidationError("Receipt JSON must be an object")
             file_dispatch = raw.get("dispatch_id")

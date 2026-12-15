@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -23,6 +25,7 @@ from mao.models import (
     TERMINAL_WORKER_STATUSES,
     _is_proc_stat_dead,
     is_pid_alive,
+    open_regular_nofollow,
     utc_now_iso,
 )
 
@@ -143,8 +146,6 @@ def ingest_receipt_file_if_present(
         return False
 
     path = Path(receipt_file)
-    if not path.is_file():
-        return False
 
     def _escalate(subject: str, body: str, extra: dict[str, Any] | None = None) -> None:
         payload: dict[str, Any] = {
@@ -167,7 +168,27 @@ def ingest_receipt_file_if_present(
         )
 
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        rcpt_fd = open_regular_nofollow(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR):
+            _escalate(
+                "Refused unsafe completion receipt file",
+                f"Refused symlink or non-regular receipt file at {path}: {exc}",
+                {"error": str(exc), "errno": exc.errno},
+            )
+            return False
+        _escalate(
+            "Invalid completion receipt file",
+            f"Could not read JSON receipt file at {path}: {exc}",
+            {"error": str(exc), "errno": exc.errno},
+        )
+        return False
+
+    try:
+        with os.fdopen(rcpt_fd, "r", encoding="utf-8") as rcpt_fh:
+            raw_text = rcpt_fh.read()
         data = json.loads(raw_text)
     except (OSError, json.JSONDecodeError) as exc:
         _escalate(
@@ -271,11 +292,14 @@ def ingest_receipt_file_if_present(
         return False
 
 
-def _stat_size(file_path: str | None) -> int:
+def _stat_size(file_path: str | None, *, follow_symlinks: bool = True) -> int:
     if not file_path:
         return 0
     try:
-        return Path(file_path).stat().st_size
+        st = os.stat(file_path) if follow_symlinks else os.lstat(file_path)
+        if not follow_symlinks and not stat.S_ISREG(st.st_mode):
+            return 0
+        return int(st.st_size)
     except OSError:
         return 0
 
@@ -716,7 +740,9 @@ def reconcile_stranded_worker(
 
 def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     """Load the launch spec, run and supervise the worker process, and settle state on exit."""
-    raw_spec = json.loads(spec_file.read_text(encoding="utf-8"))
+    spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
+    with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
+        raw_spec = json.loads(spec_fh.read())
     try:
         spec_file.unlink()
     except OSError:
@@ -760,7 +786,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     def _backfill_worker_meta(rc_val: int | None) -> None:
         cur = store.get_worker(worker_id)
         updates: dict[str, Any] = {
-            "last_log_size": _stat_size(log_file),
+            "last_log_size": _stat_size(log_file, follow_symlinks=False),
             "last_result_size": _local_result_size(),
         }
         if cur["exit_code"] is None and rc_val is not None:
@@ -773,7 +799,63 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             reconcile_stranded_worker(store, worker_id)
         return 0
 
-    with open(log_path, "ab") as log_fh:
+    try:
+        log_fd = open_regular_nofollow(
+            log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+            harden_mode=0o600,
+        )
+    except OSError as exc:
+        now = utc_now_iso()
+
+        def _log_open_fail_msg(
+            _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
+        ) -> dict[str, Any]:
+            cb_note = (
+                f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                if disp_after["status"] == "circuit_broken"
+                else ""
+            )
+            return {
+                "kind": "escalation",
+                "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                "sender": worker_id,
+                "task_id": task_id,
+                "dispatch_id": dispatch_id,
+                "subject": "Worker failed to start",
+                "body": (
+                    f"Worker {worker_id} (dispatch {dispatch_id}) refused unsafe or unopenable "
+                    f"log file {log_file}: {exc}.{cb_note}"
+                ),
+                "payload": {
+                    "worker_id": worker_id,
+                    "dispatch_id": dispatch_id,
+                    "error": str(exc),
+                    "errno": exc.errno,
+                    "log_file": log_file,
+                    "failure_count": disp_after["failure_count"],
+                    "circuit_broken": disp_after["status"] == "circuit_broken",
+                },
+            }
+
+        store.settle_worker_and_dispatch(
+            worker_id,
+            "exited",
+            dispatch_status="failed",
+            allowed_from=("starting",),
+            exit_code=126,
+            ended_at=now,
+            termination_reason="spawn_failed",
+            last_log_size=0,
+            last_result_size=_local_result_size(),
+            last_failure=f"Refused unsafe or unopenable log file {log_file}: {exc}",
+            increment_failure=True,
+            message_builder=_log_open_fail_msg,
+        )
+        return 1
+
+    with os.fdopen(log_fd, "ab") as log_fh:
         try:
             proc = subprocess.Popen(
                 exec_command,
@@ -826,7 +908,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 exit_code=rc,
                 ended_at=now,
                 termination_reason="spawn_failed",
-                last_log_size=_stat_size(log_file),
+                last_log_size=_stat_size(log_file, follow_symlinks=False),
                 last_result_size=_local_result_size(),
                 last_failure=f"Worker failed to spawn: {exc}",
                 increment_failure=True,
@@ -843,7 +925,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             pgid=child_pgid,
             supervisor_pid=os.getpid(),
             started_at=start_now,
-            last_log_size=_stat_size(log_file),
+            last_log_size=_stat_size(log_file, follow_symlinks=False),
             last_result_size=_local_result_size(),
         )
         if not claimed_run:
@@ -1003,7 +1085,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             time.sleep(min(_POLL_INTERVAL_SEC, max(0.01, remaining)))
 
     end_now = utc_now_iso()
-    final_log_size = _stat_size(log_file)
+    final_log_size = _stat_size(log_file, follow_symlinks=False)
     final_result_size = _local_result_size()
 
     if timed_out or stopped_by_signal:
