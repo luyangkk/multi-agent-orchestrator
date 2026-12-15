@@ -378,7 +378,20 @@ class WorkerManager:
                 validate_brief_exists=False,
                 open_gates=open_gates,
                 prompt_prefix=prompt_prefix,
+                launch_token=disp.get("launch_token"),
             )
+            if host == "local" and os.path.lexists(rendered.receipt_file):
+                raise ConflictError(
+                    f"Refused to launch worker for dispatch {real_disp_id!r}: "
+                    f"receipt file {rendered.receipt_file!r} already exists on disk; "
+                    "use a unique --dispatch-id or archive/move the pre-existing receipt file first.",
+                    details={
+                        "dispatch_id": real_disp_id,
+                        "receipt_file": rendered.receipt_file,
+                        "reason": "preexisting_receipt_file",
+                        "is_symlink": os.path.islink(rendered.receipt_file),
+                    },
+                )
             if log_file is not None and log_file.strip():
                 eff_log = canonicalize_local_path(log_file, "log_file")
             elif host == "local":
@@ -430,6 +443,7 @@ class WorkerManager:
         supervisor_payload = {
             "worker_id": worker["worker_id"],
             "dispatch_id": real_dispatch_id,
+            "launch_token": dispatch.get("launch_token"),
             "task_id": task["task_id"],
             "run_id": task["run_id"],
             "adapter": spec.adapter,

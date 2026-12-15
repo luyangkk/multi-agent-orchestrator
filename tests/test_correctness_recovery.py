@@ -961,7 +961,10 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
 
         # Partial unique index physically blocks inserting a second active worker for the same task
         check_conn.execute(
-            "INSERT INTO dispatches VALUES ('d-v2-2', 't-v2', 'run-v2', 2, 'd-v2-1', '', '/tmp', '/tmp/TASK.md', "
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, last_failure, progress_note, progress_updated_at, "
+            "created_at, started_at, ended_at) "
+            "VALUES ('d-v2-2', 't-v2', 'run-v2', 2, 'd-v2-1', '', '/tmp', '/tmp/TASK.md', "
             "'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
             (now,),
         )
@@ -2010,12 +2013,32 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         rcpt_link = t_rcpt_dir / f"{disp_rcpt_id}.receipt.json"
         rcpt_link.symlink_to(external_rcpt)
 
+        # Pre-existing symlink at receipt_file is refused before launch (P0-06 + F-09)
+        with self.assertRaises(ConflictError) as ctx_pre_link:
+            self.wm.start_worker(
+                t_rcpt["task_id"],
+                adapter="generic",
+                dispatch_id=disp_rcpt_id,
+                timeout_sec=15,
+                command_template=[sys.executable, "-c", "print('worker done')"],
+                wait=True,
+            )
+        self.assertEqual(ctx_pre_link.exception.details.get("reason"), "preexisting_receipt_file")
+        self.assertTrue(ctx_pre_link.exception.details.get("is_symlink"))
+        rcpt_link.unlink()
+
+        # Worker creating a symlink at $MAO_RECEIPT_FILE during execution is refused on auto-ingest
         res_rcpt = self.wm.start_worker(
             t_rcpt["task_id"],
             adapter="generic",
             dispatch_id=disp_rcpt_id,
             timeout_sec=15,
-            command_template=[sys.executable, "-c", "print('worker done')"],
+            command_template=[
+                sys.executable,
+                "-c",
+                "import os, sys; os.symlink(sys.argv[1], os.environ['MAO_RECEIPT_FILE'])",
+                str(external_rcpt),
+            ],
             wait=True,
         )
         self.assertFalse(self.store.has_receipt(disp_rcpt_id))
@@ -2506,20 +2529,29 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # attempt < 1 rejected at SQL level
         with self.assertRaises(sqlite3.IntegrityError):
             chk.execute(
-                "INSERT INTO dispatches VALUES ('d-bad-att', 't-v3', 'run-v3', 0, NULL, '', '/tmp', "
+                "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+                "task_dir, brief_path, status, failure_count, last_failure, progress_note, progress_updated_at, "
+                "created_at, started_at, ended_at) "
+                "VALUES ('d-bad-att', 't-v3', 'run-v3', 0, NULL, '', '/tmp', "
                 "'/tmp/TASK.md', 'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
                 (now,),
             )
         # failure_count < 0 rejected at SQL level
         with self.assertRaises(sqlite3.IntegrityError):
             chk.execute(
-                "INSERT INTO dispatches VALUES ('d-bad-fc', 't-v3', 'run-v3', 2, NULL, '', '/tmp', "
+                "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+                "task_dir, brief_path, status, failure_count, last_failure, progress_note, progress_updated_at, "
+                "created_at, started_at, ended_at) "
+                "VALUES ('d-bad-fc', 't-v3', 'run-v3', 2, NULL, '', '/tmp', "
                 "'/tmp/TASK.md', 'created', -1, NULL, NULL, NULL, ?, NULL, NULL)",
                 (now,),
             )
         # timeout_sec <= 0 and stall_timeout_sec <= 0 rejected at SQL level
         chk.execute(
-            "INSERT INTO dispatches VALUES ('d-v3-2', 't-v3', 'run-v3', 2, 'd-v3-1', '', '/tmp', "
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, last_failure, progress_note, progress_updated_at, "
+            "created_at, started_at, ended_at) "
+            "VALUES ('d-v3-2', 't-v3', 'run-v3', 2, 'd-v3-1', '', '/tmp', "
             "'/tmp/TASK.md', 'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
             (now,),
         )

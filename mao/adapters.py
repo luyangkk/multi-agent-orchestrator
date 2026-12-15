@@ -35,7 +35,7 @@ DEFAULT_REMOTE_PATH = (
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
 _PLACEHOLDER_RE = re.compile(
-    r"\{(brief|dispatch_id|task_id|task_dir|result_file|receipt_file|prompt)\}"
+    r"\{(brief|dispatch_id|launch_token|task_id|task_dir|result_file|receipt_file|prompt)\}"
 )
 _DOLLAR_NOT_HOME_RE = re.compile(r"\$(?!HOME(?![A-Za-z0-9_]))")
 _SKIP_PERMISSIONS_FLAG_RE = re.compile(
@@ -121,6 +121,7 @@ class LaunchSpec:
     prompt: str
     receipt_file: str
     prompt_prefix: str | None = None
+    launch_token: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +138,7 @@ class LaunchSpec:
             "prompt": self.prompt,
             "prompt_prefix": self.prompt_prefix,
             "receipt_file": self.receipt_file,
+            "launch_token": self.launch_token,
         }
 
 
@@ -244,6 +246,7 @@ def build_worker_prompt(
     receipt_file: str | None = None,
     open_gates: Sequence[dict[str, Any]] | None = None,
     prompt_prefix: str | None = None,
+    launch_token: str | None = None,
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
     brief_str = _require_non_empty(brief_path, "brief_path")
@@ -251,6 +254,11 @@ def build_worker_prompt(
     task_str = _require_non_empty(task_id, "task_id")
     task_dir_str = _require_non_empty(task_dir, "task_dir")
     prefix_clean = _normalize_prompt_prefix(prompt_prefix)
+    token_clean = (
+        _require_non_empty(launch_token, "launch_token").strip()
+        if launch_token is not None
+        else None
+    )
 
     effective_receipt = receipt_file or str(Path(task_dir_str) / f"{dispatch_str}.receipt.json")
 
@@ -262,6 +270,8 @@ def build_worker_prompt(
         f"- Task ID: {task_str}",
         f"- Task Directory: {task_dir_str}",
     ]
+    if token_clean:
+        lines.append(f"- Launch Token: {token_clean}")
 
     if result_file:
         lines.append(f"- Deliverable / Result File: {result_file}")
@@ -316,8 +326,10 @@ def build_worker_prompt(
             ),
             (
                 f"   OR write a JSON receipt file to {effective_receipt} with keys: "
-                f"dispatch_id (\"{dispatch_str}\"), outcome (\"succeeded\" or \"failed\"), "
-                f"summary (string), files_changed (list of strings), remaining_work (string)."
+                f"dispatch_id (\"{dispatch_str}\"), "
+                + (f"launch_token (\"{token_clean}\"), " if token_clean else "")
+                + "outcome (\"succeeded\" or \"failed\"), "
+                "summary (string), files_changed (list of strings), remaining_work (string)."
             ),
             (
                 f"4. Progress & questions (optional): record passive progress without inbox spam via "
@@ -383,6 +395,12 @@ def wrap_ssh_command(
             script_parts.append(f"export {key}={shlex.quote(val)}")
 
     script_parts.append(f"cd {_quote_remote_path_expr(safe_workdir)} || exit 126")
+    if "MAO_RECEIPT_FILE" in env:
+        script_parts.append(
+            'if [ -e "$MAO_RECEIPT_FILE" ] || [ -L "$MAO_RECEIPT_FILE" ]; then '
+            "printf '%s\\n' \"[mao ssh] refused pre-existing receipt file: $MAO_RECEIPT_FILE\" >&2; "
+            "exit 126; fi"
+        )
 
     quoted_cmd = " ".join(shlex.quote(str(arg)) for arg in command)
     if timeout_sec is not None:
@@ -582,6 +600,7 @@ def _build_generic_command(
     receipt_file: str,
     prompt: str,
     dangerously_skip_permissions: bool,
+    launch_token: str | None = None,
 ) -> tuple[list[str], str | None, list[str], list[str], bool]:
     if not command_template or not isinstance(command_template, (list, tuple)):
         raise ValidationError(
@@ -591,6 +610,7 @@ def _build_generic_command(
     replacements = {
         "brief": brief_path,
         "dispatch_id": dispatch_id,
+        "launch_token": launch_token or "",
         "task_id": task_id,
         "task_dir": task_dir,
         "result_file": result_file or "",
@@ -649,6 +669,7 @@ def render_launch_spec(
     validate_brief_exists: bool = True,
     open_gates: Sequence[dict[str, Any]] | None = None,
     prompt_prefix: str | None = None,
+    launch_token: str | None = None,
 ) -> LaunchSpec:
     """Validate safety rules and render a complete local or SSH LaunchSpec."""
     if adapter not in ADAPTER_NAMES:
@@ -683,6 +704,11 @@ def render_launch_spec(
         receipt_file = str(PurePosixPath(task_dir_str) / f"{dispatch_str}.receipt.json")
 
     normalized_prefix = _normalize_prompt_prefix(prompt_prefix)
+    token_clean = (
+        _require_non_empty(launch_token, "launch_token").strip()
+        if launch_token is not None
+        else None
+    )
     prompt = build_worker_prompt(
         brief_path=brief_str,
         dispatch_id=dispatch_str,
@@ -694,6 +720,7 @@ def render_launch_spec(
         receipt_file=receipt_file,
         open_gates=open_gates,
         prompt_prefix=normalized_prefix,
+        launch_token=token_clean,
     )
 
     if adapter == "claude":
@@ -750,6 +777,7 @@ def render_launch_spec(
             receipt_file=receipt_file,
             prompt=prompt,
             dangerously_skip_permissions=dangerously_skip_permissions,
+            launch_token=token_clean,
         )
 
     env: dict[str, str] = {
@@ -763,6 +791,8 @@ def render_launch_spec(
         "MAO_ADAPTER": adapter,
         "MAO_HOST": host_str,
     }
+    if token_clean:
+        env["MAO_LAUNCH_TOKEN"] = token_clean
     if result_file:
         env["MAO_RESULT_FILE"] = str(result_file)
     if retry_of:
@@ -794,4 +824,5 @@ def render_launch_spec(
         prompt=prompt,
         receipt_file=receipt_file,
         prompt_prefix=normalized_prefix,
+        launch_token=token_clean,
     )

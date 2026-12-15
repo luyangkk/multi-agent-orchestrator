@@ -138,10 +138,15 @@ def _validate_wait_params(timeout: float, poll_interval: float) -> None:
         )
 
 
-def _write_receipt_file(path: Path, receipt: dict[str, Any]) -> None:
+def _write_receipt_file(
+    path: Path, receipt: dict[str, Any], *, launch_token: str | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix.lower() == ".json":
-        content = json.dumps(receipt, indent=2) + "\n"
+        json_obj = dict(receipt)
+        if launch_token:
+            json_obj["launch_token"] = launch_token
+        content = json.dumps(json_obj, indent=2) + "\n"
     else:
         files = receipt.get("files_changed") or []
         files_md = "\n".join(f"- `{f}`" for f in files) if files else "- (none recorded)"
@@ -740,6 +745,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Created/modified files (repeatable or comma-separated).",
     )
     p_rcpt_record.add_argument("--remaining", default="", help="Remaining work or follow-ups.")
+    p_rcpt_record.add_argument(
+        "--launch-token",
+        dest="launch_token",
+        default=None,
+        help="Optional launch token (defaults to $MAO_LAUNCH_TOKEN when matching dispatch).",
+    )
     p_rcpt_record.add_argument(
         "--write-file",
         default=None,
@@ -1869,6 +1880,12 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 file_flag="--summary-file",
                 required=True,
             )
+            resolved_launch_token: str | None = args.launch_token
+            if resolved_launch_token is None:
+                env_disp = (os.environ.get("MAO_DISPATCH_ID") or "").strip()
+                env_tok = (os.environ.get("MAO_LAUNCH_TOKEN") or "").strip()
+                if env_tok and (args.dispatch_id is None or env_disp == resolved_dispatch):
+                    resolved_launch_token = env_tok
             files = _parse_csv_list(args.files_changed)
             req_payload = {
                 "dispatch_id": resolved_dispatch,
@@ -1876,6 +1893,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "summary": summary_text,
                 "files_changed": files,
                 "remaining_work": args.remaining,
+                "launch_token": resolved_launch_token,
             }
             res, replayed = store.execute_idempotent(
                 args.request_id,
@@ -1887,11 +1905,17 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     summary=summary_text,
                     files_changed=files,
                     remaining_work=args.remaining,
+                    launch_token=resolved_launch_token,
                 ),
             )
             out_res = dict(res, replayed=True) if replayed else dict(res)
             if args.write_file:
-                _write_receipt_file(Path(args.write_file), out_res["receipt"])
+                disp_for_file = store.get_dispatch(resolved_dispatch)
+                _write_receipt_file(
+                    Path(args.write_file),
+                    out_res["receipt"],
+                    launch_token=disp_for_file.get("launch_token"),
+                )
                 out_res["receipt_file"] = str(Path(args.write_file))
             rcpt = out_res["receipt"]
             unblocked = out_res["unblocked_tasks"]
@@ -1965,12 +1989,21 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 remaining = remaining_raw
             else:
                 raise ValidationError("'remaining_work' in receipt JSON must be a string")
+            raw_launch_token = raw.get("launch_token")
+            launch_token: str | None = None
+            if raw_launch_token is not None:
+                if not isinstance(raw_launch_token, str) or not raw_launch_token.strip():
+                    raise ValidationError(
+                        "'launch_token' in receipt JSON must be a non-empty string when provided"
+                    )
+                launch_token = raw_launch_token.strip()
             res = store.record_receipt(
                 dispatch_id=args.dispatch_id,
                 outcome=outcome,
                 summary=summary.strip(),
                 files_changed=files,
                 remaining_work=remaining,
+                launch_token=launch_token,
             )
             _print_output(
                 res,

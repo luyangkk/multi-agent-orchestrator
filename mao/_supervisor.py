@@ -279,6 +279,17 @@ def ingest_receipt_file_if_present(
         )
         return False
 
+    raw_launch_token = data.get("launch_token")
+    launch_token: str | None = None
+    if raw_launch_token is not None:
+        if not isinstance(raw_launch_token, str) or not raw_launch_token.strip():
+            _escalate(
+                "Invalid completion receipt launch_token",
+                f"Receipt file at {path} has invalid 'launch_token': must be a non-empty string.",
+            )
+            return False
+        launch_token = raw_launch_token.strip()
+
     try:
         store.record_receipt(
             dispatch_id=dispatch_id,
@@ -286,6 +297,7 @@ def ingest_receipt_file_if_present(
             summary=summary.strip(),
             files_changed=files_changed,
             remaining_work=remaining_work,
+            launch_token=launch_token,
         )
         return True
     except ConflictError as exc:
@@ -295,6 +307,20 @@ def ingest_receipt_file_if_present(
             "Receipt auto-ingest conflict",
             f"Could not record receipt from {path}: {exc.message}",
             {"error": exc.message},
+        )
+        return False
+    except ValidationError as exc:
+        subject = (
+            "Receipt launch_token mismatch"
+            if exc.details.get("reason") == "launch_token_mismatch"
+            else "Receipt auto-ingest failed"
+        )
+        extra = {"error": exc.message}
+        extra.update({k: v for k, v in exc.details.items() if v is not None})
+        _escalate(
+            subject,
+            f"Failed to record receipt from {path}: {exc.message}",
+            extra,
         )
         return False
     except MaoError as exc:
@@ -884,6 +910,60 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         return 1
 
     with os.fdopen(log_fd, "ab") as log_fh:
+        if host == "local" and receipt_file and os.path.lexists(receipt_file):
+            _write_log_line(
+                log_fh,
+                f"[mao supervisor] refused launch: pre-existing receipt file at {receipt_file}\n",
+            )
+            now = utc_now_iso()
+
+            def _preexisting_rcpt_msg(
+                _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
+            ) -> dict[str, Any]:
+                cb_note = (
+                    f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
+                    if disp_after["status"] == "circuit_broken"
+                    else ""
+                )
+                return {
+                    "kind": "escalation",
+                    "recipient": DEFAULT_COORDINATOR_RECIPIENT,
+                    "sender": worker_id,
+                    "task_id": task_id,
+                    "dispatch_id": dispatch_id,
+                    "subject": "Worker failed to start",
+                    "body": (
+                        f"Worker {worker_id} (dispatch {dispatch_id}) refused to launch because "
+                        f"receipt file {receipt_file} already exists on disk.{cb_note} Log: {log_file}"
+                    ),
+                    "payload": {
+                        "worker_id": worker_id,
+                        "dispatch_id": dispatch_id,
+                        "reason": "preexisting_receipt_file",
+                        "receipt_file": receipt_file,
+                        "is_symlink": os.path.islink(receipt_file),
+                        "log_file": log_file,
+                        "failure_count": disp_after["failure_count"],
+                        "circuit_broken": disp_after["status"] == "circuit_broken",
+                    },
+                }
+
+            store.settle_worker_and_dispatch(
+                worker_id,
+                "exited",
+                dispatch_status="failed",
+                allowed_from=("starting",),
+                exit_code=126,
+                ended_at=now,
+                termination_reason="spawn_failed",
+                last_log_size=_stat_size(log_file, follow_symlinks=False),
+                last_result_size=_local_result_size(),
+                last_failure=f"Refused pre-existing receipt file {receipt_file}",
+                increment_failure=True,
+                message_builder=_preexisting_rcpt_msg,
+            )
+            return 1
+
         try:
             proc = subprocess.Popen(
                 exec_command,

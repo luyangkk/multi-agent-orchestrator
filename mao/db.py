@@ -159,7 +159,9 @@ _DISPATCHES_TABLE_SQL = """
         progress_updated_at TEXT,
         created_at TEXT NOT NULL,
         started_at TEXT,
-        ended_at TEXT
+        ended_at TEXT,
+        launch_token TEXT,
+        upstream_dispatches_json TEXT
     )
 """
 
@@ -1038,6 +1040,17 @@ class MaoStore:
                 conn.execute("DROP TABLE workers")
                 conn.execute("ALTER TABLE workers_new RENAME TO workers")
 
+    def _migrate_v4_to_v5(self, conn: sqlite3.Connection) -> None:
+        """Upgrade a schema v4 database to schema v5 adding launch_token and upstream provenance."""
+        if self._table_exists(conn, "dispatches"):
+            disp_cols = self._table_columns(conn, "dispatches")
+            if "launch_token" not in disp_cols:
+                conn.execute("ALTER TABLE dispatches ADD COLUMN launch_token TEXT")
+            if "upstream_dispatches_json" not in disp_cols:
+                conn.execute(
+                    "ALTER TABLE dispatches ADD COLUMN upstream_dispatches_json TEXT"
+                )
+
     def _run_schema_migrations(
         self,
         conn: sqlite3.Connection,
@@ -1051,6 +1064,8 @@ class MaoStore:
             self._migrate_v2_to_v3(conn)
         if has_existing_tables and version < 4:
             self._migrate_v3_to_v4(conn)
+        if has_existing_tables and version < 5:
+            self._migrate_v4_to_v5(conn)
 
     @classmethod
     def inspect_upgrade_conflicts(
@@ -1560,6 +1575,12 @@ class MaoStore:
         ).fetchone()
 
         keys = set(row.keys())
+        upstream_raw = (
+            row["upstream_dispatches_json"] if "upstream_dispatches_json" in keys else None
+        )
+        upstream_dispatches = (
+            json.loads(upstream_raw) if upstream_raw is not None else None
+        )
         return {
             "dispatch_id": dispatch_id,
             "task_id": row["task_id"],
@@ -1574,6 +1595,8 @@ class MaoStore:
             "last_failure": row["last_failure"] if "last_failure" in keys else None,
             "progress_note": row["progress_note"] if "progress_note" in keys else None,
             "progress_updated_at": row["progress_updated_at"] if "progress_updated_at" in keys else None,
+            "launch_token": row["launch_token"] if "launch_token" in keys else None,
+            "upstream_dispatches": upstream_dispatches,
             "created_at": row["created_at"],
             "started_at": row["started_at"],
             "ended_at": row["ended_at"],
@@ -2731,21 +2754,18 @@ class MaoStore:
                 final_dispatch_id = explicit_id
             else:
                 base_id = f"{utc_today_str()}-{task_row['slug']}-{attempt:02d}"
-                if not conn.execute(
-                    "SELECT 1 FROM dispatches WHERE dispatch_id = ?", (base_id,)
-                ).fetchone():
-                    final_dispatch_id = base_id
-                else:
-                    final_dispatch_id = ""
-                    for _ in range(32):
-                        candidate = f"{base_id}-{secrets.token_hex(2)}"
-                        if not conn.execute(
-                            "SELECT 1 FROM dispatches WHERE dispatch_id = ?", (candidate,)
-                        ).fetchone():
-                            final_dispatch_id = candidate
-                            break
-                    if not final_dispatch_id:
-                        final_dispatch_id = f"{base_id}-{secrets.token_hex(4)}"
+                final_dispatch_id = ""
+                for _ in range(32):
+                    candidate = f"{base_id}-{secrets.token_hex(4)}"
+                    if not conn.execute(
+                        "SELECT 1 FROM dispatches WHERE dispatch_id = ?", (candidate,)
+                    ).fetchone():
+                        final_dispatch_id = candidate
+                        break
+                if not final_dispatch_id:
+                    final_dispatch_id = f"{base_id}-{secrets.token_hex(6)}"
+
+            launch_token = secrets.token_hex(16)
 
             # Retire any prior unstarted 'created' dispatch on this task when superseding it.
             retired_rows = conn.execute(
@@ -2765,8 +2785,8 @@ class MaoStore:
                 conn.execute(
                     "INSERT INTO dispatches "
                     "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-                    "task_dir, brief_path, status, failure_count, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?)",
+                    "task_dir, brief_path, status, failure_count, launch_token, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?)",
                     (
                         final_dispatch_id,
                         task_id,
@@ -2777,6 +2797,7 @@ class MaoStore:
                         task_row["task_dir"],
                         task_row["brief_path"],
                         inherited_failures,
+                        launch_token,
                         now,
                     ),
                 )
@@ -4153,12 +4174,16 @@ class MaoStore:
         *,
         files_changed: list[str] | None = None,
         remaining_work: str = "",
+        launch_token: str | None = None,
     ) -> dict[str, Any]:
         _validate_enum(outcome, RECEIPT_OUTCOMES, "receipt outcome")
         summary_clean = _require_non_empty_str(summary, "summary")
         files_list = _validate_str_list(files_changed, "files_changed")
         if not isinstance(remaining_work, str):
             raise ValidationError("remaining_work must be a string")
+        token_clean: str | None = None
+        if launch_token is not None:
+            token_clean = _require_non_empty_str(launch_token, "launch_token")
 
         now = utc_now_iso()
         with self._connect(write=True) as conn:
@@ -4166,6 +4191,21 @@ class MaoStore:
             task_id = dispatch_row["task_id"]
             run_id = dispatch_row["run_id"]
             task_row = self._get_task_row(conn, task_id)
+
+            if token_clean is not None:
+                expected_token = (
+                    dispatch_row["launch_token"]
+                    if "launch_token" in dispatch_row.keys()
+                    else None
+                )
+                if not expected_token or not secrets.compare_digest(token_clean, expected_token):
+                    raise ValidationError(
+                        f"Receipt launch_token mismatch for dispatch {dispatch_id!r}",
+                        details={
+                            "dispatch_id": dispatch_id,
+                            "reason": "launch_token_mismatch",
+                        },
+                    )
 
             if dispatch_id != task_row["current_dispatch_id"]:
                 raise ConflictError("Stale dispatch cannot settle task")

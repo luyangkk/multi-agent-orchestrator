@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -316,7 +317,8 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
         today = utc_today_str()
 
         d1 = self.store.create_dispatch(task["task_id"])
-        self.assertEqual(d1["dispatch_id"], f"{today}-report-01")
+        self.assertRegex(d1["dispatch_id"], rf"^{re.escape(today)}-report-01-[0-9a-f]{{8}}$")
+        self.assertRegex(d1["launch_token"], r"^[0-9a-f]{32}$")
         self.assertEqual(d1["attempt"], 1)
         self.assertIsNone(d1["retry_of"])
         self.assertEqual(d1["retry_chain"], [d1["dispatch_id"]])
@@ -331,7 +333,9 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
             retry_of=d1["dispatch_id"],
             change_summary="Split section 3 into smaller chunks",
         )
-        self.assertEqual(d2["dispatch_id"], f"{today}-report-02")
+        self.assertRegex(d2["dispatch_id"], rf"^{re.escape(today)}-report-02-[0-9a-f]{{8}}$")
+        self.assertRegex(d2["launch_token"], r"^[0-9a-f]{32}$")
+        self.assertNotEqual(d2["launch_token"], d1["launch_token"])
         self.assertEqual(d2["attempt"], 2)
         self.assertEqual(d2["retry_of"], d1["dispatch_id"])
         self.assertEqual(d2["change_summary"], "Split section 3 into smaller chunks")
@@ -346,7 +350,9 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
             task["task_id"],
             change_summary="Added fallback source",
         )
-        self.assertEqual(d3["dispatch_id"], f"{today}-report-03")
+        self.assertRegex(d3["dispatch_id"], rf"^{re.escape(today)}-report-03-[0-9a-f]{{8}}$")
+        self.assertRegex(d3["launch_token"], r"^[0-9a-f]{32}$")
+        self.assertNotEqual(d3["launch_token"], d2["launch_token"])
         self.assertEqual(d3["attempt"], 3)
         self.assertEqual(d3["retry_of"], d2["dispatch_id"])
         self.assertEqual(d3["task_dir"], str(self.task_dir))
