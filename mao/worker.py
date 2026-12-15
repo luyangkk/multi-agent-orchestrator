@@ -77,6 +77,21 @@ def _trim_incomplete_utf8_tail(raw: bytes) -> bytes:
     return raw
 
 
+def _is_confirmed_remote_exit(worker: dict[str, Any]) -> bool:
+    """Return True only when local evidence proves no remote process remains alive."""
+    reason = worker.get("termination_reason")
+    if reason in ("spawn_failed", "supervisor_crashed"):
+        return True
+    if reason == "normal_exit":
+        exit_code = worker.get("exit_code")
+        return (
+            isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and 0 <= exit_code < 128
+        )
+    return False
+
+
 def compute_worker_liveness(
     worker: dict[str, Any], *, pid_alive: bool, sup_alive: bool
 ) -> str:
@@ -86,9 +101,20 @@ def compute_worker_liveness(
     pid = worker.get("pid")
     sup_pid = worker.get("supervisor_pid")
 
-    if status == "abandoned":
-        if host != "local":
+    if host != "local":
+        if status == "abandoned":
             return "unverifiable"
+        if status == "starting":
+            if sup_pid is not None:
+                return "live" if sup_alive else "exited"
+            return "unverifiable"
+        if pid is not None and pid_alive:
+            return "live"
+        if status in ("exited", "released") and _is_confirmed_remote_exit(worker):
+            return "exited"
+        return "unverifiable"
+
+    if status == "abandoned":
         if pid is None:
             return "unverifiable"
         return "live" if pid_alive else "exited"
@@ -119,7 +145,9 @@ def compute_worker_next_action(
     if status in ("exited", "stopped", "timed_out"):
         if pid_alive:
             return ["mao", "worker", "status", worker_id]
-        return ["mao", "worker", "release", worker_id]
+        if liveness == "exited":
+            return ["mao", "worker", "release", worker_id]
+        return None
     if status == "abandoned":
         if liveness == "exited" and not pid_alive:
             return ["mao", "worker", "release", worker_id]
@@ -1198,6 +1226,13 @@ class WorkerManager:
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
+        is_remote = worker["host"] != "local"
+        remote_warning = (
+            f"Stopped local SSH session for remote host {worker['host']!r}; "
+            "remote process exit is unverifiable unless confirmed on the remote host."
+            if is_remote
+            else None
+        )
         now = utc_now_iso()
 
         if worker["status"] in TERMINAL_WORKER_STATUSES:
@@ -1211,7 +1246,11 @@ class WorkerManager:
                     worker.get("pgid"),
                     grace_sec=_STOP_GRACE_SEC,
                 )
-            return self.store.get_worker(worker_id)
+            final_worker = self.store.get_worker(worker_id)
+            if remote_warning and final_worker["status"] == "stopped":
+                final_worker["local_only"] = True
+                final_worker["warning"] = remote_warning
+            return final_worker
 
         # Atomically settle worker + dispatch + task + questions + info message BEFORE
         # signalling processes so a Ctrl-C / SIGKILL during terminate_process_group cannot
@@ -1219,6 +1258,15 @@ class WorkerManager:
         def _stop_info_msg(
             _wrk: dict[str, Any], _disp: dict[str, Any], _has_rcpt: bool
         ) -> dict[str, Any]:
+            msg_body = f"{reason}\nWarning: {remote_warning}" if remote_warning else reason
+            msg_payload: dict[str, Any] = {
+                "worker_id": worker_id,
+                "dispatch_id": dispatch_id,
+                "reason": reason,
+            }
+            if remote_warning:
+                msg_payload["local_only"] = True
+                msg_payload["warning"] = remote_warning
             return {
                 "kind": "info",
                 "recipient": DEFAULT_COORDINATOR_RECIPIENT,
@@ -1226,12 +1274,8 @@ class WorkerManager:
                 "task_id": worker["task_id"],
                 "dispatch_id": dispatch_id,
                 "subject": f"Worker {worker_id} stopped",
-                "body": reason,
-                "payload": {
-                    "worker_id": worker_id,
-                    "dispatch_id": dispatch_id,
-                    "reason": reason,
-                },
+                "body": msg_body,
+                "payload": msg_payload,
             }
 
         settled = self.store.settle_worker_and_dispatch(
@@ -1251,7 +1295,11 @@ class WorkerManager:
             # Worker settled concurrently (e.g. exited or timed_out); preserve its terminal status
             # and reconcile its dispatch if stranded.
             reconcile_stranded_worker(self.store, worker_id, stop_reason=reason)
-            return self.store.get_worker(worker_id)
+            final_worker = self.store.get_worker(worker_id)
+            if remote_warning and final_worker["status"] == "stopped":
+                final_worker["local_only"] = True
+                final_worker["warning"] = remote_warning
+            return final_worker
 
         terminate_process_group(
             worker.get("pid"),
@@ -1271,7 +1319,11 @@ class WorkerManager:
                 except OSError:
                     pass
 
-        return self.store.get_worker(worker_id)
+        final_worker = self.store.get_worker(worker_id)
+        if remote_warning and final_worker["status"] == "stopped":
+            final_worker["local_only"] = True
+            final_worker["warning"] = remote_warning
+        return final_worker
 
     def abandon_worker(
         self,
@@ -1354,10 +1406,14 @@ class WorkerManager:
             "warning": warning,
         }
 
-    def release_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
-        """Release a settled worker handle, refusing if still active or stalled."""
+    def release_worker(
+        self, worker_or_dispatch_id: str, *, force: bool = False
+    ) -> dict[str, Any]:
+        """Release a settled worker handle, refusing if active, live, or unverifiable without force."""
         status_info = self.refresh_worker(worker_or_dispatch_id)
         worker = status_info["worker"]
+        if worker["status"] == "released":
+            return self.store.release_worker(worker["worker_id"])
         if worker["status"] in ACTIVE_WORKER_STATUSES or status_info["pid_alive"]:
             raise ConflictError(
                 f"Stop active/stalled worker {worker['worker_id']!r} before releasing "
@@ -1365,6 +1421,19 @@ class WorkerManager:
                 details={
                     "worker_id": worker["worker_id"],
                     "status": worker["status"],
+                    "pid_alive": status_info["pid_alive"],
+                },
+            )
+        if status_info["liveness"] == "unverifiable" and not force:
+            raise ConflictError(
+                f"Cannot verify exit for worker {worker['worker_id']!r} "
+                f"(host={worker['host']!r}, status={worker['status']!r}, liveness='unverifiable'); "
+                "confirm the remote/underlying process has exited and pass --force to release.",
+                details={
+                    "worker_id": worker["worker_id"],
+                    "host": worker["host"],
+                    "status": worker["status"],
+                    "liveness": status_info["liveness"],
                     "pid_alive": status_info["pid_alive"],
                 },
             )

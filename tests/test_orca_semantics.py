@@ -416,6 +416,133 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         self.assertEqual(st_remote["liveness"], "unverifiable")
         self.assertIsNone(st_remote["next_action"])
 
+    def test_remote_ssh_liveness_unverifiable_local_only_stop_and_release_force_guard(self) -> None:
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        dead_pid = dead_proc.pid
+
+        def _make_remote_worker(slug: str, *, pid: int | None = None, status: str = "running") -> tuple[dict, dict, dict]:
+            t_dir, brief = self._brief(slug)
+            t = self.store.create_task(self.run["run_id"], slug, str(brief), task_dir=str(t_dir))
+            d = self.store.create_dispatch(t["task_id"])
+            w = self.store.register_worker(
+                d["dispatch_id"],
+                adapter="generic",
+                host="macbook",
+                workdir="/remote/work",
+                command=["ssh", "macbook", "true"],
+                log_file=str(t_dir / f"{slug}.log"),
+                pid=pid,
+                pgid=pid,
+                status=status,
+            )
+            return t, d, w
+
+        # 1. Remote stopped worker: local-only warning, unverifiable liveness, no release next_action,
+        #    plain release refused, --force release succeeds and stays idempotent.
+        _, d_stop, w_stop = _make_remote_worker("rem-stop", pid=dead_pid, status="running")
+        stopped = self.wm.stop_worker(w_stop["worker_id"], reason="Operator stop")
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertTrue(stopped.get("local_only"))
+        self.assertIn("local SSH", stopped.get("warning", ""))
+        stop_infos = [
+            m
+            for m in self.store.list_messages(run_id=self.run["run_id"], kinds=["info"])
+            if m["dispatch_id"] == d_stop["dispatch_id"]
+        ]
+        self.assertEqual(len(stop_infos), 1)
+        self.assertTrue(stop_infos[0]["payload"].get("local_only"))
+        self.assertIn("unverifiable", stop_infos[0]["body"].lower())
+
+        st_stop = self.wm.refresh_worker(w_stop["worker_id"])
+        self.assertEqual(st_stop["liveness"], "unverifiable")
+        self.assertIsNone(st_stop["next_action"])
+        with self.assertRaises(ConflictError):
+            self.wm.release_worker(w_stop["worker_id"])
+        rel_stop = self.wm.release_worker(w_stop["worker_id"], force=True)
+        self.assertEqual(rel_stop["status"], "released")
+        # Already-released worker stays idempotent even without force=True
+        rel_stop2 = self.wm.release_worker(w_stop["worker_id"])
+        self.assertEqual(rel_stop2["released_at"], rel_stop["released_at"])
+
+        # 2. Remote timed_out worker: unverifiable liveness, next_action=None, release needs force=True
+        _, d_to, w_to = _make_remote_worker("rem-to", pid=dead_pid, status="running")
+        self.store.settle_worker_and_dispatch(
+            w_to["worker_id"],
+            "timed_out",
+            dispatch_status="failed",
+            termination_reason="timeout",
+            last_failure="Timed out",
+            increment_failure=True,
+        )
+        st_to = self.wm.refresh_worker(w_to["worker_id"])
+        self.assertEqual(st_to["liveness"], "unverifiable")
+        self.assertIsNone(st_to["next_action"])
+        with self.assertRaises(ConflictError):
+            self.wm.release_worker(w_to["worker_id"])
+        self.assertEqual(self.wm.release_worker(w_to["worker_id"], force=True)["status"], "released")
+
+        # 3. Remote process_lost worker (local SSH died without supervisor): unverifiable, next_action=None
+        _, _, w_lost = _make_remote_worker("rem-lost", pid=dead_pid, status="running")
+        st_lost = self.wm.refresh_worker(w_lost["worker_id"])
+        self.assertEqual(st_lost["worker"]["status"], "exited")
+        self.assertEqual(st_lost["worker"]["termination_reason"], "process_lost")
+        self.assertEqual(st_lost["liveness"], "unverifiable")
+        self.assertIsNone(st_lost["next_action"])
+        with self.assertRaises(ConflictError):
+            self.wm.release_worker(w_lost["worker_id"])
+
+        # 4. Remote normal_exit with SSH transport error (255) or signal exit (-15 / 137) -> unverifiable
+        for idx, rc_val in enumerate((255, -15, 137)):
+            _, _, w_sig = _make_remote_worker(f"rem-sig-{idx}", pid=dead_pid, status="running")
+            self.store.settle_worker_and_dispatch(
+                w_sig["worker_id"],
+                "exited",
+                dispatch_status="unverified",
+                exit_code=rc_val,
+                termination_reason="normal_exit",
+                last_failure="SSH dropped",
+                increment_failure=True,
+            )
+            st_sig = self.wm.refresh_worker(w_sig["worker_id"])
+            self.assertEqual(st_sig["liveness"], "unverifiable", f"rc={rc_val} must be unverifiable")
+            self.assertIsNone(st_sig["next_action"])
+
+        # 5. Remote normal_exit with clean non-signal exit code (0, 1, 124) -> exited + release allowed
+        for idx, rc_val in enumerate((0, 1, 124)):
+            _, _, w_ok = _make_remote_worker(f"rem-ok-{idx}", pid=dead_pid, status="running")
+            self.store.settle_worker_and_dispatch(
+                w_ok["worker_id"],
+                "exited",
+                dispatch_status="unverified",
+                exit_code=rc_val,
+                termination_reason="normal_exit",
+                last_failure="No local receipt",
+                increment_failure=True,
+            )
+            st_ok = self.wm.refresh_worker(w_ok["worker_id"])
+            self.assertEqual(st_ok["liveness"], "exited", f"rc={rc_val} should be exited")
+            self.assertEqual(st_ok["next_action"], ["mao", "worker", "release", w_ok["worker_id"]])
+            rel_ok = self.wm.release_worker(w_ok["worker_id"])
+            self.assertEqual(rel_ok["status"], "released")
+
+        # 6. Remote spawn_failed (SSH never launched) -> exited + release allowed without force
+        _, _, w_sf = _make_remote_worker("rem-sf", pid=None, status="starting")
+        self.store.settle_worker_and_dispatch(
+            w_sf["worker_id"],
+            "exited",
+            dispatch_status="failed",
+            allowed_from=("starting",),
+            exit_code=127,
+            termination_reason="spawn_failed",
+            last_failure="ssh not found",
+            increment_failure=True,
+        )
+        st_sf = self.wm.refresh_worker(w_sf["worker_id"])
+        self.assertEqual(st_sf["liveness"], "exited")
+        self.assertEqual(st_sf["next_action"], ["mao", "worker", "release", w_sf["worker_id"]])
+        self.assertEqual(self.wm.release_worker(w_sf["worker_id"])["status"], "released")
+
     # ------------------------------------------------------------------
     # 3. Passive progress notes
     # ------------------------------------------------------------------
@@ -1295,6 +1422,91 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         assert down_after is not None
         self.assertEqual(down_after["status"], "pending")
         self.assertIsNone(down_after["current_dispatch_id"])
+
+    def test_cli_remote_worker_stop_warning_and_release_force(self) -> None:
+        _, run, _, _ = self._run_mao("run", "create", "--name", "Remote Release CLI")
+        assert run is not None
+        run_id = run["run_id"]
+        tdir = self.tasks_dir / "rem-cli"
+        tdir.mkdir(parents=True, exist_ok=True)
+        brief = tdir / "TASK.md"
+        brief.write_text("# Remote CLI\n", encoding="utf-8")
+        _, task, _, _ = self._run_mao(
+            "task", "create", "--run", run_id, "--slug", "rem-cli",
+            "--brief", str(brief), "--task-dir", str(tdir),
+        )
+        assert task is not None
+
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        store = MaoStore(self.state_dir)
+        disp = store.create_dispatch(task["task_id"])
+        wrk = store.register_worker(
+            disp["dispatch_id"],
+            adapter="generic",
+            host="macbook",
+            workdir="/remote/work",
+            command=["ssh", "macbook", "true"],
+            log_file=str(tdir / "rem.log"),
+            pid=dead_proc.pid,
+            pgid=dead_proc.pid,
+            status="running",
+        )
+
+        # CLI worker stop warns about local-only SSH stop
+        _, stopped, _, _ = self._run_mao("worker", "stop", wrk["worker_id"], "--reason", "Stop remote")
+        assert stopped is not None
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertTrue(stopped.get("local_only"))
+        self.assertIn("local SSH", stopped.get("warning", ""))
+
+        # CLI worker status shows unverifiable liveness and no release recommendation
+        _, st, _, _ = self._run_mao("worker", "status", wrk["worker_id"])
+        assert st is not None
+        self.assertEqual(st["liveness"], "unverifiable")
+        self.assertIsNone(st["next_action"])
+
+        # CLI worker release without --force fails with exit 5 (conflict)
+        rc_no_force, err_no_force, _, _ = self._run_mao(
+            "worker", "release", wrk["worker_id"], expect_ok=False
+        )
+        self.assertEqual(rc_no_force, 5)
+        assert err_no_force is not None
+        self.assertEqual(err_no_force["error"]["code"], "conflict")
+
+        # CLI worker release --force succeeds
+        _, forced, _, _ = self._run_mao("worker", "release", wrk["worker_id"], "--force")
+        assert forced is not None
+        self.assertEqual(forced["status"], "released")
+
+        # --force MUST still refuse releasing a live/active local worker
+        t2dir = self.tasks_dir / "live-local"
+        t2dir.mkdir(parents=True, exist_ok=True)
+        b2 = t2dir / "TASK.md"
+        b2.write_text("# Live local\n", encoding="utf-8")
+        _, t2, _, _ = self._run_mao(
+            "task", "create", "--run", run_id, "--slug", "live-local",
+            "--brief", str(b2), "--task-dir", str(t2dir),
+        )
+        assert t2 is not None
+        d2 = store.create_dispatch(t2["task_id"])
+        w2 = store.register_worker(
+            d2["dispatch_id"],
+            adapter="generic",
+            host="local",
+            workdir=str(t2dir),
+            command=["/bin/true"],
+            log_file=str(t2dir / "live.log"),
+            pid=os.getpid(),
+            pgid=os.getpgrp(),
+            status="running",
+        )
+        rc_live, err_live, _, _ = self._run_mao(
+            "worker", "release", w2["worker_id"], "--force", expect_ok=False
+        )
+        self.assertEqual(rc_live, 5)
+        assert err_live is not None
+        self.assertEqual(err_live["error"]["code"], "conflict")
 
 
 if __name__ == "__main__":

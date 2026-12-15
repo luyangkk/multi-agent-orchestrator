@@ -452,7 +452,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_read.add_argument("--cursor", type=int, default=None, help="Byte offset to read incrementally from.")
     p_wrk_read.add_argument("--max-bytes", type=int, default=65536, help="Maximum bytes to read in cursor mode (default: 65536).")
 
-    p_wrk_stop = wrk_sub.add_parser("stop", parents=[common], help="Stop an active worker process.")
+    p_wrk_stop = wrk_sub.add_parser(
+        "stop",
+        parents=[common],
+        help="Stop an active local worker (or local SSH session for remote workers).",
+    )
     p_wrk_stop.add_argument("target", help="Worker ID or dispatch ID.")
     p_wrk_stop.add_argument("--reason", default="Stopped by coordinator", help="Reason for stopping.")
 
@@ -466,6 +470,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_wrk_release = wrk_sub.add_parser("release", parents=[common], help="Release a finished/stopped worker handle.")
     p_wrk_release.add_argument("target", help="Worker ID or dispatch ID.")
+    p_wrk_release.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Force release when liveness is unverifiable (e.g. stopped/timed-out/abandoned remote SSH worker).",
+    )
 
     # ---- msg ----
     p_msg = sub.add_parser("msg", parents=[common], help="Send, ask, reply, list, and acknowledge typed inbox messages.")
@@ -1245,7 +1255,10 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
         if action == "stop":
             w = wm.stop_worker(args.target, reason=args.reason)
-            _print_output(w, as_json=as_json, human_text=f"Stopped worker {w['worker_id']} [{w['status']}]")
+            text = f"Stopped worker {w['worker_id']} [{w['status']}]"
+            if w.get("warning"):
+                text = f"{text}\nWarning: {w['warning']}"
+            _print_output(w, as_json=as_json, human_text=text)
             return 0
         if action == "abandon":
             res = wm.abandon_worker(args.target, reason=args.reason)
@@ -1257,7 +1270,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             )
             return 0
         if action == "release":
-            w = wm.release_worker(args.target)
+            w = wm.release_worker(args.target, force=args.force)
             _print_output(w, as_json=as_json, human_text=f"Released worker {w['worker_id']} at {w['released_at']}")
             return 0
 

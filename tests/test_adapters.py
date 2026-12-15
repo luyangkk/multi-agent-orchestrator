@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import shlex
+import stat
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
+from mao._supervisor import is_pid_alive, terminate_process_group
 from mao.adapters import (
     DEFAULT_REMOTE_PATH,
     build_worker_prompt,
@@ -448,6 +454,148 @@ class TestAdaptersAndSSH(unittest.TestCase):
                         workdir="/tmp",
                         env={},
                     )
+
+    def test_ssh_wrapper_python3_timeout_fallback_enforces_timeout_and_warns_without_tools(self) -> None:
+        # 1. Generated remote script includes timeout, gtimeout, python3 fallback, and fallback warning
+        ssh_cmd = wrap_ssh_command(
+            "macbook",
+            [sys.executable, "-c", "print('ok')"],
+            workdir=str(self.task_dir),
+            env={"MAO_TEST": "1"},
+            timeout_sec=10,
+        )
+        remote_script = ssh_cmd[-1]
+        self.assertIn("exec timeout -k 5 10 ", remote_script)
+        self.assertIn("exec gtimeout -k 5 10 ", remote_script)
+        self.assertIn("elif command -v python3 >/dev/null 2>&1; then exec python3 -c ", remote_script)
+        self.assertIn("without remote timeout", remote_script)
+
+        # Build an isolated PATH directory containing ONLY python3 (no timeout or gtimeout)
+        fake_bin = self.tmp_dir / "only-python3-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        (fake_bin / "python3").symlink_to(sys.executable)
+        only_py_env = {"PATH": str(fake_bin)}
+
+        # 2. Normal exit via python3 fallback preserves stdout, quoting, and exit code
+        ok_cmd = wrap_ssh_command(
+            "macbook",
+            [sys.executable, "-c", "import sys; print('hi:' + sys.argv[1]); sys.exit(0)", "a 'b' $HOME"],
+            workdir=str(self.task_dir),
+            env={"MAO_SAMPLE": "val"},
+            env_path=str(fake_bin),
+            timeout_sec=10,
+        )
+        ok_proc = subprocess.run(
+            ["/bin/sh", "-c", ok_cmd[-1]],
+            env=only_py_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        self.assertEqual(ok_proc.stdout, "hi:a 'b' $HOME\n")
+
+        rc42_cmd = wrap_ssh_command(
+            "macbook",
+            [sys.executable, "-c", "import sys; sys.exit(42)"],
+            workdir=str(self.task_dir),
+            env={},
+            env_path=str(fake_bin),
+            timeout_sec=10,
+        )
+        rc42_proc = subprocess.run(
+            ["/bin/sh", "-c", rc42_cmd[-1]],
+            env=only_py_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(rc42_proc.returncode, 42)
+
+        # 3. Exceeding timeout_sec kills the child process group with SIGTERM and exits 124
+        child_pid_file = self.tmp_dir / "grandchild.pid"
+        sleeper_code = (
+            "import pathlib, subprocess, sys, time; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+            "time.sleep(30)"
+        )
+        to_cmd = wrap_ssh_command(
+            "macbook",
+            [sys.executable, "-c", sleeper_code],
+            workdir=str(self.task_dir),
+            env={},
+            env_path=str(fake_bin),
+            timeout_sec=1,
+        )
+        t0 = time.monotonic()
+        to_proc = subprocess.run(
+            ["/bin/sh", "-c", to_cmd[-1]],
+            env=only_py_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(to_proc.returncode, 124, to_proc.stderr)
+        self.assertLess(elapsed, 6.0)
+        if child_pid_file.is_file():
+            gc_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            try:
+                # Give kernel brief moment to finalize process-group SIGTERM
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and is_pid_alive(gc_pid):
+                    time.sleep(0.05)
+                self.assertFalse(is_pid_alive(gc_pid), "Grandchild in process group must be terminated")
+            finally:
+                if is_pid_alive(gc_pid):
+                    terminate_process_group(gc_pid, gc_pid, grace_sec=0.5)
+
+        # 4. SIGTERM-ignoring process escalates to SIGKILL and exits 137
+        from mao.adapters import _REMOTE_PYTHON_TIMEOUT_SCRIPT
+
+        ign_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _REMOTE_PYTHON_TIMEOUT_SCRIPT,
+                "0.4",
+                "0.4",
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(ign_proc.returncode, 137, ign_proc.stderr)
+
+        # 5. When timeout, gtimeout, AND python3 are all absent, logs a clear warning and still runs
+        empty_bin = self.tmp_dir / "no-timeout-tools-bin"
+        empty_bin.mkdir(parents=True, exist_ok=True)
+        stub = empty_bin / "stub-agent"
+        stub.write_text("#!/bin/sh\nprintf 'ran-without-timeout\\n'\n", encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+        warn_cmd = wrap_ssh_command(
+            "macbook",
+            [str(stub)],
+            workdir=str(self.task_dir),
+            env={},
+            env_path=str(empty_bin),
+            timeout_sec=10,
+        )
+        warn_proc = subprocess.run(
+            ["/bin/sh", "-c", warn_cmd[-1]],
+            env={"PATH": str(empty_bin)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(warn_proc.returncode, 0, warn_proc.stderr)
+        self.assertEqual(warn_proc.stdout, "ran-without-timeout\n")
+        self.assertIn("without remote timeout", warn_proc.stderr)
 
 
 if __name__ == "__main__":

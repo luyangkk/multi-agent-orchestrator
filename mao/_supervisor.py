@@ -494,6 +494,21 @@ def reconcile_stranded_worker(
                     respect_open_gates=True,
                 )
                 if term_reason != "stopped_by_signal":
+                    remote_warning = (
+                        f"Stopped local SSH session for remote host {worker['host']!r}; "
+                        "remote process exit is unverifiable unless confirmed on the remote host."
+                        if worker["host"] != "local"
+                        else None
+                    )
+                    msg_body = f"{reason}\nWarning: {remote_warning}" if remote_warning else reason
+                    msg_payload: dict[str, Any] = {
+                        "worker_id": worker_id,
+                        "dispatch_id": dispatch_id,
+                        "reason": reason,
+                    }
+                    if remote_warning:
+                        msg_payload["local_only"] = True
+                        msg_payload["warning"] = remote_warning
                     store._send_message_conn(
                         conn,
                         run_id,
@@ -503,12 +518,8 @@ def reconcile_stranded_worker(
                         task_id=task_id,
                         dispatch_id=dispatch_id,
                         subject=f"Worker {worker_id} stopped",
-                        body=reason,
-                        payload={
-                            "worker_id": worker_id,
-                            "dispatch_id": dispatch_id,
-                            "reason": reason,
-                        },
+                        body=msg_body,
+                        payload=msg_payload,
                     )
         elif effective_status == "abandoned":
             reason = abandon_reason or "Abandoned by coordinator"

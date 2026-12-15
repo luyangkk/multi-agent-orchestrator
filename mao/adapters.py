@@ -39,6 +39,58 @@ _PLACEHOLDER_RE = re.compile(
 )
 _DOLLAR_NOT_HOME_RE = re.compile(r"\$(?!HOME(?![A-Za-z0-9_]))")
 
+# Zero-dependency POSIX process-group timeout fallback for remote hosts lacking
+# GNU timeout / Homebrew gtimeout (e.g., stock macOS). Contains no single quotes
+# so shlex.quote() wraps it cleanly for sh/dash/bash/zsh.
+_REMOTE_PYTHON_TIMEOUT_SCRIPT = (
+    "import os, signal, subprocess, sys\n"
+    "t, k, cmd = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3:]\n"
+    "try:\n"
+    "    p = subprocess.Popen(cmd, start_new_session=True)\n"
+    "except FileNotFoundError as e:\n"
+    "    sys.stderr.write(f\"{e}\\n\")\n"
+    "    sys.exit(127)\n"
+    "except OSError as e:\n"
+    "    sys.stderr.write(f\"{e}\\n\")\n"
+    "    sys.exit(126)\n"
+    "def killpg(sig):\n"
+    "    try:\n"
+    "        os.killpg(p.pid, sig)\n"
+    "    except OSError:\n"
+    "        try:\n"
+    "            p.send_signal(sig)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "stopping = False\n"
+    "def fwd(signum, _frame):\n"
+    "    global stopping\n"
+    "    if stopping:\n"
+    "        return\n"
+    "    stopping = True\n"
+    "    killpg(signum)\n"
+    "    try:\n"
+    "        p.wait(timeout=k)\n"
+    "    except subprocess.TimeoutExpired:\n"
+    "        killpg(signal.SIGKILL)\n"
+    "        p.wait()\n"
+    "    sys.exit(128 + signum)\n"
+    "for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n"
+    "    signal.signal(s, fwd)\n"
+    "try:\n"
+    "    rc = p.wait(timeout=t)\n"
+    "except subprocess.TimeoutExpired:\n"
+    "    stopping = True\n"
+    "    killpg(signal.SIGTERM)\n"
+    "    try:\n"
+    "        p.wait(timeout=k)\n"
+    "        sys.exit(124)\n"
+    "    except subprocess.TimeoutExpired:\n"
+    "        killpg(signal.SIGKILL)\n"
+    "        p.wait()\n"
+    "        sys.exit(137)\n"
+    "sys.exit(128 - rc if rc < 0 else rc)\n"
+)
+
 
 @dataclass
 class LaunchSpec:
@@ -304,10 +356,16 @@ def wrap_ssh_command(
     quoted_cmd = " ".join(shlex.quote(str(arg)) for arg in command)
     if timeout_sec is not None:
         t_sec = int(timeout_sec)
+        py_helper = shlex.quote(_REMOTE_PYTHON_TIMEOUT_SCRIPT)
+        no_timeout_warn = shlex.quote(
+            "[mao ssh] warning: neither timeout, gtimeout, nor python3 found on remote host; "
+            "running without remote timeout enforcement.\n"
+        )
         script_parts.append(
             f"if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 {t_sec} {quoted_cmd}; "
             f"elif command -v gtimeout >/dev/null 2>&1; then exec gtimeout -k 5 {t_sec} {quoted_cmd}; "
-            f"else exec {quoted_cmd}; fi"
+            f"elif command -v python3 >/dev/null 2>&1; then exec python3 -c {py_helper} {t_sec} 5 {quoted_cmd}; "
+            f"else printf '%s' {no_timeout_warn} >&2; exec {quoted_cmd}; fi"
         )
     else:
         script_parts.append(f"exec {quoted_cmd}")
