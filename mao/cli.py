@@ -857,6 +857,26 @@ def _handle_db_command(args: argparse.Namespace, state_dir: Path, *, as_json: bo
                 f"Conflicting tasks: {res['conflict_task_count']} ({res['conflict_worker_count']} active worker row(s))",
                 f"Recoverable: {'yes' if res['recoverable'] else 'no'}",
             ]
+            if not res.get("schema_complete", True):
+                gap_parts: list[str] = []
+                if res.get("missing_tables"):
+                    gap_parts.append(f"tables={','.join(res['missing_tables'])}")
+                if res.get("missing_columns"):
+                    col_desc = ", ".join(
+                        f"{t}({','.join(cols)})"
+                        for t, cols in sorted(res["missing_columns"].items())
+                    )
+                    gap_parts.append(f"columns={col_desc}")
+                if res.get("missing_constraints"):
+                    con_desc = ", ".join(
+                        f"{t}({','.join(toks)})"
+                        for t, toks in sorted(res["missing_constraints"].items())
+                    )
+                    gap_parts.append(f"constraints={con_desc}")
+                if res.get("missing_indexes"):
+                    gap_parts.append(f"indexes={','.join(res['missing_indexes'])}")
+                if gap_parts:
+                    lines.append(f"Schema gaps: {'; '.join(gap_parts)}")
             if conflicts:
                 rows: list[list[Any]] = []
                 for c in conflicts:

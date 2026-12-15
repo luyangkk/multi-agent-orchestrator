@@ -360,6 +360,236 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
+_DB_SCHEMA_VERSION = 6
+
+_REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    "runs": frozenset(
+        {
+            "run_id",
+            "name",
+            "objective",
+            "status",
+            "metadata_json",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "tasks": frozenset(
+        {
+            "task_id",
+            "run_id",
+            "slug",
+            "title",
+            "brief_path",
+            "task_dir",
+            "result_file",
+            "status",
+            "pre_block_status",
+            "current_dispatch_id",
+            "verification_status",
+            "verification_notes",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "task_dependencies": frozenset({"task_id", "depends_on_task_id"}),
+    "dispatches": frozenset(
+        {
+            "dispatch_id",
+            "task_id",
+            "run_id",
+            "attempt",
+            "retry_of",
+            "change_summary",
+            "task_dir",
+            "brief_path",
+            "status",
+            "failure_count",
+            "last_failure",
+            "progress_note",
+            "progress_updated_at",
+            "created_at",
+            "started_at",
+            "ended_at",
+            "launch_token",
+            "upstream_dispatches_json",
+            "prior_worker_override",
+            "prior_worker_override_json",
+        }
+    ),
+    "workers": frozenset(
+        {
+            "worker_id",
+            "dispatch_id",
+            "task_id",
+            "run_id",
+            "adapter",
+            "host",
+            "workdir",
+            "model",
+            "effort",
+            "permission_mode",
+            "allowed_tools_json",
+            "disallowed_tools_json",
+            "skip_permissions",
+            "timeout_sec",
+            "stall_timeout_sec",
+            "command_json",
+            "prompt_prefix",
+            "pid",
+            "pgid",
+            "supervisor_pid",
+            "log_file",
+            "result_file",
+            "status",
+            "exit_code",
+            "termination_reason",
+            "stalled_alerted",
+            "last_heartbeat_at",
+            "last_log_size",
+            "last_result_size",
+            "started_at",
+            "ended_at",
+            "released_at",
+            "created_at",
+            "termination_pending",
+            "exit_confirmed_at",
+            "process_start_token",
+        }
+    ),
+    "messages": frozenset(
+        {
+            "seq",
+            "message_id",
+            "run_id",
+            "task_id",
+            "dispatch_id",
+            "recipient",
+            "sender",
+            "kind",
+            "subject",
+            "body",
+            "payload_json",
+            "thread_id",
+            "reply_to",
+            "created_at",
+            "acked_at",
+            "acked_by",
+        }
+    ),
+    "gates": frozenset(
+        {
+            "gate_id",
+            "run_id",
+            "task_id",
+            "category",
+            "question",
+            "options_json",
+            "status",
+            "resolution",
+            "resolved_by",
+            "resolution_notes",
+            "created_at",
+            "resolved_at",
+        }
+    ),
+    "receipts": frozenset(
+        {
+            "receipt_id",
+            "dispatch_id",
+            "task_id",
+            "run_id",
+            "outcome",
+            "summary",
+            "files_changed_json",
+            "remaining_work",
+            "verification_status",
+            "verification_notes",
+            "created_at",
+            "verified_at",
+        }
+    ),
+    "questions": frozenset(
+        {
+            "question_id",
+            "message_id",
+            "run_id",
+            "task_id",
+            "dispatch_id",
+            "asker",
+            "recipient",
+            "question",
+            "options_json",
+            "status",
+            "answer_message_id",
+            "answer_body",
+            "answered_by",
+            "created_at",
+            "answered_at",
+            "closed_at",
+        }
+    ),
+    "mutation_receipts": frozenset(
+        {
+            "request_id",
+            "method",
+            "payload_hash",
+            "state",
+            "response_json",
+            "created_at",
+            "updated_at",
+        }
+    ),
+}
+
+_REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
+    "dispatches": (
+        "'circuit_broken'",
+        "CHECK(attempt >= 1)",
+        "CHECK(failure_count >= 0)",
+    ),
+    "workers": (
+        "'abandoned'",
+        "CHECK(timeout_sec > 0)",
+        "CHECK(stall_timeout_sec > 0)",
+    ),
+}
+
+_REQUIRED_INDEXES: frozenset[str] = frozenset(
+    {
+        "idx_tasks_run_status",
+        "idx_task_deps_depends_on",
+        "idx_dispatches_task",
+        "idx_dispatches_run",
+        "idx_workers_run_status",
+        "idx_workers_one_active_per_task",
+        "idx_workers_termination_pending",
+        "idx_messages_inbox",
+        "idx_messages_thread",
+        "idx_gates_task_status",
+        "idx_gates_run_status",
+        "idx_receipts_task",
+        "idx_receipts_run",
+        "idx_questions_run_status",
+        "idx_questions_dispatch_status",
+        "idx_mutation_receipts_updated",
+    }
+)
+
+
+def _assert_schema_version_synced() -> None:
+    """Fail closed if mao.models.SCHEMA_VERSION diverges from mao.db's implemented migrations."""
+    if SCHEMA_VERSION != _DB_SCHEMA_VERSION:
+        raise MaoError(
+            f"Code schema version mismatch: mao.models.SCHEMA_VERSION={SCHEMA_VERSION} "
+            f"but mao.db implements v{_DB_SCHEMA_VERSION}; refusing to migrate or stamp user_version.",
+            details={
+                "models_schema_version": SCHEMA_VERSION,
+                "db_schema_version": _DB_SCHEMA_VERSION,
+            },
+        )
+
+
 def _harden_db_files(db_path: Path) -> None:
     """Restrict state_dir to 0o700 and SQLite DB/WAL/SHM files to 0o600 on POSIX."""
     if os.name == "nt":
@@ -597,6 +827,54 @@ def _has_index_conn(conn: sqlite3.Connection, index_name: str) -> bool:
 def _table_columns_conn(conn: sqlite3.Connection, table: str) -> set[str]:
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(r["name"]) for r in rows}
+
+
+def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Read-only check verifying all required v6 tables, columns, CHECK constraints, and indexes exist."""
+    master_rows = conn.execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
+    ).fetchall()
+    existing_tables: dict[str, str] = {}
+    existing_indexes: set[str] = set()
+    for r in master_rows:
+        obj_type = str(r["type"])
+        name = str(r["name"])
+        if obj_type == "table":
+            existing_tables[name] = str(r["sql"]) if r["sql"] is not None else ""
+        elif obj_type == "index":
+            existing_indexes.add(name)
+
+    missing_tables = sorted(t for t in _REQUIRED_TABLE_COLUMNS if t not in existing_tables)
+    missing_indexes = sorted(idx for idx in _REQUIRED_INDEXES if idx not in existing_indexes)
+
+    missing_columns: dict[str, list[str]] = {}
+    for table, required_cols in _REQUIRED_TABLE_COLUMNS.items():
+        if table not in existing_tables:
+            continue
+        actual_cols = _table_columns_conn(conn, table)
+        diff = sorted(required_cols - actual_cols)
+        if diff:
+            missing_columns[table] = diff
+
+    missing_constraints: dict[str, list[str]] = {}
+    for table, required_tokens in _REQUIRED_TABLE_DDL_TOKENS.items():
+        if table not in existing_tables:
+            continue
+        ddl = existing_tables[table]
+        absent = [tok for tok in required_tokens if tok not in ddl]
+        if absent:
+            missing_constraints[table] = absent
+
+    is_complete = not (
+        missing_tables or missing_columns or missing_indexes or missing_constraints
+    )
+    return {
+        "is_complete": is_complete,
+        "missing_tables": missing_tables,
+        "missing_columns": missing_columns,
+        "missing_indexes": missing_indexes,
+        "missing_constraints": missing_constraints,
+    }
 
 
 def _classify_legacy_worker_liveness(
@@ -935,55 +1213,51 @@ class MaoStore:
         ).fetchone()
         return str(row["sql"]) if row is not None and row["sql"] is not None else ""
 
+    def _rebuild_table_preserving_columns(
+        self, conn: sqlite3.Connection, table: str, create_table_sql: str
+    ) -> None:
+        """Rebuild a table using its target DDL while preserving every overlapping column."""
+        temp_table = f"{table}_new"
+        conn.execute(
+            create_table_sql.replace(
+                f"CREATE TABLE IF NOT EXISTS {table}",
+                f"CREATE TABLE {temp_table}",
+                1,
+            )
+        )
+        old_cols = self._table_columns(conn, table)
+        new_rows = conn.execute(f"PRAGMA table_info({temp_table})").fetchall()
+        copy_cols = [str(r["name"]) for r in new_rows if str(r["name"]) in old_cols]
+        col_list = ", ".join(copy_cols)
+        conn.execute(
+            f"INSERT INTO {temp_table} ({col_list}) SELECT {col_list} FROM {table}"
+        )
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {temp_table} RENAME TO {table}")
+
     def _migrate_v0_to_v2(self, conn: sqlite3.Connection) -> None:
         """Upgrade a pre-versioned (v0) mao database to schema v2 without data loss."""
         if self._table_exists(conn, "dispatches"):
             disp_cols = self._table_columns(conn, "dispatches")
-            if "failure_count" not in disp_cols:
-                conn.execute(
-                    _DISPATCHES_TABLE_SQL.replace(
-                        "CREATE TABLE IF NOT EXISTS dispatches",
-                        "CREATE TABLE dispatches_new",
-                    )
+            disp_ddl = self._table_ddl(conn, "dispatches")
+            if (
+                not {"failure_count", "last_failure", "progress_note", "progress_updated_at"}.issubset(disp_cols)
+                or "'circuit_broken'" not in disp_ddl
+            ):
+                self._rebuild_table_preserving_columns(
+                    conn, "dispatches", _DISPATCHES_TABLE_SQL
                 )
-                conn.execute(
-                    "INSERT INTO dispatches_new "
-                    "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-                    "task_dir, brief_path, status, created_at, started_at, ended_at) "
-                    "SELECT dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-                    "task_dir, brief_path, status, created_at, started_at, ended_at "
-                    "FROM dispatches"
-                )
-                conn.execute("DROP TABLE dispatches")
-                conn.execute("ALTER TABLE dispatches_new RENAME TO dispatches")
 
         if self._table_exists(conn, "workers"):
             wrk_cols = self._table_columns(conn, "workers")
-            if "supervisor_pid" not in wrk_cols:
-                conn.execute(
-                    _WORKERS_TABLE_SQL.replace(
-                        "CREATE TABLE IF NOT EXISTS workers",
-                        "CREATE TABLE workers_new",
-                    )
+            wrk_ddl = self._table_ddl(conn, "workers")
+            if (
+                not {"prompt_prefix", "supervisor_pid", "termination_reason"}.issubset(wrk_cols)
+                or "'abandoned'" not in wrk_ddl
+            ):
+                self._rebuild_table_preserving_columns(
+                    conn, "workers", _WORKERS_TABLE_SQL
                 )
-                conn.execute(
-                    "INSERT INTO workers_new "
-                    "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
-                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
-                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, "
-                    "pid, pgid, log_file, result_file, status, exit_code, stalled_alerted, "
-                    "last_heartbeat_at, last_log_size, last_result_size, "
-                    "started_at, ended_at, released_at) "
-                    "SELECT worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
-                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
-                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, "
-                    "pid, pgid, log_file, result_file, status, exit_code, stalled_alerted, "
-                    "last_heartbeat_at, last_log_size, last_result_size, "
-                    "started_at, ended_at, released_at "
-                    "FROM workers"
-                )
-                conn.execute("DROP TABLE workers")
-                conn.execute("ALTER TABLE workers_new RENAME TO workers")
 
         if self._table_exists(conn, "messages"):
             msg_cols = self._table_columns(conn, "messages")
@@ -992,41 +1266,32 @@ class MaoStore:
             if "reply_to" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
 
-    def _migrate_v2_to_v3(self, conn: sqlite3.Connection) -> None:
+    def _migrate_v2_to_v3(
+        self, conn: sqlite3.Connection, *, backfill_created_at: bool = True
+    ) -> None:
         """Upgrade a schema v2 database to schema v3 without data loss."""
         if self._table_exists(conn, "workers"):
             wrk_cols = self._table_columns(conn, "workers")
-            if "created_at" not in wrk_cols:
+            added_created_at = "created_at" not in wrk_cols
+            if added_created_at:
                 conn.execute("ALTER TABLE workers ADD COLUMN created_at TEXT")
-            conn.execute(
-                "UPDATE workers SET created_at = ("
-                "  SELECT d.created_at FROM dispatches d WHERE d.dispatch_id = workers.dispatch_id"
-                ") WHERE created_at IS NULL"
-            )
+            if (backfill_created_at or added_created_at) and self._table_exists(
+                conn, "dispatches"
+            ):
+                conn.execute(
+                    "UPDATE workers SET created_at = ("
+                    "  SELECT d.created_at FROM dispatches d WHERE d.dispatch_id = workers.dispatch_id"
+                    ") WHERE created_at IS NULL"
+                )
 
     def _migrate_v3_to_v4(self, conn: sqlite3.Connection) -> None:
         """Upgrade a schema v3 database to schema v4 adding numeric CHECK constraints."""
         if self._table_exists(conn, "dispatches"):
             disp_ddl = self._table_ddl(conn, "dispatches")
             if "CHECK(attempt >= 1)" not in disp_ddl or "CHECK(failure_count >= 0)" not in disp_ddl:
-                conn.execute(
-                    _DISPATCHES_TABLE_SQL.replace(
-                        "CREATE TABLE IF NOT EXISTS dispatches",
-                        "CREATE TABLE dispatches_new",
-                    )
+                self._rebuild_table_preserving_columns(
+                    conn, "dispatches", _DISPATCHES_TABLE_SQL
                 )
-                conn.execute(
-                    "INSERT INTO dispatches_new "
-                    "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-                    "task_dir, brief_path, status, failure_count, last_failure, "
-                    "progress_note, progress_updated_at, created_at, started_at, ended_at) "
-                    "SELECT dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-                    "task_dir, brief_path, status, failure_count, last_failure, "
-                    "progress_note, progress_updated_at, created_at, started_at, ended_at "
-                    "FROM dispatches"
-                )
-                conn.execute("DROP TABLE dispatches")
-                conn.execute("ALTER TABLE dispatches_new RENAME TO dispatches")
 
         if self._table_exists(conn, "workers"):
             wrk_ddl = self._table_ddl(conn, "workers")
@@ -1034,30 +1299,9 @@ class MaoStore:
                 "CHECK(timeout_sec > 0)" not in wrk_ddl
                 or "CHECK(stall_timeout_sec > 0)" not in wrk_ddl
             ):
-                conn.execute(
-                    _WORKERS_TABLE_SQL.replace(
-                        "CREATE TABLE IF NOT EXISTS workers",
-                        "CREATE TABLE workers_new",
-                    )
+                self._rebuild_table_preserving_columns(
+                    conn, "workers", _WORKERS_TABLE_SQL
                 )
-                conn.execute(
-                    "INSERT INTO workers_new "
-                    "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
-                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
-                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
-                    "pid, pgid, supervisor_pid, log_file, result_file, status, exit_code, "
-                    "termination_reason, stalled_alerted, last_heartbeat_at, last_log_size, "
-                    "last_result_size, started_at, ended_at, released_at, created_at) "
-                    "SELECT worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
-                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
-                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
-                    "pid, pgid, supervisor_pid, log_file, result_file, status, exit_code, "
-                    "termination_reason, stalled_alerted, last_heartbeat_at, last_log_size, "
-                    "last_result_size, started_at, ended_at, released_at, created_at "
-                    "FROM workers"
-                )
-                conn.execute("DROP TABLE workers")
-                conn.execute("ALTER TABLE workers_new RENAME TO workers")
 
     def _migrate_v4_to_v5(self, conn: sqlite3.Connection) -> None:
         """Upgrade a schema v4 database to schema v5 adding launch_token and upstream provenance."""
@@ -1070,7 +1314,9 @@ class MaoStore:
                     "ALTER TABLE dispatches ADD COLUMN upstream_dispatches_json TEXT"
                 )
 
-    def _migrate_v5_to_v6(self, conn: sqlite3.Connection) -> None:
+    def _migrate_v5_to_v6(
+        self, conn: sqlite3.Connection, *, backfill_confirmed_exits: bool = True
+    ) -> None:
         """Upgrade a schema v5 database to schema v6 adding termination_pending, exit_confirmed_at, process_start_token, and prior-worker overrides."""
         if self._table_exists(conn, "dispatches"):
             disp_cols = self._table_columns(conn, "dispatches")
@@ -1091,29 +1337,31 @@ class MaoStore:
                     "ALTER TABLE workers ADD COLUMN termination_pending "
                     "INTEGER NOT NULL DEFAULT 0 CHECK(termination_pending IN (0, 1))"
                 )
-            if "exit_confirmed_at" not in wrk_cols:
+            added_exit_confirmed_at = "exit_confirmed_at" not in wrk_cols
+            if added_exit_confirmed_at:
                 conn.execute("ALTER TABLE workers ADD COLUMN exit_confirmed_at TEXT")
             if "process_start_token" not in wrk_cols:
                 conn.execute("ALTER TABLE workers ADD COLUMN process_start_token TEXT")
 
-            # Backfill exit_confirmed_at strictly for unambiguously confirmed exits:
-            # spawn_failed (never launched) and confirmed remote normal_exit (< 128, != 124).
-            # Leave ambiguous pre-claim supervisor_crashed / startup_timeout and local/remote
-            # stopped/timed_out/abandoned/124/>=128 rows NULL so live checks/guards apply.
-            conn.execute(
-                "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
-                "WHERE exit_confirmed_at IS NULL "
-                "AND status IN ('exited', 'released') "
-                "AND termination_reason = 'spawn_failed'"
-            )
-            conn.execute(
-                "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
-                "WHERE exit_confirmed_at IS NULL "
-                "AND host != 'local' "
-                "AND status IN ('exited', 'released') "
-                "AND termination_reason = 'normal_exit' "
-                "AND exit_code IS NOT NULL AND exit_code >= 0 AND exit_code < 128 AND exit_code != 124"
-            )
+            if backfill_confirmed_exits or added_exit_confirmed_at:
+                # Backfill exit_confirmed_at strictly for unambiguously confirmed exits:
+                # spawn_failed (never launched) and confirmed remote normal_exit (< 128, != 124).
+                # Leave ambiguous pre-claim supervisor_crashed / startup_timeout and local/remote
+                # stopped/timed_out/abandoned/124/>=128 rows NULL so live checks/guards apply.
+                conn.execute(
+                    "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
+                    "WHERE exit_confirmed_at IS NULL "
+                    "AND status IN ('exited', 'released') "
+                    "AND termination_reason = 'spawn_failed'"
+                )
+                conn.execute(
+                    "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
+                    "WHERE exit_confirmed_at IS NULL "
+                    "AND host != 'local' "
+                    "AND status IN ('exited', 'released') "
+                    "AND termination_reason = 'normal_exit' "
+                    "AND exit_code IS NOT NULL AND exit_code >= 0 AND exit_code < 128 AND exit_code != 124"
+                )
 
     def _run_schema_migrations(
         self,
@@ -1121,23 +1369,45 @@ class MaoStore:
         *,
         version: int,
         has_existing_tables: bool,
+        repair_schema: bool = False,
     ) -> None:
-        if has_existing_tables and version < 2:
+        if not has_existing_tables:
+            return
+        # Snapshot pre-migration column presence so table-rebuild migrations (v0->v2 / v3->v4)
+        # do not mask missing columns that still require one-time data backfills.
+        pre_worker_cols = (
+            self._table_columns(conn, "workers")
+            if self._table_exists(conn, "workers")
+            else set()
+        )
+        need_created_at_backfill = version < 3 or (
+            bool(pre_worker_cols) and "created_at" not in pre_worker_cols
+        )
+        need_exit_confirmed_backfill = version < 6 or (
+            bool(pre_worker_cols) and "exit_confirmed_at" not in pre_worker_cols
+        )
+
+        if repair_schema or version < 2:
             self._migrate_v0_to_v2(conn)
-        if has_existing_tables and version < 3:
-            self._migrate_v2_to_v3(conn)
-        if has_existing_tables and version < 4:
+        if repair_schema or version < 3:
+            self._migrate_v2_to_v3(
+                conn, backfill_created_at=need_created_at_backfill
+            )
+        if repair_schema or version < 4:
             self._migrate_v3_to_v4(conn)
-        if has_existing_tables and version < 5:
+        if repair_schema or version < 5:
             self._migrate_v4_to_v5(conn)
-        if has_existing_tables and version < 6:
-            self._migrate_v5_to_v6(conn)
+        if repair_schema or version < 6:
+            self._migrate_v5_to_v6(
+                conn, backfill_confirmed_exits=need_exit_confirmed_backfill
+            )
 
     @classmethod
     def inspect_upgrade_conflicts(
         cls, state_dir: str | Path, *, force: bool = False
     ) -> dict[str, Any]:
         """Open an existing state database read-only (no DDL) and inspect upgrade conflicts."""
+        _assert_schema_version_synced()
         resolved_dir = Path(state_dir)
         db_path = resolved_dir / "state.db"
         if not db_path.is_file():
@@ -1156,10 +1426,12 @@ class MaoStore:
                     f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                 )
             has_active_index = _has_index_conn(conn, "idx_workers_one_active_per_task")
+            schema_gaps = _inspect_schema_gaps_conn(conn)
             conflicts = _inspect_duplicate_active_workers_conn(conn, force=force)
         finally:
             conn.close()
 
+        schema_complete = bool(schema_gaps["is_complete"])
         recoverable = all(c["recoverable"] for c in conflicts)
         blocking_reasons = [r for c in conflicts for r in c["blocking_reasons"]]
         planned_retirements = [
@@ -1180,8 +1452,18 @@ class MaoStore:
             "schema_version": version,
             "target_schema_version": SCHEMA_VERSION,
             "has_active_worker_index": has_active_index,
-            "needs_upgrade": version < SCHEMA_VERSION or not has_active_index,
-            "already_current": version == SCHEMA_VERSION and has_active_index and not conflicts,
+            "schema_complete": schema_complete,
+            "missing_tables": schema_gaps["missing_tables"],
+            "missing_columns": schema_gaps["missing_columns"],
+            "missing_indexes": schema_gaps["missing_indexes"],
+            "missing_constraints": schema_gaps["missing_constraints"],
+            "needs_upgrade": version < SCHEMA_VERSION or not has_active_index or not schema_complete,
+            "already_current": (
+                version == SCHEMA_VERSION
+                and has_active_index
+                and schema_complete
+                and not conflicts
+            ),
             "conflict_task_count": len(conflicts),
             "conflict_worker_count": sum(len(c["workers"]) for c in conflicts),
             "recoverable": recoverable,
@@ -1200,6 +1482,7 @@ class MaoStore:
         force: bool = False,
     ) -> dict[str, Any]:
         """Inspect and recover legacy duplicate active worker rows, then complete schema upgrade."""
+        _assert_schema_version_synced()
         pre = cls.inspect_upgrade_conflicts(state_dir, force=force)
         if dry_run:
             pre["dry_run"] = True
@@ -1241,8 +1524,12 @@ class MaoStore:
                     raise MaoError(
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
-                has_existing_tables = helper._table_exists(conn, "runs")
+                has_existing_tables = any(
+                    helper._table_exists(conn, t)
+                    for t in ("runs", "tasks", "dispatches", "workers", "messages")
+                )
                 had_active_index = _has_index_conn(conn, "idx_workers_one_active_per_task")
+                pre_gaps = _inspect_schema_gaps_conn(conn)
                 conflicts = _inspect_duplicate_active_workers_conn(conn, force=force)
 
                 if any(not c["recoverable"] for c in conflicts):
@@ -1258,13 +1545,21 @@ class MaoStore:
                         },
                     )
 
-                if version == SCHEMA_VERSION and had_active_index and not conflicts:
+                if (
+                    version == SCHEMA_VERSION
+                    and had_active_index
+                    and pre_gaps["is_complete"]
+                    and not conflicts
+                ):
                     conn.execute("COMMIT")
                     already_current = True
                 else:
                     already_current = False
                     helper._run_schema_migrations(
-                        conn, version=version, has_existing_tables=has_existing_tables
+                        conn,
+                        version=version,
+                        has_existing_tables=has_existing_tables,
+                        repair_schema=not pre_gaps["is_complete"],
                     )
 
                     now = utc_now_iso()
@@ -1331,6 +1626,17 @@ class MaoStore:
                     for stmt in _SCHEMA_STATEMENTS:
                         conn.execute(stmt)
 
+                    post_gaps = _inspect_schema_gaps_conn(conn)
+                    if not post_gaps["is_complete"]:
+                        raise MaoError(
+                            "Database schema remains incomplete after upgrade recovery",
+                            details={
+                                "schema_version": version,
+                                "target_schema_version": SCHEMA_VERSION,
+                                **post_gaps,
+                            },
+                        )
+
                     fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
                     if fk_issues:
                         raise MaoError(
@@ -1361,8 +1667,10 @@ class MaoStore:
         }
 
     def _init_schema(self) -> None:
+        _assert_schema_version_synced()
         # Fast path: avoid acquiring a SQLite write lock (BEGIN IMMEDIATE + DDL) on every
-        # CLI invocation once the database is already at SCHEMA_VERSION in WAL mode.
+        # CLI invocation once the database is already at SCHEMA_VERSION in WAL mode with
+        # all expected tables, columns, constraints, and indexes present.
         if self.db_path.is_file():
             check_conn = self._open_connection(foreign_keys=True)
             try:
@@ -1371,7 +1679,8 @@ class MaoStore:
                     raise MaoError(
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
-                if version == SCHEMA_VERSION:
+                gaps = _inspect_schema_gaps_conn(check_conn)
+                if version == SCHEMA_VERSION and gaps["is_complete"]:
                     jmode = str(check_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
                     if jmode == "wal":
                         _harden_db_files(self.db_path)
@@ -1396,25 +1705,44 @@ class MaoStore:
                     raise MaoError(
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
-                has_existing_tables = self._table_exists(conn, "runs")
-                if self._table_exists(conn, "workers"):
-                    conflicts = _inspect_duplicate_active_workers_conn(conn)
-                    if conflicts:
-                        raise _build_upgrade_conflict_error(
-                            self.state_dir, version, conflicts
-                        )
-                self._run_schema_migrations(
-                    conn, version=version, has_existing_tables=has_existing_tables
+                has_existing_tables = any(
+                    self._table_exists(conn, t)
+                    for t in ("runs", "tasks", "dispatches", "workers", "messages")
                 )
-                for stmt in _SCHEMA_STATEMENTS:
-                    conn.execute(stmt)
-                if version < SCHEMA_VERSION:
+                pre_gaps = _inspect_schema_gaps_conn(conn)
+                needs_migration = (version < SCHEMA_VERSION) or (not pre_gaps["is_complete"])
+                if needs_migration:
+                    if self._table_exists(conn, "workers"):
+                        conflicts = _inspect_duplicate_active_workers_conn(conn)
+                        if conflicts:
+                            raise _build_upgrade_conflict_error(
+                                self.state_dir, version, conflicts
+                            )
+                    self._run_schema_migrations(
+                        conn,
+                        version=version,
+                        has_existing_tables=has_existing_tables,
+                        repair_schema=not pre_gaps["is_complete"],
+                    )
+                    for stmt in _SCHEMA_STATEMENTS:
+                        conn.execute(stmt)
+                    post_gaps = _inspect_schema_gaps_conn(conn)
+                    if not post_gaps["is_complete"]:
+                        raise MaoError(
+                            "Database schema remains incomplete after migration",
+                            details={
+                                "schema_version": version,
+                                "target_schema_version": SCHEMA_VERSION,
+                                **post_gaps,
+                            },
+                        )
                     fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
                     if fk_issues:
                         raise MaoError(
                             f"Foreign key violation after schema migration ({len(fk_issues)} row(s))"
                         )
-                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    if version < SCHEMA_VERSION:
+                        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
