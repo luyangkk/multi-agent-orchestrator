@@ -13,7 +13,7 @@ import sys
 
 from mao.errors import SafetyError, ValidationError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 RUN_STATUSES = ("active", "stopped", "completed")
 TASK_STATUSES = (

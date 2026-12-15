@@ -145,13 +145,13 @@ _DISPATCHES_TABLE_SQL = """
         dispatch_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL REFERENCES tasks(task_id),
         run_id TEXT NOT NULL REFERENCES runs(run_id),
-        attempt INTEGER NOT NULL,
+        attempt INTEGER NOT NULL CHECK(attempt >= 1),
         retry_of TEXT REFERENCES dispatches(dispatch_id),
         change_summary TEXT NOT NULL DEFAULT '',
         task_dir TEXT NOT NULL,
         brief_path TEXT NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('created','running','completed','failed','stopped','stalled','unverified','circuit_broken')),
-        failure_count INTEGER NOT NULL DEFAULT 0,
+        failure_count INTEGER NOT NULL DEFAULT 0 CHECK(failure_count >= 0),
         last_failure TEXT,
         progress_note TEXT,
         progress_updated_at TEXT,
@@ -176,8 +176,8 @@ _WORKERS_TABLE_SQL = """
         allowed_tools_json TEXT NOT NULL DEFAULT '[]',
         disallowed_tools_json TEXT NOT NULL DEFAULT '[]',
         skip_permissions INTEGER NOT NULL DEFAULT 0,
-        timeout_sec INTEGER NOT NULL,
-        stall_timeout_sec INTEGER NOT NULL,
+        timeout_sec INTEGER NOT NULL CHECK(timeout_sec > 0),
+        stall_timeout_sec INTEGER NOT NULL CHECK(stall_timeout_sec > 0),
         command_json TEXT NOT NULL,
         prompt_prefix TEXT,
         pid INTEGER,
@@ -585,6 +585,13 @@ class MaoStore:
         ).fetchone()
         return row is not None
 
+    def _table_ddl(self, conn: sqlite3.Connection, table: str) -> str:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return str(row["sql"]) if row is not None and row["sql"] is not None else ""
+
     def _migrate_v0_to_v2(self, conn: sqlite3.Connection) -> None:
         """Upgrade a pre-versioned (v0) mao database to schema v2 without data loss."""
         if self._table_exists(conn, "dispatches"):
@@ -654,6 +661,61 @@ class MaoStore:
                 ") WHERE created_at IS NULL"
             )
 
+    def _migrate_v3_to_v4(self, conn: sqlite3.Connection) -> None:
+        """Upgrade a schema v3 database to schema v4 adding numeric CHECK constraints."""
+        if self._table_exists(conn, "dispatches"):
+            disp_ddl = self._table_ddl(conn, "dispatches")
+            if "CHECK(attempt >= 1)" not in disp_ddl or "CHECK(failure_count >= 0)" not in disp_ddl:
+                conn.execute(
+                    _DISPATCHES_TABLE_SQL.replace(
+                        "CREATE TABLE IF NOT EXISTS dispatches",
+                        "CREATE TABLE dispatches_new",
+                    )
+                )
+                conn.execute(
+                    "INSERT INTO dispatches_new "
+                    "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+                    "task_dir, brief_path, status, failure_count, last_failure, "
+                    "progress_note, progress_updated_at, created_at, started_at, ended_at) "
+                    "SELECT dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+                    "task_dir, brief_path, status, failure_count, last_failure, "
+                    "progress_note, progress_updated_at, created_at, started_at, ended_at "
+                    "FROM dispatches"
+                )
+                conn.execute("DROP TABLE dispatches")
+                conn.execute("ALTER TABLE dispatches_new RENAME TO dispatches")
+
+        if self._table_exists(conn, "workers"):
+            wrk_ddl = self._table_ddl(conn, "workers")
+            if (
+                "CHECK(timeout_sec > 0)" not in wrk_ddl
+                or "CHECK(stall_timeout_sec > 0)" not in wrk_ddl
+            ):
+                conn.execute(
+                    _WORKERS_TABLE_SQL.replace(
+                        "CREATE TABLE IF NOT EXISTS workers",
+                        "CREATE TABLE workers_new",
+                    )
+                )
+                conn.execute(
+                    "INSERT INTO workers_new "
+                    "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
+                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
+                    "pid, pgid, supervisor_pid, log_file, result_file, status, exit_code, "
+                    "termination_reason, stalled_alerted, last_heartbeat_at, last_log_size, "
+                    "last_result_size, started_at, ended_at, released_at, created_at) "
+                    "SELECT worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+                    "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
+                    "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
+                    "pid, pgid, supervisor_pid, log_file, result_file, status, exit_code, "
+                    "termination_reason, stalled_alerted, last_heartbeat_at, last_log_size, "
+                    "last_result_size, started_at, ended_at, released_at, created_at "
+                    "FROM workers"
+                )
+                conn.execute("DROP TABLE workers")
+                conn.execute("ALTER TABLE workers_new RENAME TO workers")
+
     def _init_schema(self) -> None:
         # Fast path: avoid acquiring a SQLite write lock (BEGIN IMMEDIATE + DDL) on every
         # CLI invocation once the database is already at SCHEMA_VERSION in WAL mode.
@@ -689,6 +751,8 @@ class MaoStore:
                     self._migrate_v0_to_v2(conn)
                 if has_existing_tables and version < 3:
                     self._migrate_v2_to_v3(conn)
+                if has_existing_tables and version < 4:
+                    self._migrate_v3_to_v4(conn)
                 for stmt in _SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 if version < SCHEMA_VERSION:

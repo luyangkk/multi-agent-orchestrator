@@ -2415,6 +2415,130 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             finally:
                 proc.wait(timeout=5)
 
+    def test_f15_v3_to_v4_migration_and_numeric_check_constraints(self) -> None:
+        v3_dir = self.tmp_dir / "v3-state"
+        v3_dir.mkdir(parents=True, exist_ok=True)
+        db_path = v3_dir / "state.db"
+        now = "2026-02-01T12:00:00Z"
+
+        # Construct a genuine schema v3 database (with workers.created_at & active unique index,
+        # but WITHOUT numeric CHECK constraints on dispatches/workers).
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, name TEXT NOT NULL, objective TEXT NOT NULL DEFAULT '', "
+            "status TEXT NOT NULL CHECK(status IN ('active','stopped','completed')), metadata_json TEXT NOT NULL DEFAULT '{}', "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE tasks (task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), "
+            "slug TEXT NOT NULL, title TEXT NOT NULL, brief_path TEXT NOT NULL, task_dir TEXT NOT NULL, "
+            "result_file TEXT, status TEXT NOT NULL CHECK(status IN ('pending','ready','dispatched','running','completed','failed','blocked')), "
+            "pre_block_status TEXT, current_dispatch_id TEXT, "
+            "verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK(verification_status IN ('unverified','verified','internal-only')), "
+            "verification_notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, slug))"
+        )
+        conn.execute(
+            "CREATE TABLE task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(task_id), "
+            "depends_on_task_id TEXT NOT NULL REFERENCES tasks(task_id), PRIMARY KEY (task_id, depends_on_task_id))"
+        )
+        conn.execute(
+            "CREATE TABLE dispatches (dispatch_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(task_id), "
+            "run_id TEXT NOT NULL REFERENCES runs(run_id), attempt INTEGER NOT NULL, "
+            "retry_of TEXT REFERENCES dispatches(dispatch_id), change_summary TEXT NOT NULL DEFAULT '', "
+            "task_dir TEXT NOT NULL, brief_path TEXT NOT NULL, "
+            "status TEXT NOT NULL CHECK(status IN ('created','running','completed','failed','stopped','stalled','unverified','circuit_broken')), "
+            "failure_count INTEGER NOT NULL DEFAULT 0, last_failure TEXT, progress_note TEXT, progress_updated_at TEXT, "
+            "created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE workers (worker_id TEXT PRIMARY KEY, dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id), "
+            "task_id TEXT NOT NULL REFERENCES tasks(task_id), run_id TEXT NOT NULL REFERENCES runs(run_id), "
+            "adapter TEXT NOT NULL CHECK(adapter IN ('claude','agy','generic')), host TEXT NOT NULL DEFAULT 'local', "
+            "workdir TEXT NOT NULL, model TEXT, effort TEXT, permission_mode TEXT, "
+            "allowed_tools_json TEXT NOT NULL DEFAULT '[]', disallowed_tools_json TEXT NOT NULL DEFAULT '[]', "
+            "skip_permissions INTEGER NOT NULL DEFAULT 0, timeout_sec INTEGER NOT NULL, stall_timeout_sec INTEGER NOT NULL, "
+            "command_json TEXT NOT NULL, prompt_prefix TEXT, pid INTEGER, pgid INTEGER, supervisor_pid INTEGER, "
+            "log_file TEXT NOT NULL, result_file TEXT, "
+            "status TEXT NOT NULL CHECK(status IN ('starting','running','exited','stopped','timed_out','stalled','released','abandoned')), "
+            "exit_code INTEGER, termination_reason TEXT, stalled_alerted INTEGER NOT NULL DEFAULT 0, "
+            "last_heartbeat_at TEXT, last_log_size INTEGER NOT NULL DEFAULT 0, last_result_size INTEGER NOT NULL DEFAULT 0, "
+            "started_at TEXT, ended_at TEXT, released_at TEXT, created_at TEXT)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX idx_workers_one_active_per_task ON workers(task_id) "
+            "WHERE status IN ('starting', 'running', 'stalled')"
+        )
+        conn.execute("INSERT INTO runs VALUES ('run-v3', 'V3', 'Goal', 'active', '{}', ?, ?)", (now, now))
+        conn.execute(
+            "INSERT INTO tasks VALUES ('t-v3', 'run-v3', 'v3', 'V3 Task', '/tmp/TASK.md', '/tmp', NULL, "
+            "'running', NULL, 'd-v3-1', 'unverified', NULL, ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO dispatches VALUES ('d-v3-1', 't-v3', 'run-v3', 1, NULL, '', '/tmp', '/tmp/TASK.md', "
+            "'running', 0, NULL, NULL, NULL, ?, ?, NULL)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO workers VALUES ('wrk-d-v3-1', 'd-v3-1', 't-v3', 'run-v3', 'generic', 'local', '/tmp', "
+            "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"echo\"]', NULL, 1234, 1234, 5678, "
+            "'/tmp/w.log', NULL, 'running', NULL, NULL, 0, ?, 0, 0, ?, NULL, NULL, ?)",
+            (now, now, now),
+        )
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+        conn.close()
+
+        migrated = MaoStore(v3_dir)
+        self.assertEqual(migrated.get_dispatch("d-v3-1")["attempt"], 1)
+        self.assertEqual(migrated.get_worker("wrk-d-v3-1")["created_at"], now)
+
+        # Verify migrated v4 schema enforces numeric CHECKs AND preserves idx_workers_one_active_per_task
+        chk = sqlite3.connect(str(db_path))
+        self.assertEqual(chk.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual(chk.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertIsNotNone(
+            chk.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_workers_one_active_per_task'"
+            ).fetchone()
+        )
+        # attempt < 1 rejected at SQL level
+        with self.assertRaises(sqlite3.IntegrityError):
+            chk.execute(
+                "INSERT INTO dispatches VALUES ('d-bad-att', 't-v3', 'run-v3', 0, NULL, '', '/tmp', "
+                "'/tmp/TASK.md', 'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
+                (now,),
+            )
+        # failure_count < 0 rejected at SQL level
+        with self.assertRaises(sqlite3.IntegrityError):
+            chk.execute(
+                "INSERT INTO dispatches VALUES ('d-bad-fc', 't-v3', 'run-v3', 2, NULL, '', '/tmp', "
+                "'/tmp/TASK.md', 'created', -1, NULL, NULL, NULL, ?, NULL, NULL)",
+                (now,),
+            )
+        # timeout_sec <= 0 and stall_timeout_sec <= 0 rejected at SQL level
+        chk.execute(
+            "INSERT INTO dispatches VALUES ('d-v3-2', 't-v3', 'run-v3', 2, 'd-v3-1', '', '/tmp', "
+            "'/tmp/TASK.md', 'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
+            (now,),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            chk.execute(
+                "INSERT INTO workers VALUES ('wrk-bad-to', 'd-v3-2', 't-v3', 'run-v3', 'generic', 'local', '/tmp', "
+                "NULL, NULL, NULL, '[]', '[]', 0, 0, 30, '[\"echo\"]', NULL, NULL, NULL, NULL, "
+                "'/tmp/w2.log', NULL, 'exited', 0, 'normal_exit', 0, NULL, 0, 0, NULL, ?, NULL, ?)",
+                (now, now),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            chk.execute(
+                "INSERT INTO workers VALUES ('wrk-bad-stall', 'd-v3-2', 't-v3', 'run-v3', 'generic', 'local', '/tmp', "
+                "NULL, NULL, NULL, '[]', '[]', 0, 60, 0, '[\"echo\"]', NULL, NULL, NULL, NULL, "
+                "'/tmp/w2.log', NULL, 'exited', 0, 'normal_exit', 0, NULL, 0, 0, NULL, ?, NULL, ?)",
+                (now, now),
+            )
+        chk.close()
+
 
 if __name__ == "__main__":
     unittest.main()
