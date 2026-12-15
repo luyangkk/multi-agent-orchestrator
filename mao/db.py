@@ -45,8 +45,11 @@ from mao.models import (
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
     canonicalize_local_path,
+    compute_worker_liveness,
     ensure_private_dir,
+    get_process_start_token,
     harden_private_dir,
+    inspect_worker_process,
     is_pid_alive,
     normalize_task_path,
     utc_now_iso,
@@ -73,6 +76,9 @@ _ALLOWED_WORKER_UPDATE_FIELDS = frozenset(
         "started_at",
         "ended_at",
         "released_at",
+        "termination_pending",
+        "exit_confirmed_at",
+        "process_start_token",
     }
 )
 
@@ -161,7 +167,9 @@ _DISPATCHES_TABLE_SQL = """
         started_at TEXT,
         ended_at TEXT,
         launch_token TEXT,
-        upstream_dispatches_json TEXT
+        upstream_dispatches_json TEXT,
+        prior_worker_override INTEGER NOT NULL DEFAULT 0 CHECK(prior_worker_override IN (0, 1)),
+        prior_worker_override_json TEXT
     )
 """
 
@@ -199,7 +207,10 @@ _WORKERS_TABLE_SQL = """
         started_at TEXT,
         ended_at TEXT,
         released_at TEXT,
-        created_at TEXT
+        created_at TEXT,
+        termination_pending INTEGER NOT NULL DEFAULT 0 CHECK(termination_pending IN (0, 1)),
+        exit_confirmed_at TEXT,
+        process_start_token TEXT
     )
 """
 
@@ -336,6 +347,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_dispatches_run ON dispatches(run_id)",
     "CREATE INDEX IF NOT EXISTS idx_workers_run_status ON workers(run_id, status)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_one_active_per_task ON workers(task_id) WHERE status IN ('starting', 'running', 'stalled')",
+    "CREATE INDEX IF NOT EXISTS idx_workers_termination_pending ON workers(run_id, termination_pending) WHERE termination_pending = 1",
     "CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(run_id, recipient, acked_at)",
     "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id)",
     "CREATE INDEX IF NOT EXISTS idx_gates_task_status ON gates(task_id, status)",
@@ -462,6 +474,13 @@ def _deserialize_worker(row: sqlite3.Row) -> dict[str, Any]:
         "ended_at": row["ended_at"],
         "released_at": row["released_at"],
         "created_at": row["created_at"] if "created_at" in keys else None,
+        "termination_pending": (
+            bool(row["termination_pending"]) if "termination_pending" in keys else False
+        ),
+        "exit_confirmed_at": row["exit_confirmed_at"] if "exit_confirmed_at" in keys else None,
+        "process_start_token": (
+            row["process_start_token"] if "process_start_token" in keys else None
+        ),
     }
 
 
@@ -1051,6 +1070,51 @@ class MaoStore:
                     "ALTER TABLE dispatches ADD COLUMN upstream_dispatches_json TEXT"
                 )
 
+    def _migrate_v5_to_v6(self, conn: sqlite3.Connection) -> None:
+        """Upgrade a schema v5 database to schema v6 adding termination_pending, exit_confirmed_at, process_start_token, and prior-worker overrides."""
+        if self._table_exists(conn, "dispatches"):
+            disp_cols = self._table_columns(conn, "dispatches")
+            if "prior_worker_override" not in disp_cols:
+                conn.execute(
+                    "ALTER TABLE dispatches ADD COLUMN prior_worker_override "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(prior_worker_override IN (0, 1))"
+                )
+            if "prior_worker_override_json" not in disp_cols:
+                conn.execute(
+                    "ALTER TABLE dispatches ADD COLUMN prior_worker_override_json TEXT"
+                )
+
+        if self._table_exists(conn, "workers"):
+            wrk_cols = self._table_columns(conn, "workers")
+            if "termination_pending" not in wrk_cols:
+                conn.execute(
+                    "ALTER TABLE workers ADD COLUMN termination_pending "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(termination_pending IN (0, 1))"
+                )
+            if "exit_confirmed_at" not in wrk_cols:
+                conn.execute("ALTER TABLE workers ADD COLUMN exit_confirmed_at TEXT")
+            if "process_start_token" not in wrk_cols:
+                conn.execute("ALTER TABLE workers ADD COLUMN process_start_token TEXT")
+
+            # Backfill exit_confirmed_at strictly for unambiguously confirmed exits:
+            # spawn_failed (never launched) and confirmed remote normal_exit (< 128, != 124).
+            # Leave ambiguous pre-claim supervisor_crashed / startup_timeout and local/remote
+            # stopped/timed_out/abandoned/124/>=128 rows NULL so live checks/guards apply.
+            conn.execute(
+                "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
+                "WHERE exit_confirmed_at IS NULL "
+                "AND status IN ('exited', 'released') "
+                "AND termination_reason = 'spawn_failed'"
+            )
+            conn.execute(
+                "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
+                "WHERE exit_confirmed_at IS NULL "
+                "AND host != 'local' "
+                "AND status IN ('exited', 'released') "
+                "AND termination_reason = 'normal_exit' "
+                "AND exit_code IS NOT NULL AND exit_code >= 0 AND exit_code < 128 AND exit_code != 124"
+            )
+
     def _run_schema_migrations(
         self,
         conn: sqlite3.Connection,
@@ -1066,6 +1130,8 @@ class MaoStore:
             self._migrate_v3_to_v4(conn)
         if has_existing_tables and version < 5:
             self._migrate_v4_to_v5(conn)
+        if has_existing_tables and version < 6:
+            self._migrate_v5_to_v6(conn)
 
     @classmethod
     def inspect_upgrade_conflicts(
@@ -1210,12 +1276,15 @@ class MaoStore:
                                 continue
                             if w["planned_action"] != "retire":
                                 continue
+                            exit_conf = now if w["liveness"] == "exited" else None
                             conn.execute(
                                 "UPDATE workers SET status = 'exited', "
                                 "ended_at = COALESCE(ended_at, ?), "
-                                "termination_reason = COALESCE(termination_reason, 'legacy_upgrade_retired') "
+                                "termination_reason = COALESCE(termination_reason, 'legacy_upgrade_retired'), "
+                                "termination_pending = 0, "
+                                "exit_confirmed_at = COALESCE(exit_confirmed_at, ?) "
                                 "WHERE worker_id = ? AND status IN ('starting', 'running', 'stalled')",
-                                (now, w["worker_id"]),
+                                (now, exit_conf, w["worker_id"]),
                             )
                             disp_row = conn.execute(
                                 "SELECT dispatch_id, task_id, status FROM dispatches WHERE dispatch_id = ?",
@@ -1581,6 +1650,10 @@ class MaoStore:
         upstream_dispatches = (
             json.loads(upstream_raw) if upstream_raw is not None else None
         )
+        override_raw = (
+            row["prior_worker_override_json"] if "prior_worker_override_json" in keys else None
+        )
+        override_details = json.loads(override_raw) if override_raw is not None else None
         return {
             "dispatch_id": dispatch_id,
             "task_id": row["task_id"],
@@ -1597,6 +1670,10 @@ class MaoStore:
             "progress_updated_at": row["progress_updated_at"] if "progress_updated_at" in keys else None,
             "launch_token": row["launch_token"] if "launch_token" in keys else None,
             "upstream_dispatches": upstream_dispatches,
+            "prior_worker_override": (
+                bool(row["prior_worker_override"]) if "prior_worker_override" in keys else False
+            ),
+            "prior_worker_override_details": override_details,
             "created_at": row["created_at"],
             "started_at": row["started_at"],
             "ended_at": row["ended_at"],
@@ -2032,7 +2109,7 @@ class MaoStore:
             ).fetchone()["cnt"]
             active_workers = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM workers "
-                "WHERE run_id = ? AND status IN ('starting', 'running', 'stalled')",
+                "WHERE run_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1)",
                 (run_id,),
             ).fetchone()["cnt"]
             unacked_messages = conn.execute(
@@ -2088,7 +2165,7 @@ class MaoStore:
             self._get_run_row(conn, run_id)
             active_workers = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM workers "
-                "WHERE run_id = ? AND status IN ('starting', 'running', 'stalled')",
+                "WHERE run_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1)",
                 (run_id,),
             ).fetchone()["cnt"]
             if active_workers > 0:
@@ -2273,18 +2350,20 @@ class MaoStore:
                     details={"task_id": task_id, "status": task_row["status"]},
                 )
             active_worker = conn.execute(
-                "SELECT worker_id, status FROM workers "
-                "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                "SELECT worker_id, status, termination_pending FROM workers "
+                "WHERE task_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1) LIMIT 1",
                 (task_id,),
             ).fetchone()
             if active_worker is not None:
                 raise ConflictError(
                     f"Cannot add dependency to task {task_id!r} while worker "
-                    f"{active_worker['worker_id']!r} is active (status={active_worker['status']!r})",
+                    f"{active_worker['worker_id']!r} is active or terminating "
+                    f"(status={active_worker['status']!r}, termination_pending={bool(active_worker['termination_pending'])})",
                     details={
                         "task_id": task_id,
                         "worker_id": active_worker["worker_id"],
                         "worker_status": active_worker["status"],
+                        "termination_pending": bool(active_worker["termination_pending"]),
                     },
                 )
             ingestable_disp = self._has_ingestable_dispatch_conn(conn, task_row)
@@ -2464,15 +2543,19 @@ class MaoStore:
                     details={"run_id": run_row["run_id"], "run_status": run_row["status"]},
                 )
             active_worker = conn.execute(
-                "SELECT worker_id, status FROM workers "
-                "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                "SELECT worker_id, status, termination_pending FROM workers "
+                "WHERE task_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1) LIMIT 1",
                 (task_id,),
             ).fetchone()
             if active_worker is not None:
                 raise ConflictError(
                     f"Cannot reopen task {task_id!r} while worker {active_worker['worker_id']!r} "
-                    f"is active (status={active_worker['status']!r}); stop or settle it first.",
-                    details={"worker_id": active_worker["worker_id"]},
+                    f"is active or terminating (status={active_worker['status']!r}, "
+                    f"termination_pending={bool(active_worker['termination_pending'])}); stop or settle it first.",
+                    details={
+                        "worker_id": active_worker["worker_id"],
+                        "termination_pending": bool(active_worker["termination_pending"]),
+                    },
                 )
             open_gates = self._open_gate_ids(conn, task_id)
             if open_gates:
@@ -2498,7 +2581,7 @@ class MaoStore:
                     for r in conn.execute(
                         f"SELECT DISTINCT task_id FROM workers "
                         f"WHERE task_id IN ({placeholders}) "
-                        f"AND status IN ('starting', 'running', 'stalled')",
+                        f"AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1)",
                         tuple(downstream_ids),
                     ).fetchall()
                 }
@@ -2772,6 +2855,7 @@ class MaoStore:
         change_summary: str = "",
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
+        override_prior_worker: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(change_summary, str):
             raise ValidationError("change_summary must be a string")
@@ -2818,6 +2902,37 @@ class MaoStore:
                     f"Task {task_id!r} already has an active worker "
                     f"({active_worker['worker_id']}, status={active_worker['status']})",
                     details={"worker_id": active_worker["worker_id"]},
+                )
+
+            pending_term_rows = conn.execute(
+                "SELECT worker_id, dispatch_id, status, host, pid, pgid FROM workers "
+                "WHERE task_id = ? AND termination_pending = 1 ORDER BY rowid ASC",
+                (task_id,),
+            ).fetchall()
+            if pending_term_rows:
+                pending_list = [
+                    {
+                        "worker_id": r["worker_id"],
+                        "dispatch_id": r["dispatch_id"],
+                        "status": r["status"],
+                        "host": r["host"],
+                        "pid": r["pid"],
+                        "pgid": r["pgid"],
+                        "termination_pending": True,
+                    }
+                    for r in pending_term_rows
+                ]
+                first = pending_list[0]
+                raise ConflictError(
+                    f"Task {task_id!r} has prior worker {first['worker_id']!r} "
+                    f"(status={first['status']!r}) with termination still pending; "
+                    "wait for process-group termination to finish or run 'mao worker stop' / 'mao check' first.",
+                    details={
+                        "task_id": task_id,
+                        "reason": "termination_pending",
+                        "worker_id": first["worker_id"],
+                        "blocking_workers": pending_list,
+                    },
                 )
 
             if not allow_supersede_created:
@@ -2905,6 +3020,100 @@ class MaoStore:
                 resolved_retry_of = None
                 inherited_failures = 0
 
+            # Guard against overlapping duplicate agents: verify every prior worker on this
+            # task without exit_confirmed_at is confirmed exited, or require explicit audited override.
+            previously_overridden_ids: set[str] = set()
+            for ov_row in conn.execute(
+                "SELECT prior_worker_override_json FROM dispatches "
+                "WHERE task_id = ? AND prior_worker_override = 1 "
+                "AND prior_worker_override_json IS NOT NULL",
+                (task_id,),
+            ).fetchall():
+                try:
+                    ov_parsed = json.loads(ov_row["prior_worker_override_json"])
+                    if isinstance(ov_parsed, dict):
+                        for item in ov_parsed.get("overridden_workers") or []:
+                            if isinstance(item, dict) and item.get("worker_id"):
+                                previously_overridden_ids.add(str(item["worker_id"]))
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            unconfirmed_rows = conn.execute(
+                "SELECT * FROM workers "
+                "WHERE task_id = ? AND status NOT IN ('starting', 'running', 'stalled') "
+                "AND termination_pending = 0 AND exit_confirmed_at IS NULL "
+                "ORDER BY rowid ASC",
+                (task_id,),
+            ).fetchall()
+            blocking_workers: list[dict[str, Any]] = []
+            for w_row in unconfirmed_rows:
+                w_obj = _deserialize_worker(w_row)
+                pinfo = inspect_worker_process(
+                    w_obj.get("pid"),
+                    w_obj.get("pgid"),
+                    expected_start_token=w_obj.get("process_start_token"),
+                )
+                sup_alive = is_pid_alive(w_obj.get("supervisor_pid"))
+                liveness = compute_worker_liveness(
+                    w_obj,
+                    pid_alive=pinfo["leader_alive"],
+                    sup_alive=sup_alive,
+                    pgid_alive=pinfo["pgid_alive"],
+                )
+                if liveness == "exited":
+                    conn.execute(
+                        "UPDATE workers SET exit_confirmed_at = COALESCE(exit_confirmed_at, ?) "
+                        "WHERE worker_id = ?",
+                        (now, w_obj["worker_id"]),
+                    )
+                    continue
+                if liveness == "unverifiable" and w_obj["worker_id"] in previously_overridden_ids:
+                    continue
+                blocking_workers.append(
+                    {
+                        "worker_id": w_obj["worker_id"],
+                        "dispatch_id": w_obj["dispatch_id"],
+                        "status": w_obj["status"],
+                        "termination_reason": w_obj.get("termination_reason"),
+                        "host": w_obj["host"],
+                        "pid": w_obj.get("pid"),
+                        "pgid": w_obj.get("pgid"),
+                        "liveness": liveness,
+                        "pid_alive": pinfo["leader_alive"],
+                        "pgid_alive": pinfo["pgid_alive"],
+                        "termination_pending": bool(w_obj.get("termination_pending")),
+                    }
+                )
+
+            override_flag = 0
+            override_json: str | None = None
+            if blocking_workers:
+                if not override_prior_worker:
+                    summary_parts = [
+                        f"{bw['worker_id']} (status={bw['status']}, liveness={bw['liveness']}, host={bw['host']})"
+                        for bw in blocking_workers
+                    ]
+                    raise ConflictError(
+                        f"Cannot dispatch task {task_id!r} while prior worker(s) are still live or unverifiable: "
+                        f"{', '.join(summary_parts)}. "
+                        "Confirm the prior process group has exited (or stop it) before retrying, "
+                        "or pass --override-prior-worker to record an explicit audited override.",
+                        details={
+                            "task_id": task_id,
+                            "reason": "prior_worker_not_confirmed_exited",
+                            "blocking_workers": blocking_workers,
+                        },
+                    )
+                override_flag = 1
+                override_json = json.dumps(
+                    {
+                        "overridden_workers": blocking_workers,
+                        "overridden_at": now,
+                        "change_summary": change_summary,
+                    },
+                    sort_keys=True,
+                )
+
             if explicit_id is not None:
                 if conn.execute(
                     "SELECT 1 FROM dispatches WHERE dispatch_id = ?", (explicit_id,)
@@ -2947,8 +3156,9 @@ class MaoStore:
                     "INSERT INTO dispatches "
                     "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
                     "task_dir, brief_path, status, failure_count, launch_token, "
-                    "upstream_dispatches_json, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?)",
+                    "upstream_dispatches_json, prior_worker_override, prior_worker_override_json, "
+                    "created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?)",
                     (
                         final_dispatch_id,
                         task_id,
@@ -2961,6 +3171,8 @@ class MaoStore:
                         inherited_failures,
                         launch_token,
                         upstream_snapshot_json,
+                        override_flag,
+                        override_json,
                         now,
                     ),
                 )
@@ -2972,6 +3184,32 @@ class MaoStore:
                 "updated_at = ? WHERE task_id = ?",
                 (final_dispatch_id, now, task_id),
             )
+            if override_flag:
+                ov_desc = ", ".join(
+                    f"{bw['worker_id']} ({bw['status']}/{bw['liveness']}@{bw['host']})"
+                    for bw in blocking_workers
+                )
+                self._send_message_conn(
+                    conn,
+                    task_row["run_id"],
+                    "info",
+                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
+                    sender=DEFAULT_COORDINATOR_RECIPIENT,
+                    task_id=task_id,
+                    dispatch_id=final_dispatch_id,
+                    subject=f"Prior worker liveness override: {task_row['slug']}",
+                    body=(
+                        f"Dispatch {final_dispatch_id} created with explicit --override-prior-worker "
+                        f"while prior worker(s) were not confirmed exited: {ov_desc}."
+                    ),
+                    payload={
+                        "reason": "prior_worker_override",
+                        "dispatch_id": final_dispatch_id,
+                        "task_id": task_id,
+                        "overridden_workers": blocking_workers,
+                        "change_summary": change_summary,
+                    },
+                )
             return self._hydrate_dispatch(
                 conn, self._get_dispatch_row(conn, final_dispatch_id)
             )
@@ -3141,6 +3379,9 @@ class MaoStore:
         pgid: int | None = None,
         supervisor_pid: int | None = None,
         status: str = "starting",
+        termination_pending: bool = False,
+        exit_confirmed_at: str | None = None,
+        process_start_token: str | None = None,
     ) -> dict[str, Any]:
         _validate_enum(adapter, ADAPTER_NAMES, "adapter")
         _validate_enum(status, WORKER_STATUSES, "worker status")
@@ -3176,6 +3417,13 @@ class MaoStore:
         now = utc_now_iso()
         started_at = now if status == "running" else None
         last_heartbeat_at = now if status == "running" else None
+        effective_start_token = process_start_token
+        if (
+            effective_start_token is None
+            and pid is not None
+            and status in _ACTIVE_WORKER_STATUSES
+        ):
+            effective_start_token = get_process_start_token(pid)
 
         with self._connect(write=True) as conn:
             dispatch_row = self._get_dispatch_row(conn, dispatch_id)
@@ -3240,8 +3488,8 @@ class MaoStore:
                     "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
                     "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
                     "pid, pgid, supervisor_pid, log_file, result_file, status, last_heartbeat_at, "
-                    "started_at, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "started_at, created_at, termination_pending, exit_confirmed_at, process_start_token) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         final_worker_id,
                         dispatch_id,
@@ -3269,6 +3517,9 @@ class MaoStore:
                         last_heartbeat_at,
                         started_at,
                         now,
+                        int(bool(termination_pending)),
+                        exit_confirmed_at,
+                        effective_start_token,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -3299,6 +3550,7 @@ class MaoStore:
         change_summary: str = "",
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
+        override_prior_worker: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically create a dispatch and register its worker in one write transaction."""
         with self._connect(write=True):
@@ -3308,6 +3560,7 @@ class MaoStore:
                 change_summary=change_summary,
                 dispatch_id=dispatch_id,
                 allow_supersede_created=allow_supersede_created,
+                override_prior_worker=override_prior_worker,
             )
             worker_kwargs = build_worker_kwargs(dispatch)
             worker = self.register_worker(dispatch["dispatch_id"], **worker_kwargs)
@@ -3339,9 +3592,10 @@ class MaoStore:
             return [_deserialize_worker(r) for r in rows]
 
     def list_workers_needing_refresh(self, run_id: str | None = None) -> list[dict[str, Any]]:
-        """Return active workers plus terminal workers whose dispatch is still nonterminal."""
+        """Return active workers, workers with pending termination, plus terminal workers with nonterminal dispatches."""
         clauses = [
             "(w.status IN ('starting', 'running', 'stalled') "
+            "OR w.termination_pending = 1 "
             "OR d.status IN ('created', 'running', 'stalled'))"
         ]
         params: list[Any] = []
@@ -3427,6 +3681,8 @@ class MaoStore:
             updates: dict[str, Any] = dict(fields)
             if "stalled_alerted" in updates:
                 updates["stalled_alerted"] = int(bool(updates["stalled_alerted"]))
+            if "termination_pending" in updates:
+                updates["termination_pending"] = int(bool(updates["termination_pending"]))
             if (
                 updates.get("status") == "running"
                 and "started_at" not in updates
@@ -3475,6 +3731,7 @@ class MaoStore:
         started_at: str | None = None,
         last_log_size: int = 0,
         last_result_size: int = 0,
+        process_start_token: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Atomically transition a 'starting' worker to 'running'; returns (claimed, worker)."""
         now = started_at or utc_now_iso()
@@ -3492,7 +3749,8 @@ class MaoStore:
                 conn.execute(
                     "UPDATE workers SET status = 'stopped', ended_at = COALESCE(ended_at, ?), "
                     "termination_reason = COALESCE(termination_reason, 'dispatch_settled'), "
-                    "supervisor_pid = COALESCE(supervisor_pid, ?) "
+                    "supervisor_pid = COALESCE(supervisor_pid, ?), "
+                    "termination_pending = 0 "
                     "WHERE worker_id = ? AND status = 'starting'",
                     (now, supervisor_pid, actual_worker_id),
                 )
@@ -3501,7 +3759,8 @@ class MaoStore:
                 "UPDATE workers SET status = 'running', pid = ?, pgid = ?, "
                 "supervisor_pid = COALESCE(supervisor_pid, ?), "
                 "started_at = COALESCE(started_at, ?), last_heartbeat_at = ?, "
-                "last_log_size = ?, last_result_size = ? "
+                "last_log_size = ?, last_result_size = ?, "
+                "process_start_token = COALESCE(?, process_start_token) "
                 "WHERE worker_id = ? AND status = 'starting'",
                 (
                     pid,
@@ -3511,6 +3770,7 @@ class MaoStore:
                     now,
                     last_log_size,
                     last_result_size,
+                    process_start_token,
                     actual_worker_id,
                 ),
             )
@@ -3571,6 +3831,8 @@ class MaoStore:
         last_log_size: int | None = None,
         last_result_size: int | None = None,
         allowed_from: tuple[str, ...] = ACTIVE_WORKER_STATUSES,
+        termination_pending: bool | None = None,
+        exit_confirmed_at: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Atomically claim a terminal transition for a worker; returns (claimed, worker)."""
         _validate_enum(status, TERMINAL_WORKER_STATUSES, "terminal worker status")
@@ -3583,8 +3845,32 @@ class MaoStore:
             if row["status"] not in allowed_from:
                 return False, _deserialize_worker(row)
 
-            assignments = ["status = ?", "ended_at = COALESCE(ended_at, ?)"]
-            params: list[Any] = [status, now]
+            term_pending_val = int(bool(termination_pending)) if termination_pending is not None else 0
+            eff_exit_confirmed = exit_confirmed_at
+            if eff_exit_confirmed is None and not term_pending_val:
+                if status == "exited" and termination_reason == "spawn_failed":
+                    eff_exit_confirmed = now
+                elif status == "exited" and termination_reason == "normal_exit":
+                    if row["host"] != "local":
+                        if (
+                            isinstance(exit_code, int)
+                            and not isinstance(exit_code, bool)
+                            and 0 <= exit_code < 128
+                            and exit_code != 124
+                        ):
+                            eff_exit_confirmed = now
+                    elif row["pid"] is None and row["pgid"] is None:
+                        eff_exit_confirmed = now
+
+            assignments = [
+                "status = ?",
+                "ended_at = COALESCE(ended_at, ?)",
+                "termination_pending = ?",
+            ]
+            params: list[Any] = [status, now, term_pending_val]
+            if eff_exit_confirmed is not None:
+                assignments.append("exit_confirmed_at = COALESCE(exit_confirmed_at, ?)")
+                params.append(eff_exit_confirmed)
             if exit_code is not None:
                 assignments.append("exit_code = ?")
                 params.append(exit_code)
@@ -3628,6 +3914,8 @@ class MaoStore:
         task_only_if_statuses: tuple[str, ...] | None = None,
         respect_open_gates: bool = True,
         skip_dispatch_if_receipt: bool = False,
+        termination_pending: bool | None = None,
+        exit_confirmed_at: str | None = None,
         message_builder: Callable[
             [dict[str, Any], dict[str, Any], bool], dict[str, Any] | None
         ]
@@ -3645,6 +3933,8 @@ class MaoStore:
                 last_log_size=last_log_size,
                 last_result_size=last_result_size,
                 allowed_from=allowed_from,
+                termination_pending=termination_pending,
+                exit_confirmed_at=exit_confirmed_at,
             )
             dispatch_id = worker["dispatch_id"]
             has_rcpt = self.has_receipt(dispatch_id)
@@ -3696,20 +3986,65 @@ class MaoStore:
                 "message": message,
             }
 
-    def release_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
+    def confirm_worker_exit(
+        self,
+        worker_or_dispatch_id: str,
+        *,
+        confirmed_at: str | None = None,
+        clear_termination_pending: bool = True,
+        mark_exit_confirmed: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically clear termination_pending and/or record exit_confirmed_at on a terminal worker."""
+        now = confirmed_at or utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = self._get_worker_row(conn, worker_or_dispatch_id)
+            actual_worker_id = row["worker_id"]
+            if row["status"] in _ACTIVE_WORKER_STATUSES:
+                return _deserialize_worker(row)
+            assignments: list[str] = []
+            params: list[Any] = []
+            if clear_termination_pending:
+                assignments.append("termination_pending = 0")
+            if mark_exit_confirmed:
+                assignments.append("exit_confirmed_at = COALESCE(exit_confirmed_at, ?)")
+                params.append(now)
+            if assignments:
+                params.append(actual_worker_id)
+                conn.execute(
+                    f"UPDATE workers SET {', '.join(assignments)} WHERE worker_id = ?",
+                    tuple(params),
+                )
+            return _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+
+    def release_worker(
+        self, worker_or_dispatch_id: str, *, mark_exit_confirmed: bool = False
+    ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
             row = self._get_worker_row(conn, worker_or_dispatch_id)
-            if row["status"] in _ACTIVE_WORKER_STATUSES:
+            if row["status"] in _ACTIVE_WORKER_STATUSES or bool(row["termination_pending"]):
                 raise ConflictError(
-                    f"Cannot release active worker {row['worker_id']!r} "
-                    f"(status={row['status']!r})"
+                    f"Cannot release active or terminating worker {row['worker_id']!r} "
+                    f"(status={row['status']!r}, termination_pending={bool(row['termination_pending'])})",
+                    details={
+                        "worker_id": row["worker_id"],
+                        "status": row["status"],
+                        "termination_pending": bool(row["termination_pending"]),
+                    },
                 )
-            conn.execute(
-                "UPDATE workers SET status = 'released', released_at = COALESCE(released_at, ?), "
-                "ended_at = COALESCE(ended_at, ?) WHERE worker_id = ?",
-                (now, now, row["worker_id"]),
-            )
+            if mark_exit_confirmed:
+                conn.execute(
+                    "UPDATE workers SET status = 'released', released_at = COALESCE(released_at, ?), "
+                    "ended_at = COALESCE(ended_at, ?), exit_confirmed_at = COALESCE(exit_confirmed_at, ?) "
+                    "WHERE worker_id = ?",
+                    (now, now, now, row["worker_id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE workers SET status = 'released', released_at = COALESCE(released_at, ?), "
+                    "ended_at = COALESCE(ended_at, ?) WHERE worker_id = ?",
+                    (now, now, row["worker_id"]),
+                )
             return _deserialize_worker(self._get_worker_row(conn, row["worker_id"]))
 
     # ------------------------------------------------------------------
@@ -4112,18 +4447,20 @@ class MaoStore:
             if task_row["status"] == "completed":
                 raise ConflictError("Cannot create gate on a completed task")
             active_worker = conn.execute(
-                "SELECT worker_id, status FROM workers "
-                "WHERE task_id = ? AND status IN ('starting', 'running', 'stalled') LIMIT 1",
+                "SELECT worker_id, status, termination_pending FROM workers "
+                "WHERE task_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1) LIMIT 1",
                 (task_id,),
             ).fetchone()
             if active_worker is not None:
                 raise ConflictError(
                     f"Cannot create gate on task {task_id!r} while worker {active_worker['worker_id']!r} "
-                    f"is active (status={active_worker['status']!r}); stop or settle it first.",
+                    f"is active or terminating (status={active_worker['status']!r}, "
+                    f"termination_pending={bool(active_worker['termination_pending'])}); stop or settle it first.",
                     details={
                         "task_id": task_id,
                         "worker_id": active_worker["worker_id"],
                         "worker_status": active_worker["status"],
+                        "termination_pending": bool(active_worker["termination_pending"]),
                     },
                 )
 

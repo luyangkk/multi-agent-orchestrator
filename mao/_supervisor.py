@@ -7,6 +7,8 @@ import errno
 import json
 import os
 from pathlib import Path
+import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -27,7 +29,12 @@ from mao.models import (
     _is_proc_stat_dead,
     canonicalize_local_path,
     ensure_private_dir,
+    get_process_start_token,
+    inspect_worker_process,
+    is_confirmed_remote_exit,
+    is_pgid_alive,
     is_pid_alive,
+    list_live_pgid_pids,
     open_regular_nofollow,
     read_bounded_utf8_fd,
     utc_now_iso,
@@ -35,6 +42,107 @@ from mao.models import (
 
 _POLL_INTERVAL_SEC = 0.2
 _TERMINATE_GRACE_SEC = 2.0
+
+# Pipe-synchronized pre-exec helper (P0-01): waits for positive ACK byte (b"G") from
+# supervisor after (pid, pgid, process_start_token) commits to SQLite before calling
+# os.execvp. On EOF (supervisor SIGKILL/OOM or lost claim), exits without executing agent.
+# err_fd is marked non-inheritable (FD_CLOEXEC) so successful execve closes it atomically.
+_EXEC_ACK_HELPER = (
+    "import os, sys\n"
+    "ack_fd = int(sys.argv[1])\n"
+    "err_fd = int(sys.argv[2])\n"
+    "cmd = sys.argv[3:]\n"
+    "try:\n"
+    "    os.set_inheritable(err_fd, False)\n"
+    "    data = b''\n"
+    "    while not data:\n"
+    "        try:\n"
+    "            chunk = os.read(ack_fd, 1)\n"
+    "        except InterruptedError:\n"
+    "            continue\n"
+    "        if not chunk:\n"
+    "            os._exit(0)\n"
+    "        data = chunk\n"
+    "    try:\n"
+    "        os.close(ack_fd)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    if data != b'G' or not cmd:\n"
+    "        os._exit(0)\n"
+    "    os.execvp(cmd[0], cmd)\n"
+    "except OSError as exc:\n"
+    "    try:\n"
+    "        msg = f'{exc.errno or 0}:{type(exc).__name__}:{exc}'.encode('utf-8', 'replace')\n"
+    "        os.write(err_fd, msg)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    os._exit(127 if isinstance(exc, FileNotFoundError) else 126)\n"
+    "except BaseException:\n"
+    "    os._exit(126)\n"
+)
+
+
+def _close_fd(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _preflight_exec_target(
+    exec_command: list[str], *, cwd: str | None, env: dict[str, str]
+) -> None:
+    """Validate cwd and executable before spawning the pre-exec helper so missing binaries fail before DB claim."""
+    if cwd is not None:
+        if not os.path.exists(cwd):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", cwd)
+        if not os.path.isdir(cwd):
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", cwd)
+    if not exec_command or not exec_command[0]:
+        raise FileNotFoundError(errno.ENOENT, "Empty command")
+    exe = exec_command[0]
+    has_sep = os.sep in exe or (os.altsep is not None and os.altsep in exe)
+    if has_sep:
+        target = Path(exe) if os.path.isabs(exe) else (Path(cwd) / exe if cwd else Path(exe))
+        if not target.exists():
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", exe)
+        if target.is_dir():
+            raise PermissionError(errno.EACCES, "Is a directory", exe)
+        if not os.access(str(target), os.X_OK):
+            raise PermissionError(errno.EACCES, "Permission denied", exe)
+    else:
+        if shutil.which(exe, path=env.get("PATH")) is None:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", exe)
+
+
+def _read_exec_err_pipe(err_r: int, *, timeout_sec: float = 5.0) -> bytes:
+    """Read any OSError report from the pre-exec helper's FD_CLOEXEC error pipe."""
+    chunks: list[bytes] = []
+    deadline = time.monotonic() + max(0.1, timeout_sec)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            ready, _, _ = select.select([err_r], [], [], remaining)
+        except (InterruptedError, ValueError, OSError):
+            break
+        if not ready:
+            break
+        try:
+            data = os.read(err_r, 4096)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+        if sum(len(c) for c in chunks) >= 4096:
+            break
+    return b"".join(chunks)
 
 
 def _safe_getpgid(pid: int) -> int:
@@ -60,6 +168,14 @@ def _signal_target(pid: int | None, pgid: int | None, sig: int) -> bool:
             pass
         except OSError:
             pass
+        if not sent:
+            for member_pid in list_live_pgid_pids(pgid):
+                if member_pid != own_pid:
+                    try:
+                        os.kill(member_pid, sig)
+                        sent = True
+                    except OSError:
+                        pass
 
     if not sent and pid is not None and pid > 0 and pid != own_pid:
         try:
@@ -81,12 +197,46 @@ def terminate_process_group(
     *,
     grace_sec: float = _TERMINATE_GRACE_SEC,
     proc: subprocess.Popen[bytes] | None = None,
+    expected_start_token: str | None = None,
 ) -> int | None:
-    """Terminate a child process group with SIGTERM, escalating to SIGKILL after grace_sec."""
+    """Terminate a child process group with SIGTERM, escalating to SIGKILL after grace_sec.
+
+    Tracks all live non-zombie members of the owned PGID so that a leader exiting early
+    on SIGTERM cannot hide surviving descendants from SIGKILL escalation. When called
+    without an owned Popen handle and expected_start_token is provided, verifies leader
+    process identity before signalling to guard against OS PID recycling.
+    """
+    own_pgid = os.getpgrp()
+    has_owned_pgid = pgid is not None and pgid > 0 and pgid != own_pgid
+
+    if proc is None and expected_start_token is not None and pid is not None:
+        initial_info = inspect_worker_process(
+            pid,
+            pgid,
+            expected_start_token=expected_start_token,
+            check_pgid=has_owned_pgid,
+        )
+        if initial_info["pid_recycled"]:
+            return None
+
     def _still_running() -> bool:
         if proc is not None:
-            return proc.poll() is None
-        return is_pid_alive(pid)
+            leader_alive = proc.poll() is None
+            group_alive = is_pgid_alive(pgid) if has_owned_pgid else False
+            return bool(leader_alive or group_alive)
+        if expected_start_token is not None and pid is not None:
+            info = inspect_worker_process(
+                pid,
+                pgid,
+                expected_start_token=expected_start_token,
+                check_pgid=has_owned_pgid,
+            )
+            if info["pid_recycled"]:
+                return False
+            return bool(info["group_alive"])
+        leader_alive = is_pid_alive(pid)
+        group_alive = is_pgid_alive(pgid) if has_owned_pgid else False
+        return bool(leader_alive or group_alive)
 
     if not _still_running():
         return proc.returncode if proc is not None else None
@@ -100,15 +250,14 @@ def terminate_process_group(
 
     if _still_running():
         _signal_target(pid, pgid, signal.SIGKILL)
-        if proc is not None:
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline and _still_running():
+            time.sleep(0.05)
+        if proc is not None and proc.poll() is None:
             try:
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 pass
-        else:
-            kill_deadline = time.monotonic() + 0.5
-            while time.monotonic() < kill_deadline and is_pid_alive(pid):
-                time.sleep(0.05)
 
     return proc.returncode if proc is not None else None
 
@@ -431,6 +580,7 @@ def settle_exited_worker(
     receipt_file: str | None = None,
     allowed_from: tuple[str, ...] = ACTIVE_WORKER_STATUSES,
     backfill_on_miss: bool = False,
+    exit_confirmed_at: str | None = None,
 ) -> dict[str, Any]:
     """Atomically claim 'exited', auto-ingest receipt if present, or settle unverified."""
     now = ended_at or utc_now_iso()
@@ -444,6 +594,8 @@ def settle_exited_worker(
             last_log_size=last_log_size,
             last_result_size=last_result_size,
             allowed_from=allowed_from,
+            termination_pending=False,
+            exit_confirmed_at=exit_confirmed_at,
         )
         dispatch_id = worker_after["dispatch_id"]
         task_id = worker_after["task_id"]
@@ -901,6 +1053,8 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             exit_code=126,
             ended_at=now,
             termination_reason="spawn_failed",
+            termination_pending=False,
+            exit_confirmed_at=now,
             last_log_size=0,
             last_result_size=_local_result_size(),
             last_failure=f"Refused unsafe or unopenable log file {log_file}: {exc}",
@@ -956,6 +1110,8 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 exit_code=126,
                 ended_at=now,
                 termination_reason="spawn_failed",
+                termination_pending=False,
+                exit_confirmed_at=now,
                 last_log_size=_stat_size(log_file, follow_symlinks=False),
                 last_result_size=_local_result_size(),
                 last_failure=f"Refused pre-existing receipt file {receipt_file}",
@@ -964,20 +1120,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             )
             return 1
 
-        try:
-            proc = subprocess.Popen(
-                exec_command,
-                cwd=workdir if host == "local" else None,
-                env=merged_env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            _write_log_line(log_fh, f"[mao supervisor] failed to start worker: {exc}\n")
-            now = utc_now_iso()
-            rc = 127 if isinstance(exc, FileNotFoundError) else 126
+        def _settle_spawn_failure(
+            err_text: str, rc_val: int, *, allowed_from: tuple[str, ...] = ("starting",)
+        ) -> None:
+            _write_log_line(log_fh, f"[mao supervisor] failed to start worker: {err_text}\n")
+            now_sf = utc_now_iso()
 
             def _spawn_fail_msg(
                 _wrk: dict[str, Any], disp_after: dict[str, Any], _has_rcpt: bool
@@ -995,13 +1142,13 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     "dispatch_id": dispatch_id,
                     "subject": "Worker failed to start",
                     "body": (
-                        f"Worker {worker_id} (dispatch {dispatch_id}) failed to spawn: {exc}.{cb_note} "
+                        f"Worker {worker_id} (dispatch {dispatch_id}) failed to spawn: {err_text}.{cb_note} "
                         f"Log: {log_file}"
                     ),
                     "payload": {
                         "worker_id": worker_id,
                         "dispatch_id": dispatch_id,
-                        "error": str(exc),
+                        "error": err_text,
                         "log_file": log_file,
                         "failure_count": disp_after["failure_count"],
                         "circuit_broken": disp_after["status"] == "circuit_broken",
@@ -1012,50 +1159,142 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 worker_id,
                 "exited",
                 dispatch_status="failed",
-                allowed_from=("starting",),
-                exit_code=rc,
-                ended_at=now,
+                allowed_from=allowed_from,
+                exit_code=rc_val,
+                ended_at=now_sf,
                 termination_reason="spawn_failed",
+                termination_pending=False,
+                exit_confirmed_at=now_sf,
                 last_log_size=_stat_size(log_file, follow_symlinks=False),
                 last_result_size=_local_result_size(),
-                last_failure=f"Worker failed to spawn: {exc}",
+                last_failure=f"Worker failed to spawn: {err_text}",
                 increment_failure=True,
                 message_builder=_spawn_fail_msg,
             )
+
+        ack_r: int | None = None
+        ack_w: int | None = None
+        err_r: int | None = None
+        err_w: int | None = None
+        try:
+            _preflight_exec_target(
+                exec_command, cwd=workdir if host == "local" else None, env=merged_env
+            )
+            ack_r, ack_w = os.pipe()
+            err_r, err_w = os.pipe()
+            helper_cmd = [
+                sys.executable,
+                "-S",
+                "-c",
+                _EXEC_ACK_HELPER,
+                str(ack_r),
+                str(err_w),
+                *exec_command,
+            ]
+            proc = subprocess.Popen(
+                helper_cmd,
+                cwd=workdir if host == "local" else None,
+                env=merged_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                pass_fds=(ack_r, err_w),
+            )
+        except OSError as exc:
+            _close_fd(ack_r)
+            _close_fd(ack_w)
+            _close_fd(err_r)
+            _close_fd(err_w)
+            rc_sf = 127 if isinstance(exc, FileNotFoundError) else 126
+            _settle_spawn_failure(str(exc), rc_sf, allowed_from=("starting",))
             return 1
+        finally:
+            _close_fd(ack_r)
+            _close_fd(err_w)
 
         child_pid = proc.pid
         child_pgid = _safe_getpgid(child_pid)
+        child_start_token = get_process_start_token(child_pid)
         start_now = utc_now_iso()
-        claimed_run, _ = store.claim_worker_running(
-            worker_id,
-            pid=child_pid,
-            pgid=child_pgid,
-            supervisor_pid=os.getpid(),
-            started_at=start_now,
-            last_log_size=_stat_size(log_file, follow_symlinks=False),
-            last_result_size=_local_result_size(),
-        )
+        try:
+            claimed_run, _ = store.claim_worker_running(
+                worker_id,
+                pid=child_pid,
+                pgid=child_pgid,
+                supervisor_pid=os.getpid(),
+                started_at=start_now,
+                last_log_size=_stat_size(log_file, follow_symlinks=False),
+                last_result_size=_local_result_size(),
+                process_start_token=child_start_token,
+            )
+        except Exception as exc:
+            _close_fd(ack_w)
+            _close_fd(err_r)
+            _write_log_line(
+                log_fh,
+                (
+                    f"[mao supervisor] failed to persist running claim "
+                    f"({type(exc).__name__}: {exc}); terminating pre-exec helper.\n"
+                ),
+            )
+            terminate_process_group(
+                child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
+            )
+            return 1
+
         if not claimed_run:
             # Worker was stopped, abandoned, or its dispatch settled concurrently while spawning.
+            # Close ack_w without sending ACK so the helper exits without ever executing the agent.
+            _close_fd(ack_w)
+            _close_fd(err_r)
             current_before = store.get_worker(worker_id)
+            rc = terminate_process_group(
+                child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
+            )
             if current_before["status"] == "abandoned":
                 reconcile_stranded_worker(store, worker_id)
                 _write_log_line(
                     log_fh,
-                    "[mao supervisor] worker was abandoned before start completed; detaching without terminating child.\n",
+                    "[mao supervisor] worker was abandoned before child exec started; aborted pre-exec helper.\n",
                 )
                 return 0
             _write_log_line(
                 log_fh,
-                "[mao supervisor] worker was stopped/settled before start completed; terminating child.\n",
-            )
-            rc = terminate_process_group(
-                child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
+                "[mao supervisor] worker was stopped/settled before start completed; aborted pre-exec helper.\n",
             )
             _backfill_worker_meta(rc)
+            if not (is_pid_alive(child_pid) or is_pgid_alive(child_pgid)):
+                store.confirm_worker_exit(
+                    worker_id,
+                    clear_termination_pending=True,
+                    mark_exit_confirmed=(host == "local"),
+                )
             reconcile_stranded_worker(store, worker_id)
             return 0
+
+        # Claim committed to SQLite: release pre-exec helper to os.execvp the agent.
+        try:
+            assert ack_w is not None
+            os.write(ack_w, b"G")
+        except OSError:
+            pass
+        finally:
+            _close_fd(ack_w)
+
+        exec_err_bytes = _read_exec_err_pipe(err_r) if err_r is not None else b""
+        _close_fd(err_r)
+        if exec_err_bytes:
+            terminate_process_group(
+                child_pid, child_pgid, grace_sec=1.0, proc=proc
+            )
+            err_decoded = exec_err_bytes.decode("utf-8", errors="replace").strip()
+            parts = err_decoded.split(":", 2)
+            exc_type = parts[1] if len(parts) >= 2 else "OSError"
+            exc_msg = parts[2] if len(parts) >= 3 else err_decoded
+            rc_exec = 127 if exc_type == "FileNotFoundError" else 126
+            _settle_spawn_failure(exc_msg, rc_exec, allowed_from=("starting", "running"))
+            return 1
 
         deadline = time.monotonic() + max(1, timeout_sec)
         timed_out = False
@@ -1069,8 +1308,9 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
 
             if stop_requested:
                 stopped_by_signal = True
-                # Settle atomically BEFORE sleeping in terminate_process_group so a second
-                # SIGKILL during the grace window cannot strand the dispatch/task.
+                # Settle atomically with termination_pending=True BEFORE sleeping in
+                # terminate_process_group so a SIGKILL during grace cannot strand the task
+                # or open the task slot before physical PGID exit is confirmed.
                 store.settle_worker_and_dispatch(
                     worker_id,
                     "stopped",
@@ -1078,6 +1318,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     allowed_from=ACTIVE_WORKER_STATUSES,
                     ended_at=utc_now_iso(),
                     termination_reason="stopped_by_signal",
+                    termination_pending=True,
                     last_failure="Stopped by signal",
                     task_only_if_statuses=("running", "dispatched"),
                     respect_open_gates=True,
@@ -1170,9 +1411,9 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                         },
                     }
 
-                # Atomically settle worker + dispatch + task + escalation BEFORE killing the child
-                # so a crash during terminate_process_group cannot strand the run, concurrent
-                # refresh_worker cannot race into 'exited', and a prior 'stopped'/'abandoned' wins cleanly.
+                # Atomically settle worker + dispatch + task + escalation with
+                # termination_pending=True BEFORE killing the child so a crash during
+                # terminate_process_group keeps the task fenced and tracked in refresh loops.
                 settled_to = store.settle_worker_and_dispatch(
                     worker_id,
                     "timed_out",
@@ -1180,6 +1421,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     allowed_from=("running", "stalled"),
                     ended_at=utc_now_iso(),
                     termination_reason="timeout",
+                    termination_pending=True,
                     last_failure=f"Worker exceeded timeout of {timeout_sec}s",
                     increment_failure=True,
                     skip_dispatch_if_receipt=True,
@@ -1209,9 +1451,17 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     end_now = utc_now_iso()
     final_log_size = _stat_size(log_file, follow_symlinks=False)
     final_result_size = _local_result_size()
+    child_group_alive = is_pid_alive(child_pid) or is_pgid_alive(child_pgid)
 
     if timed_out or stopped_by_signal:
         _backfill_worker_meta(rc)
+        if not child_group_alive:
+            store.confirm_worker_exit(
+                worker_id,
+                confirmed_at=end_now,
+                clear_termination_pending=True,
+                mark_exit_confirmed=(host == "local"),
+            )
         if not claimed_timeout:
             reconcile_stranded_worker(store, worker_id)
         return 0
@@ -1219,10 +1469,43 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     current_worker = store.get_worker(worker_id)
     if current_worker["status"] in TERMINAL_WORKER_STATUSES:
         _backfill_worker_meta(rc)
+        if (
+            current_worker["status"] in ("stopped", "timed_out")
+            or current_worker.get("termination_pending")
+        ) and current_worker["status"] != "abandoned":
+            if child_group_alive:
+                terminate_process_group(
+                    child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
+                )
+                child_group_alive = is_pid_alive(child_pid) or is_pgid_alive(child_pgid)
+            if not child_group_alive:
+                store.confirm_worker_exit(
+                    worker_id,
+                    confirmed_at=end_now,
+                    clear_termination_pending=True,
+                    mark_exit_confirmed=(host == "local"),
+                )
+        elif current_worker["status"] == "abandoned" and host == "local" and not child_group_alive:
+            store.confirm_worker_exit(
+                worker_id,
+                confirmed_at=end_now,
+                clear_termination_pending=False,
+                mark_exit_confirmed=True,
+            )
         reconcile_stranded_worker(store, worker_id)
         return 0
 
     # Normal child exit before timeout: atomically claim 'exited' + ingest receipt or settle unverified.
+    if host == "local":
+        exit_conf: str | None = end_now if not child_group_alive else None
+    else:
+        exit_conf = (
+            end_now
+            if is_confirmed_remote_exit(
+                {"termination_reason": "normal_exit", "exit_code": rc}
+            )
+            else None
+        )
     res = settle_exited_worker(
         store,
         worker_id=worker_id,
@@ -1234,6 +1517,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         receipt_file=receipt_file if host == "local" else None,
         allowed_from=ACTIVE_WORKER_STATUSES,
         backfill_on_miss=True,
+        exit_confirmed_at=exit_conf,
     )
     if not res["claimed_exit"]:
         reconcile_stranded_worker(store, worker_id)

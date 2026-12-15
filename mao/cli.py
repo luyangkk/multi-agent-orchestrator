@@ -39,6 +39,7 @@ from mao.models import (
 from mao._supervisor import is_pid_alive
 from mao.worker import (
     WorkerManager,
+    _inspect_worker_for_status,
     compute_worker_liveness,
     compute_worker_next_action,
 )
@@ -428,6 +429,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_create.add_argument("--retry-of", default=None, help="Previous dispatch ID being retried.")
     p_disp_create.add_argument("--changes", default="", help="Summary of what changed since prior attempt.")
     p_disp_create.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
+    p_disp_create.add_argument(
+        "--override-prior-worker",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicit audited override allowing dispatch when a prior settled worker on this task "
+            "has live or unverifiable liveness (still refuses active or termination-pending workers)."
+        ),
+    )
 
     p_disp_list = disp_sub.add_parser("list", parents=[common], help="List dispatches.")
     p_disp_list.add_argument("--run", dest="run_id", default=None, help="Filter by run ID.")
@@ -522,6 +532,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Command token(s) for generic adapter (repeatable; or pass after '--').",
     )
     p_wrk_start.add_argument("--wait", action="store_true", default=False, help="Wait for worker exit.")
+    p_wrk_start.add_argument(
+        "--override-prior-worker",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicit audited override allowing retry when a prior settled worker on this task "
+            "has live or unverifiable liveness (still refuses active or termination-pending workers)."
+        ),
+    )
     p_wrk_start.add_argument(
         "--dry-run",
         action="store_true",
@@ -1119,6 +1138,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "retry_of": args.retry_of,
                 "change_summary": args.changes,
                 "dispatch_id": args.dispatch_id,
+                "override_prior_worker": args.override_prior_worker,
             }
             disp, replayed = store.execute_idempotent(
                 args.request_id,
@@ -1129,6 +1149,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     retry_of=args.retry_of,
                     change_summary=args.changes,
                     dispatch_id=args.dispatch_id,
+                    override_prior_worker=args.override_prior_worker,
                 ),
             )
             out_disp = dict(disp, replayed=True) if replayed else disp
@@ -1171,6 +1192,16 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 if disp.get("failure_count") or disp.get("last_failure")
                 else ""
             )
+            override_line = ""
+            if disp.get("prior_worker_override"):
+                ov_workers = [
+                    str(w.get("worker_id"))
+                    for w in ((disp.get("prior_worker_override_details") or {}).get("overridden_workers") or [])
+                    if isinstance(w, dict) and w.get("worker_id")
+                ]
+                override_line = (
+                    f"\nPrior Worker Override: YES ({', '.join(ov_workers) or 'recorded'})"
+                )
             text = (
                 f"Dispatch {disp['dispatch_id']} [{disp['status']}] (attempt {disp['attempt']})\n"
                 f"Task: {disp['task_id']} | Run: {disp['run_id']}\n"
@@ -1178,7 +1209,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 f"Changes: {disp['change_summary'] or '-'}\n"
                 f"Task Dir: {disp['task_dir']}\n"
                 f"Receipt: {disp['receipt']['outcome'] if disp['receipt'] else 'NONE (unverified)'}"
-                f"{fail_line}{note_line}"
+                f"{fail_line}{override_line}{note_line}"
             )
             _print_output(disp, as_json=as_json, human_text=text)
             return 0
@@ -1237,6 +1268,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "command_template": cmd_tokens if cmd_tokens else None,
                 "env_path": args.env_path,
                 "prompt_prefix": args.prompt_prefix,
+                "override_prior_worker": args.override_prior_worker,
             }
             if args.dry_run:
                 res = wm.start_worker(
@@ -1264,6 +1296,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     prompt_prefix=args.prompt_prefix,
                     wait=args.wait,
                     dry_run=True,
+                    override_prior_worker=args.override_prior_worker,
                 )
                 replayed = False
             elif args.request_id is None:
@@ -1292,6 +1325,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     prompt_prefix=args.prompt_prefix,
                     wait=args.wait,
                     dry_run=False,
+                    override_prior_worker=args.override_prior_worker,
                 )
                 replayed = False
             else:
@@ -1359,6 +1393,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                             prompt_prefix=args.prompt_prefix,
                             wait=False,
                             dry_run=False,
+                            override_prior_worker=args.override_prior_worker,
                             on_worker_registered=_checkpoint_worker,
                         )
                     except BaseException:
@@ -1427,11 +1462,19 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             workers = store.list_workers(run_id=args.run_id, status=args.status)
             enriched: list[dict[str, Any]] = []
             for w in workers:
-                pid_alive = is_pid_alive(w.get("pid"))
+                proc_info = _inspect_worker_for_status(w)
+                pid_alive = proc_info["leader_alive"]
+                pgid_alive = proc_info["pgid_alive"]
                 sup_alive = is_pid_alive(w.get("supervisor_pid"))
-                liveness = compute_worker_liveness(w, pid_alive=pid_alive, sup_alive=sup_alive)
-                next_action = compute_worker_next_action(w, liveness=liveness, pid_alive=pid_alive)
+                liveness = compute_worker_liveness(
+                    w, pid_alive=pid_alive, sup_alive=sup_alive, pgid_alive=pgid_alive
+                )
+                next_action = compute_worker_next_action(
+                    w, liveness=liveness, pid_alive=pid_alive, pgid_alive=pgid_alive
+                )
                 item = dict(w)
+                item["pid_alive"] = pid_alive
+                item["pgid_alive"] = pgid_alive
                 item["liveness"] = liveness
                 item["next_action"] = next_action
                 enriched.append(item)
@@ -1456,10 +1499,11 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             st = wm.refresh_worker(args.target)
             w = st["worker"]
             next_str = " ".join(st["next_action"]) if st.get("next_action") else "none"
+            term_flag = " | Termination Pending: True" if w.get("termination_pending") else ""
             text = (
                 f"Worker {w['worker_id']} [{w['status']}] (dispatch={w['dispatch_id']})\n"
                 f"Adapter: {w['adapter']} | Host: {w['host']} | PID: {w['pid']} "
-                f"(alive={st['pid_alive']}, liveness={st['liveness']})\n"
+                f"(alive={st['pid_alive']}, pgid_alive={st['pgid_alive']}, liveness={st['liveness']}){term_flag}\n"
                 f"Stalled: {st['stalled']} | Last Heartbeat: {w['last_heartbeat_at'] or '-'} | Next: {next_str}\n"
                 f"Log: {w['log_file']} ({st['log_size']} bytes) | Receipt: {st['has_receipt']}"
             )

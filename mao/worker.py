@@ -33,7 +33,11 @@ from mao.models import (
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
     canonicalize_local_path,
+    compute_worker_liveness,
     ensure_private_dir,
+    inspect_worker_process,
+    is_confirmed_remote_exit as _is_confirmed_remote_exit,
+    is_pgid_alive,
     open_regular_nofollow,
     utc_now_iso,
     utc_today_str,
@@ -82,79 +86,52 @@ def _trim_incomplete_utf8_tail(raw: bytes) -> bytes:
     return raw
 
 
-def _is_confirmed_remote_exit(worker: dict[str, Any]) -> bool:
-    """Return True only when local evidence proves no remote process remains alive."""
-    reason = worker.get("termination_reason")
-    if reason in ("spawn_failed", "supervisor_crashed"):
-        return True
-    if reason == "normal_exit":
-        exit_code = worker.get("exit_code")
-        return (
-            isinstance(exit_code, int)
-            and not isinstance(exit_code, bool)
-            and 0 <= exit_code < 128
-        )
-    return False
-
-
-def compute_worker_liveness(
-    worker: dict[str, Any], *, pid_alive: bool, sup_alive: bool
-) -> str:
-    """Return Orca-aligned 3-state liveness verdict: 'live', 'exited', or 'unverifiable'."""
-    status = worker["status"]
-    host = worker.get("host", "local")
-    pid = worker.get("pid")
-    sup_pid = worker.get("supervisor_pid")
-
-    if host != "local":
-        if status == "abandoned":
-            return "unverifiable"
-        if status == "starting":
-            if sup_pid is not None:
-                return "live" if sup_alive else "exited"
-            return "unverifiable"
-        if pid is not None and pid_alive:
-            return "live"
-        if status in ("exited", "released") and _is_confirmed_remote_exit(worker):
-            return "exited"
-        return "unverifiable"
-
-    if status == "abandoned":
-        if pid is None:
-            return "unverifiable"
-        return "live" if pid_alive else "exited"
-
-    if status == "starting":
-        if sup_pid is not None:
-            return "live" if sup_alive else "exited"
-        return "unverifiable"
-
-    if pid is not None:
-        return "live" if pid_alive else "exited"
-
-    if status in ("exited", "stopped", "timed_out", "released"):
-        return "exited"
-    return "unverifiable"
+def _inspect_worker_for_status(worker: dict[str, Any]) -> dict[str, Any]:
+    """Inspect a worker's OS process group, skipping re-probe once exit is durably confirmed."""
+    if (
+        worker["status"] not in ACTIVE_WORKER_STATUSES
+        and not worker.get("termination_pending")
+        and worker.get("exit_confirmed_at") is not None
+    ):
+        return {
+            "leader_alive": False,
+            "pgid_alive": False,
+            "pgid_live_pids": [],
+            "group_alive": False,
+            "pid_recycled": False,
+            "identity_verified": True,
+        }
+    return inspect_worker_process(
+        worker.get("pid"),
+        worker.get("pgid"),
+        expected_start_token=worker.get("process_start_token"),
+    )
 
 
 def compute_worker_next_action(
-    worker: dict[str, Any], *, liveness: str, pid_alive: bool
+    worker: dict[str, Any],
+    *,
+    liveness: str,
+    pid_alive: bool,
+    pgid_alive: bool | None = None,
 ) -> list[str] | None:
     """Compute conditional next CLI command for a worker (or None when no action is owed)."""
     status = worker["status"]
     worker_id = worker["worker_id"]
+    group_alive = bool(pid_alive or (pgid_alive if pgid_alive is not None else False))
+    term_pending = bool(worker.get("termination_pending"))
     if status == "released":
         return None
     if status == "stalled":
         return ["mao", "worker", "read", worker_id]
     if status in ("exited", "stopped", "timed_out"):
-        if pid_alive:
+        if group_alive or term_pending:
             return ["mao", "worker", "status", worker_id]
         if liveness == "exited":
             return ["mao", "worker", "release", worker_id]
         return None
     if status == "abandoned":
-        if liveness == "exited" and not pid_alive:
+        if liveness == "exited" and not group_alive and not term_pending:
             return ["mao", "worker", "release", worker_id]
         return None
     if status == "running" and liveness == "live":
@@ -251,6 +228,7 @@ class WorkerManager:
         prompt_prefix: str | None = None,
         wait: bool = False,
         dry_run: bool = False,
+        override_prior_worker: bool = False,
         on_worker_registered: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Validate safety rules, create a dispatch, and launch a supervised headless worker."""
@@ -334,7 +312,7 @@ class WorkerManager:
                 "launch_spec": preview_spec.to_dict(),
             }
 
-        # Refresh any existing active/stalled or stranded workers for this task and guard against live workers.
+        # Refresh any existing active/stalled, termination-pending, or stranded workers for this task.
         for existing in self.store.list_workers_needing_refresh(run_id=task["run_id"]):
             if existing["task_id"] == task_id:
                 refreshed = self.refresh_worker(existing["worker_id"])
@@ -344,6 +322,17 @@ class WorkerManager:
                         f"({refreshed['worker']['worker_id']}, status={refreshed['worker']['status']}); "
                         f"stop it before re-dispatching.",
                         details={"worker_id": refreshed["worker"]["worker_id"]},
+                    )
+                if refreshed["worker"].get("termination_pending"):
+                    raise ConflictError(
+                        f"Task {task_id!r} has prior worker {refreshed['worker']['worker_id']!r} "
+                        f"(status={refreshed['worker']['status']!r}) with termination still pending; "
+                        "wait for process-group termination to finish or run 'mao worker stop' first.",
+                        details={
+                            "task_id": task_id,
+                            "reason": "termination_pending",
+                            "worker_id": refreshed["worker"]["worker_id"],
+                        },
                     )
 
         spec_holder: list[Any] = []
@@ -430,6 +419,7 @@ class WorkerManager:
             retry_of=retry_of,
             change_summary=change_summary,
             dispatch_id=dispatch_id,
+            override_prior_worker=override_prior_worker,
         )
         real_dispatch_id = dispatch["dispatch_id"]
         spec = spec_holder[0]
@@ -536,6 +526,8 @@ class WorkerManager:
                 exit_code=126,
                 ended_at=now,
                 termination_reason="spawn_failed",
+                termination_pending=False,
+                exit_confirmed_at=now,
                 last_failure=f"Failed to launch supervisor: {exc}",
                 increment_failure=True,
                 message_builder=_launch_fail_msg,
@@ -600,6 +592,8 @@ class WorkerManager:
                 exit_code=sup_rc,
                 ended_at=now,
                 termination_reason="supervisor_crashed",
+                termination_pending=False,
+                exit_confirmed_at=None,
                 last_failure=f"Supervisor exited with code {sup_rc} before starting worker",
                 increment_failure=True,
                 message_builder=_early_sup_crash_msg,
@@ -630,44 +624,70 @@ class WorkerManager:
         timeout_sec: int | None = None,
         launch_spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Poll refresh until both worker and dispatch reach terminal states."""
+        """Poll refresh until worker, dispatch, and any pending local PGID termination settle."""
         self._reap_finished_supervisors()
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
         effective_timeout = int(timeout_sec if timeout_sec is not None else worker["timeout_sec"])
 
-        # Wait for actual settlement, not supervisor-process exit: the supervisor
-        # detaches, so its launcher can exit while the worker is still running.
-        # Poll refresh until both worker and dispatch are terminal, bounded by
-        # the hard timeout plus a finalize grace period.
+        # Wait for actual settlement AND completion of any pending local process-group
+        # termination so callers never observe a settled timed_out/stopped worker while
+        # its old process group is still alive in the grace window.
         wait_deadline = time.monotonic() + max(1, effective_timeout) + 30
+        ref: dict[str, Any]
         while True:
-            self.refresh_worker(worker_id)
-            worker = self.store.get_worker(worker_id)
+            ref = self.refresh_worker(worker_id)
+            worker = ref["worker"]
             dispatch = self.store.get_dispatch(dispatch_id)
-            if (
+            settled = (
                 worker["status"] not in ACTIVE_WORKER_STATUSES
                 and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
-            ):
+            )
+            term_pending = bool(worker.get("termination_pending"))
+            group_alive = bool(ref["pid_alive"] or ref["pgid_alive"])
+            local_cleanup_pending = bool(
+                worker["host"] == "local"
+                and worker["status"] in ("timed_out", "stopped")
+                and group_alive
+                and worker.get("pid") != os.getpid()
+                and worker.get("pgid") != os.getpgrp()
+            )
+            if settled and not term_pending and not local_cleanup_pending:
                 break
             remaining = wait_deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(_WAIT_POLL_INTERVAL_SEC, remaining))
 
-        worker = self.store.get_worker(worker_id)
+        worker = ref["worker"]
         dispatch = self.store.get_dispatch(dispatch_id)
         settled = (
             worker["status"] not in ACTIVE_WORKER_STATUSES
             and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
+        )
+        term_pending = bool(worker.get("termination_pending"))
+        group_alive = bool(ref["pid_alive"] or ref["pgid_alive"])
+        local_cleanup_pending = bool(
+            worker["host"] == "local"
+            and worker["status"] in ("timed_out", "stopped")
+            and group_alive
+            and worker.get("pid") != os.getpid()
+            and worker.get("pgid") != os.getpgrp()
+        )
+        done = settled and not term_pending and not local_cleanup_pending
+        process_exited = bool(
+            ref["liveness"] == "exited" and not group_alive and not term_pending
         )
         result: dict[str, Any] = {
             "dispatch": dispatch,
             "worker": worker,
             "receipt": dispatch.get("receipt"),
             "settled": settled,
-            "wait_timed_out": not settled,
+            "process_exited": process_exited,
+            "termination_pending": term_pending,
+            "liveness": ref["liveness"],
+            "wait_timed_out": not done,
         }
         if launch_spec is not None:
             result["launch_spec"] = launch_spec
@@ -707,36 +727,130 @@ class WorkerManager:
             result_exists, result_size_opt, result_mtime = False, None, None
         result_size_db = result_size_opt if result_size_opt is not None else 0
 
-        pid_alive = is_pid_alive(worker.get("pid"))
+        proc_info = _inspect_worker_for_status(worker)
+        pid_alive = proc_info["leader_alive"]
+        pgid_alive = proc_info["pgid_alive"]
+        group_alive = proc_info["group_alive"]
         sup_pid = worker.get("supervisor_pid")
         sup_alive = is_pid_alive(sup_pid)
         stalled = False
 
-        # Crash recovery: finish settling any terminal worker whose dispatch was stranded nonterminal.
+        # Crash recovery: finish settling any terminal worker whose dispatch was stranded nonterminal,
+        # and finish any pending physical process-group termination (P0-02/P0-03).
         if worker["status"] in TERMINAL_WORKER_STATUSES:
             rec = reconcile_stranded_worker(self.store, worker_id)
             worker = rec["worker"]
-            if (
+            sup_pid = worker.get("supervisor_pid")
+            sup_alive = is_pid_alive(sup_pid)
+            proc_info = _inspect_worker_for_status(worker)
+            pid_alive = proc_info["leader_alive"]
+            pgid_alive = proc_info["pgid_alive"]
+            group_alive = proc_info["group_alive"]
+
+            if worker.get("termination_pending"):
+                if worker["status"] == "abandoned":
+                    # Preserve abandon's no-kill guarantee; clear stale termination_pending flag only.
+                    worker = self.store.confirm_worker_exit(
+                        worker_id,
+                        clear_termination_pending=True,
+                        mark_exit_confirmed=False,
+                    )
+                elif worker.get("pid") is None and worker.get("pgid") is None:
+                    ended_epoch = _parse_iso_epoch(worker.get("ended_at"))
+                    stale_pending = ended_epoch is not None and (
+                        time.time() - ended_epoch > _STOP_GRACE_SEC + 5.0
+                    )
+                    if sup_pid is not None and sup_alive and stale_pending and sup_pid != os.getpid():
+                        sup_pgid = _safe_getpgid(sup_pid)
+                        terminate_process_group(
+                            sup_pid,
+                            sup_pgid if sup_pgid == sup_pid else None,
+                            grace_sec=_STOP_GRACE_SEC,
+                        )
+                        sup_alive = is_pid_alive(sup_pid)
+                    if sup_pid is None or not sup_alive:
+                        mark_conf = bool(
+                            is_local
+                            and worker.get("termination_reason")
+                            not in ("supervisor_crashed", "startup_timeout")
+                        )
+                        worker = self.store.confirm_worker_exit(
+                            worker_id,
+                            clear_termination_pending=True,
+                            mark_exit_confirmed=mark_conf,
+                        )
+                elif not group_alive:
+                    worker = self.store.confirm_worker_exit(
+                        worker_id,
+                        clear_termination_pending=True,
+                        mark_exit_confirmed=is_local,
+                    )
+                else:
+                    ended_epoch = _parse_iso_epoch(worker.get("ended_at"))
+                    stale_pending = ended_epoch is not None and (
+                        time.time() - ended_epoch > _STOP_GRACE_SEC + 5.0
+                    )
+                    if (sup_pid is None or not sup_alive or stale_pending) and not proc_info[
+                        "pid_recycled"
+                    ]:
+                        terminate_process_group(
+                            worker.get("pid"),
+                            worker.get("pgid"),
+                            grace_sec=_STOP_GRACE_SEC,
+                            expected_start_token=worker.get("process_start_token"),
+                        )
+                        proc_info = _inspect_worker_for_status(worker)
+                        pid_alive = proc_info["leader_alive"]
+                        pgid_alive = proc_info["pgid_alive"]
+                        group_alive = proc_info["group_alive"]
+                        if not group_alive:
+                            worker = self.store.confirm_worker_exit(
+                                worker_id,
+                                clear_termination_pending=True,
+                                mark_exit_confirmed=is_local,
+                            )
+            elif (
                 rec["reconciled"]
                 and worker["status"] == "timed_out"
                 and is_local
-                and is_pid_alive(worker.get("pid"))
-                and (
-                    worker.get("supervisor_pid") is None
-                    or not is_pid_alive(worker.get("supervisor_pid"))
-                )
+                and group_alive
+                and not proc_info["pid_recycled"]
+                and (sup_pid is None or not sup_alive)
             ):
                 terminate_process_group(
                     worker.get("pid"),
                     worker.get("pgid"),
                     grace_sec=_STOP_GRACE_SEC,
+                    expected_start_token=worker.get("process_start_token"),
                 )
+                proc_info = _inspect_worker_for_status(worker)
+                pid_alive = proc_info["leader_alive"]
+                pgid_alive = proc_info["pgid_alive"]
+                group_alive = proc_info["group_alive"]
+                if not group_alive:
+                    worker = self.store.confirm_worker_exit(
+                        worker_id,
+                        clear_termination_pending=True,
+                        mark_exit_confirmed=True,
+                    )
+            elif worker.get("exit_confirmed_at") is None:
+                cur_liveness = compute_worker_liveness(
+                    worker,
+                    pid_alive=pid_alive,
+                    sup_alive=sup_alive,
+                    pgid_alive=pgid_alive,
+                )
+                if cur_liveness == "exited":
+                    worker = self.store.confirm_worker_exit(
+                        worker_id,
+                        clear_termination_pending=False,
+                        mark_exit_confirmed=True,
+                    )
 
         # Crash recovery: stuck 'starting' worker (dead supervisor, missing supervisor_pid, or hung startup).
         elif worker["status"] == "starting":
             if sup_pid is not None and not sup_alive:
                 worker = self.store.get_worker(worker_id)
-                pid_alive = is_pid_alive(worker.get("pid"))
                 if worker["status"] == "starting":
                     spec_path = Path(self.store.state_dir) / "specs" / f"{worker_id}.json"
                     try:
@@ -781,6 +895,8 @@ class WorkerManager:
                         allowed_from=("starting",),
                         ended_at=now,
                         termination_reason="supervisor_crashed",
+                        termination_pending=False,
+                        exit_confirmed_at=None,
                         last_log_size=log_size,
                         last_result_size=result_size_db,
                         last_failure="Worker supervisor crashed before child started",
@@ -866,6 +982,7 @@ class WorkerManager:
                                 },
                             }
 
+                        has_live_sup = bool(cur_sup_pid is not None and cur_sup_alive)
                         settled = self.store.settle_worker_and_dispatch(
                             worker_id,
                             "exited",
@@ -873,6 +990,8 @@ class WorkerManager:
                             allowed_from=("starting",),
                             ended_at=now,
                             termination_reason=term_reason,
+                            termination_pending=has_live_sup,
+                            exit_confirmed_at=None,
                             last_log_size=log_size,
                             last_result_size=result_size_db,
                             last_failure=last_fail,
@@ -880,19 +999,26 @@ class WorkerManager:
                             message_builder=_startup_grace_msg,
                         )
                         worker = settled["worker"]
-                        if settled["claimed_worker"] and cur_sup_pid is not None and cur_sup_alive:
+                        if settled["claimed_worker"] and has_live_sup:
+                            assert cur_sup_pid is not None
                             sup_pgid = _safe_getpgid(cur_sup_pid)
                             terminate_process_group(
                                 cur_sup_pid,
                                 sup_pgid if sup_pgid == cur_sup_pid else None,
                                 grace_sec=_STOP_GRACE_SEC,
                             )
+                            if not is_pid_alive(cur_sup_pid):
+                                worker = self.store.confirm_worker_exit(
+                                    worker_id,
+                                    clear_termination_pending=True,
+                                    mark_exit_confirmed=False,
+                                )
 
-        # Dead child handling: defer to live supervisor so it records exit_code & ingests receipts cleanly.
+        # Dead child process group handling: defer to live supervisor so it records exit_code & ingests receipts cleanly.
         elif (
             worker["status"] in ("running", "stalled")
             and worker.get("pid") is not None
-            and not pid_alive
+            and not group_alive
         ):
             if sup_pid is not None and sup_alive:
                 wait_deadline = time.monotonic() + _SUPERVISOR_FINALIZE_WAIT_SEC
@@ -910,12 +1036,15 @@ class WorkerManager:
                     time.sleep(0.05)
                     worker = self.store.get_worker(worker_id)
 
-            pid_alive = is_pid_alive(worker.get("pid"))
+            proc_info = _inspect_worker_for_status(worker)
+            pid_alive = proc_info["leader_alive"]
+            pgid_alive = proc_info["pgid_alive"]
+            group_alive = proc_info["group_alive"]
             sup_alive = is_pid_alive(worker.get("supervisor_pid"))
 
             if (
                 worker["status"] in ("running", "stalled")
-                and not pid_alive
+                and not group_alive
                 and (worker.get("supervisor_pid") is None or not sup_alive)
             ):
                 disp = self.store.get_dispatch(dispatch_id)
@@ -927,22 +1056,24 @@ class WorkerManager:
                     if is_local
                     else None
                 )
+                now_lost = utc_now_iso()
                 exited_res = settle_exited_worker(
                     self.store,
                     worker_id=worker_id,
-                    ended_at=utc_now_iso(),
+                    ended_at=now_lost,
                     termination_reason="process_lost",
                     last_log_size=log_size,
                     last_result_size=result_size_db,
                     receipt_file=receipt_file,
                     allowed_from=("running", "stalled"),
+                    exit_confirmed_at=(now_lost if is_local else None),
                 )
                 worker = exited_res["worker"]
 
-        # Orphaned child past hard timeout (supervisor died or missing while child kept running).
+        # Orphaned child/PGID past hard timeout (supervisor died or missing while child group kept running).
         elif (
             worker["status"] in ("running", "stalled")
-            and pid_alive
+            and group_alive
             and (sup_pid is None or not sup_alive)
             and _parse_iso_epoch(worker.get("started_at")) is not None
             and (time.time() - (_parse_iso_epoch(worker.get("started_at")) or time.time()))
@@ -1034,6 +1165,7 @@ class WorkerManager:
                 allowed_from=("running", "stalled"),
                 ended_at=now,
                 termination_reason="timeout",
+                termination_pending=True,
                 last_log_size=log_size,
                 last_result_size=result_size_db,
                 last_failure=(
@@ -1046,12 +1178,20 @@ class WorkerManager:
             )
             worker = settled_to["worker"]
             if settled_to["claimed_worker"]:
-                terminate_process_group(
-                    worker.get("pid"),
-                    worker.get("pgid"),
-                    grace_sec=_STOP_GRACE_SEC,
-                )
-                pid_alive = is_pid_alive(worker.get("pid"))
+                if not proc_info["pid_recycled"]:
+                    terminate_process_group(
+                        worker.get("pid"),
+                        worker.get("pgid"),
+                        grace_sec=_STOP_GRACE_SEC,
+                        expected_start_token=worker.get("process_start_token"),
+                    )
+                after_to = _inspect_worker_for_status(worker)
+                if not after_to["group_alive"]:
+                    worker = self.store.confirm_worker_exit(
+                        worker_id,
+                        clear_termination_pending=True,
+                        mark_exit_confirmed=is_local,
+                    )
 
         elif worker["status"] in ("running", "stalled"):
             disp_curr = self.store.get_dispatch(dispatch_id)
@@ -1190,17 +1330,32 @@ class WorkerManager:
 
         has_receipt = self.store.has_receipt(dispatch_id)
         self._reap_finished_supervisors()
-        pid_alive = is_pid_alive(worker.get("pid"))
+        final_info = _inspect_worker_for_status(worker)
+        pid_alive = final_info["leader_alive"]
+        pgid_alive = final_info["pgid_alive"]
         sup_alive_final = is_pid_alive(worker.get("supervisor_pid"))
         liveness = compute_worker_liveness(
-            worker, pid_alive=pid_alive, sup_alive=sup_alive_final
+            worker,
+            pid_alive=pid_alive,
+            sup_alive=sup_alive_final,
+            pgid_alive=pgid_alive,
         )
         next_action = compute_worker_next_action(
-            worker, liveness=liveness, pid_alive=pid_alive
+            worker,
+            liveness=liveness,
+            pid_alive=pid_alive,
+            pgid_alive=pgid_alive,
+        )
+        process_exited = bool(
+            liveness == "exited"
+            and not final_info["group_alive"]
+            and not worker.get("termination_pending")
         )
         return {
             "worker": worker,
             "pid_alive": pid_alive,
+            "pgid_alive": pgid_alive,
+            "process_exited": process_exited,
             "liveness": liveness,
             "next_action": next_action,
             "stalled": stalled,
@@ -1323,26 +1478,85 @@ class WorkerManager:
         )
         now = utc_now_iso()
 
+        def _finish_terminal_stop(target_worker: dict[str, Any]) -> dict[str, Any]:
+            # Preserve abandon's no-kill contract unconditionally.
+            if target_worker["status"] == "abandoned":
+                return target_worker
+            should_clean = (
+                target_worker["status"] in ("stopped", "timed_out")
+                or bool(target_worker.get("termination_pending"))
+                or (
+                    not is_remote
+                    and target_worker["status"] == "exited"
+                    and target_worker.get("exit_confirmed_at") is None
+                )
+            )
+            if not should_clean:
+                return target_worker
+
+            proc_info = _inspect_worker_for_status(target_worker)
+            if proc_info["group_alive"] and not proc_info["pid_recycled"]:
+                terminate_process_group(
+                    target_worker.get("pid"),
+                    target_worker.get("pgid"),
+                    grace_sec=_STOP_GRACE_SEC,
+                    expected_start_token=target_worker.get("process_start_token"),
+                )
+
+            sup_pid_local = target_worker.get("supervisor_pid")
+            if sup_pid_local is not None and sup_pid_local > 0 and sup_pid_local != os.getpid():
+                wait_sup = time.monotonic() + 0.2
+                while time.monotonic() < wait_sup and is_pid_alive(sup_pid_local):
+                    time.sleep(0.02)
+                if is_pid_alive(sup_pid_local):
+                    if target_worker.get("pid") is None and target_worker.get("pgid") is None:
+                        sup_pgid = _safe_getpgid(sup_pid_local)
+                        terminate_process_group(
+                            sup_pid_local,
+                            sup_pgid if sup_pgid == sup_pid_local else None,
+                            grace_sec=_STOP_GRACE_SEC,
+                        )
+                    else:
+                        try:
+                            os.kill(sup_pid_local, signal.SIGTERM)
+                        except OSError:
+                            pass
+
+            after_info = _inspect_worker_for_status(target_worker)
+            sup_still_alive = is_pid_alive(sup_pid_local) if sup_pid_local is not None else False
+            no_pid_waiting_sup = (
+                target_worker.get("pid") is None
+                and target_worker.get("pgid") is None
+                and sup_still_alive
+            )
+            if not after_info["group_alive"] and not no_pid_waiting_sup:
+                mark_conf = (
+                    not is_remote
+                    and target_worker.get("termination_reason")
+                    not in ("supervisor_crashed", "startup_timeout")
+                )
+                target_worker = self.store.confirm_worker_exit(
+                    worker_id,
+                    clear_termination_pending=True,
+                    mark_exit_confirmed=mark_conf,
+                )
+            return target_worker
+
         if worker["status"] in TERMINAL_WORKER_STATUSES:
             # Never overwrite an already-settled status (exited/timed_out/released/abandoned),
-            # but finish any stranded nonterminal dispatch settlement idempotently.
+            # but finish any stranded nonterminal dispatch settlement and any lingering
+            # stopped/timed_out/termination_pending process group idempotently (P0-02).
             rec = reconcile_stranded_worker(self.store, worker_id, stop_reason=reason)
-            worker = rec["worker"]
-            if worker["status"] == "stopped" and is_pid_alive(worker.get("pid")):
-                terminate_process_group(
-                    worker.get("pid"),
-                    worker.get("pgid"),
-                    grace_sec=_STOP_GRACE_SEC,
-                )
+            worker = _finish_terminal_stop(rec["worker"])
             final_worker = self.store.get_worker(worker_id)
             if remote_warning and final_worker["status"] == "stopped":
                 final_worker["local_only"] = True
                 final_worker["warning"] = remote_warning
             return final_worker
 
-        # Atomically settle worker + dispatch + task + questions + info message BEFORE
-        # signalling processes so a Ctrl-C / SIGKILL during terminate_process_group cannot
-        # strand the dispatch/task and the supervisor observes 'stopped' immediately.
+        # Atomically settle worker + dispatch + task + questions + info message with
+        # termination_pending=True BEFORE signalling processes so a Ctrl-C / SIGKILL during
+        # terminate_process_group cannot strand the task OR reopen it before PGID exit.
         def _stop_info_msg(
             _wrk: dict[str, Any], _disp: dict[str, Any], _has_rcpt: bool
         ) -> dict[str, Any]:
@@ -1373,6 +1587,8 @@ class WorkerManager:
             allowed_from=ACTIVE_WORKER_STATUSES,
             ended_at=worker["ended_at"] or now,
             termination_reason="stopped_by_coordinator",
+            termination_pending=True,
+            exit_confirmed_at=None,
             last_failure=reason,
             task_only_if_statuses=("running", "dispatched"),
             respect_open_gates=True,
@@ -1380,32 +1596,17 @@ class WorkerManager:
         )
         worker = settled["worker"]
         if not settled["claimed_worker"]:
-            # Worker settled concurrently (e.g. exited or timed_out); preserve its terminal status
-            # and reconcile its dispatch if stranded.
-            reconcile_stranded_worker(self.store, worker_id, stop_reason=reason)
+            # Worker settled concurrently (e.g. exited or timed_out); preserve its terminal status,
+            # reconcile its dispatch if stranded, and finish any live timed_out/stopped PGID cleanup.
+            rec = reconcile_stranded_worker(self.store, worker_id, stop_reason=reason)
+            _finish_terminal_stop(rec["worker"])
             final_worker = self.store.get_worker(worker_id)
             if remote_warning and final_worker["status"] == "stopped":
                 final_worker["local_only"] = True
                 final_worker["warning"] = remote_warning
             return final_worker
 
-        terminate_process_group(
-            worker.get("pid"),
-            worker.get("pgid"),
-            grace_sec=_STOP_GRACE_SEC,
-        )
-
-        # If supervisor is still alive (e.g. stopped during 'starting' before child spawn), signal it.
-        sup_pid = worker.get("supervisor_pid")
-        if sup_pid is not None and sup_pid > 0 and sup_pid != os.getpid():
-            wait_sup = time.monotonic() + 0.2
-            while time.monotonic() < wait_sup and is_pid_alive(sup_pid):
-                time.sleep(0.02)
-            if is_pid_alive(sup_pid):
-                try:
-                    os.kill(sup_pid, signal.SIGTERM)
-                except OSError:
-                    pass
+        _finish_terminal_stop(worker)
 
         final_worker = self.store.get_worker(worker_id)
         if remote_warning and final_worker["status"] == "stopped":
@@ -1497,19 +1698,30 @@ class WorkerManager:
     def release_worker(
         self, worker_or_dispatch_id: str, *, force: bool = False
     ) -> dict[str, Any]:
-        """Release a settled worker handle, refusing if active, live, or unverifiable without force."""
+        """Release a settled worker handle, refusing if active, live (PID or PGID), or unverifiable without force."""
         status_info = self.refresh_worker(worker_or_dispatch_id)
         worker = status_info["worker"]
         if worker["status"] == "released":
             return self.store.release_worker(worker["worker_id"])
-        if worker["status"] in ACTIVE_WORKER_STATUSES or status_info["pid_alive"]:
+        group_alive = bool(status_info["pid_alive"] or status_info["pgid_alive"])
+        if (
+            worker["status"] in ACTIVE_WORKER_STATUSES
+            or worker.get("termination_pending")
+            or group_alive
+            or status_info["liveness"] == "live"
+        ):
             raise ConflictError(
-                f"Stop active/stalled worker {worker['worker_id']!r} before releasing "
-                f"(status={worker['status']!r}, pid_alive={status_info['pid_alive']})",
+                f"Stop active/live worker {worker['worker_id']!r} before releasing "
+                f"(status={worker['status']!r}, pid_alive={status_info['pid_alive']}, "
+                f"pgid_alive={status_info['pgid_alive']}, "
+                f"termination_pending={bool(worker.get('termination_pending'))})",
                 details={
                     "worker_id": worker["worker_id"],
                     "status": worker["status"],
                     "pid_alive": status_info["pid_alive"],
+                    "pgid_alive": status_info["pgid_alive"],
+                    "termination_pending": bool(worker.get("termination_pending")),
+                    "liveness": status_info["liveness"],
                 },
             )
         if status_info["liveness"] == "unverifiable" and not force:
@@ -1523,6 +1735,10 @@ class WorkerManager:
                     "status": worker["status"],
                     "liveness": status_info["liveness"],
                     "pid_alive": status_info["pid_alive"],
+                    "pgid_alive": status_info["pgid_alive"],
                 },
             )
-        return self.store.release_worker(worker["worker_id"])
+        return self.store.release_worker(
+            worker["worker_id"],
+            mark_exit_confirmed=(status_info["liveness"] == "exited"),
+        )

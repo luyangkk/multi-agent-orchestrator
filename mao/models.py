@@ -10,10 +10,11 @@ import re
 import stat
 import subprocess
 import sys
+from typing import Any
 
 from mao.errors import SafetyError, ValidationError
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 RUN_STATUSES = ("active", "stopped", "completed")
 TASK_STATUSES = (
@@ -94,19 +95,45 @@ def utc_today_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def _is_proc_stat_dead(stat_content: str) -> bool:
-    """Return True if Linux /proc/<pid>/stat content reports a zombie or dead process."""
+def _parse_proc_stat(stat_content: str) -> dict[str, Any] | None:
+    """Parse Linux /proc/<pid>/stat into state, ppid, pgrp, session, and starttime."""
     rparen = stat_content.rfind(")")
     if rparen == -1:
-        return False
+        return None
     fields = stat_content[rparen + 1 :].split()
-    return bool(fields) and fields[0] in ("Z", "X", "x")
+    if not fields:
+        return None
+    result: dict[str, Any] = {"state": fields[0]}
+    if len(fields) >= 4:
+        try:
+            result["ppid"] = int(fields[1])
+            result["pgrp"] = int(fields[2])
+            result["session"] = int(fields[3])
+        except ValueError:
+            pass
+    if len(fields) >= 20:
+        result["starttime"] = fields[19]
+    return result
+
+
+def _is_proc_stat_dead(stat_content: str) -> bool:
+    """Return True if Linux /proc/<pid>/stat content reports a zombie or dead process."""
+    parsed = _parse_proc_stat(stat_content)
+    return bool(parsed) and parsed["state"] in ("Z", "X", "x")
 
 
 def _is_ps_stat_dead(stat_output: str) -> bool:
     """Return True if BSD/macOS `ps -o stat=` output reports a zombie or dead process."""
     state = stat_output.strip()
     return bool(state) and state[0] in ("Z", "X", "x")
+
+
+def _ps_bin() -> str:
+    return "/bin/ps" if os.path.isfile("/bin/ps") else "ps"
+
+
+def _ps_utc_env() -> dict[str, str]:
+    return {"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"}
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -136,10 +163,9 @@ def is_pid_alive(pid: int | None) -> bool:
     # On macOS (no /proc), check BSD `ps` for zombie ('Z') state so long-lived callers
     # do not observe stale pid_alive=True for exited, unreaped children.
     if sys.platform == "darwin":
-        ps_bin = "/bin/ps" if os.path.isfile("/bin/ps") else "ps"
         try:
             proc = subprocess.run(
-                [ps_bin, "-o", "stat=", "-p", str(pid)],
+                [_ps_bin(), "-o", "stat=", "-p", str(pid)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -158,6 +184,259 @@ def is_pid_alive(pid: int | None) -> bool:
         except (OSError, subprocess.SubprocessError):
             pass
     return True
+
+
+def get_process_start_token(pid: int | None) -> str | None:
+    """Return a stable OS process-start identity token for a live non-zombie PID, or None."""
+    if pid is None or pid <= 0:
+        return None
+    if os.path.isdir("/proc"):
+        stat_path = Path(f"/proc/{pid}/stat")
+        try:
+            content = stat_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        parsed = _parse_proc_stat(content)
+        if not parsed or parsed["state"] in ("Z", "X", "x"):
+            return None
+        starttime = parsed.get("starttime")
+        if starttime:
+            return f"linux:{starttime}"
+        return None
+
+    try:
+        proc = subprocess.run(
+            [_ps_bin(), "-o", "stat=,lstart=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
+            env=_ps_utc_env(),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    line = proc.stdout.strip()
+    if not line:
+        return None
+    parts = line.split(None, 1)
+    if len(parts) < 2:
+        return None
+    stat_str, lstart_raw = parts[0], parts[1]
+    if _is_ps_stat_dead(stat_str):
+        return None
+    lstart_norm = " ".join(lstart_raw.split())
+    if not lstart_norm:
+        return None
+    prefix = "darwin" if sys.platform == "darwin" else "posix"
+    return f"{prefix}:{lstart_norm}"
+
+
+def list_live_pgid_pids(pgid: int | None) -> list[int]:
+    """Return sorted live (non-zombie) PIDs currently belonging to POSIX process group pgid."""
+    if pgid is None or pgid <= 0:
+        return []
+    try:
+        os.killpg(pgid, 0)
+        killpg_eperm = False
+    except ProcessLookupError:
+        return []
+    except PermissionError:
+        killpg_eperm = True
+    except OSError:
+        return []
+
+    if os.path.isdir("/proc"):
+        live: list[int] = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return [pgid] if not killpg_eperm else []
+        for name in entries:
+            if not name.isdigit():
+                continue
+            try:
+                content = Path(f"/proc/{name}/stat").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError:
+                continue
+            parsed = _parse_proc_stat(content)
+            if (
+                parsed
+                and parsed.get("pgrp") == pgid
+                and parsed["state"] not in ("Z", "X", "x")
+            ):
+                live.append(int(name))
+        return sorted(live)
+
+    if sys.platform == "darwin":
+        cmd = [_ps_bin(), "-g", str(pgid), "-o", "pid=,pgid=,stat="]
+    else:
+        cmd = [_ps_bin(), "-eo", "pid=,pgid=,stat="]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            env=_ps_utc_env(),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return [pgid] if not killpg_eperm else []
+
+    if proc.returncode == 0:
+        live = []
+        for raw_line in proc.stdout.splitlines():
+            parts = raw_line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                p_pid = int(parts[0])
+                p_pgid = int(parts[1])
+            except ValueError:
+                continue
+            if p_pgid == pgid and not _is_ps_stat_dead(parts[2]):
+                live.append(p_pid)
+        return sorted(live)
+
+    # On BSD/macOS, `ps -g <pgid>` exits 1 with empty stderr when no processes exist in pgid.
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return []
+    except OSError:
+        pass
+    if proc.returncode == 1 and not proc.stderr.strip():
+        return []
+    return [pgid] if not killpg_eperm else []
+
+
+def is_pgid_alive(pgid: int | None) -> bool:
+    """Return True if any live (non-zombie) process currently belongs to process group pgid."""
+    return bool(list_live_pgid_pids(pgid))
+
+
+def inspect_worker_process(
+    pid: int | None,
+    pgid: int | None,
+    *,
+    expected_start_token: str | None = None,
+    check_pgid: bool = True,
+) -> dict[str, Any]:
+    """Inspect leader PID + owned PGID liveness while guarding against OS PID recycling."""
+    own_pgid = os.getpgrp()
+    raw_leader_alive = is_pid_alive(pid)
+    pid_recycled = False
+    identity_verified = True
+
+    if raw_leader_alive and expected_start_token is not None:
+        current_token = get_process_start_token(pid)
+        if current_token is not None and current_token != expected_start_token:
+            pid_recycled = True
+            identity_verified = False
+            leader_alive = False
+        else:
+            leader_alive = True
+    else:
+        leader_alive = raw_leader_alive
+
+    pgid_live_pids: list[int] = []
+    if not pid_recycled and check_pgid and pgid is not None and pgid > 0 and pgid != own_pgid:
+        pgid_live_pids = list_live_pgid_pids(pgid)
+
+    pgid_alive = bool(pgid_live_pids)
+    group_alive = bool(leader_alive or pgid_alive)
+    return {
+        "leader_alive": leader_alive,
+        "pgid_alive": pgid_alive,
+        "pgid_live_pids": pgid_live_pids,
+        "group_alive": group_alive,
+        "pid_recycled": pid_recycled,
+        "identity_verified": identity_verified,
+    }
+
+
+def is_confirmed_remote_exit(worker: dict[str, Any]) -> bool:
+    """Return True only when local evidence proves no remote process remains alive."""
+    reason = worker.get("termination_reason")
+    if reason == "spawn_failed":
+        return True
+    if reason == "normal_exit":
+        exit_code = worker.get("exit_code")
+        return (
+            isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and 0 <= exit_code < 128
+            and exit_code != 124
+        )
+    return False
+
+
+def compute_worker_liveness(
+    worker: dict[str, Any],
+    *,
+    pid_alive: bool,
+    sup_alive: bool,
+    pgid_alive: bool | None = None,
+) -> str:
+    """Return Orca-aligned 3-state liveness verdict: 'live', 'exited', or 'unverifiable'."""
+    status = worker["status"]
+    host = worker.get("host", "local")
+    pid = worker.get("pid")
+    pgid = worker.get("pgid")
+    sup_pid = worker.get("supervisor_pid")
+    reason = worker.get("termination_reason")
+    term_pending = bool(worker.get("termination_pending"))
+    exit_confirmed_at = worker.get("exit_confirmed_at")
+    group_alive = bool(pid_alive or (pgid_alive if pgid_alive is not None else False))
+
+    if host != "local":
+        if status == "abandoned":
+            return "unverifiable"
+        if status == "starting":
+            if (sup_pid is not None and sup_alive) or group_alive:
+                return "live"
+            return "unverifiable"
+        if group_alive:
+            return "live"
+        if status in ("exited", "released") and is_confirmed_remote_exit(worker):
+            return "exited"
+        return "unverifiable"
+
+    if status == "starting":
+        if (sup_pid is not None and sup_alive) or group_alive:
+            return "live"
+        return "unverifiable"
+
+    if status == "abandoned":
+        if group_alive:
+            return "live"
+        if exit_confirmed_at is not None:
+            return "exited"
+        if pid is None and pgid is None:
+            return "unverifiable"
+        return "exited"
+
+    if group_alive:
+        return "live"
+
+    if term_pending and sup_pid is not None and sup_alive:
+        return "live"
+
+    if pid is None and pgid is None:
+        if exit_confirmed_at is not None:
+            return "exited"
+        if reason in ("supervisor_crashed", "startup_timeout"):
+            return "unverifiable"
+        if status in ("exited", "stopped", "timed_out", "released"):
+            return "exited"
+        return "unverifiable"
+
+    return "exited"
 
 
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")

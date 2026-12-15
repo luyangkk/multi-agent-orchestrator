@@ -968,16 +968,24 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             "'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
             (now,),
         )
+        _worker_cols = (
+            "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+            "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
+            "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
+            "pid, pgid, supervisor_pid, log_file, result_file, status, exit_code, "
+            "termination_reason, stalled_alerted, last_heartbeat_at, last_log_size, "
+            "last_result_size, started_at, ended_at, released_at, created_at)"
+        )
         with self.assertRaises(sqlite3.IntegrityError):
             check_conn.execute(
-                "INSERT INTO workers VALUES ('wrk-d-v2-2', 'd-v2-2', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
+                f"INSERT INTO workers {_worker_cols} VALUES ('wrk-d-v2-2', 'd-v2-2', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
                 "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"echo\"]', NULL, NULL, NULL, NULL, "
                 "'/tmp/w2.log', NULL, 'starting', NULL, NULL, 0, NULL, 0, 0, NULL, NULL, NULL, ?)",
                 (now,),
             )
         # Multiple terminal workers for the same task are still allowed by the partial index
         check_conn.execute(
-            "INSERT INTO workers VALUES ('wrk-d-v2-2', 'd-v2-2', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
+            f"INSERT INTO workers {_worker_cols} VALUES ('wrk-d-v2-2', 'd-v2-2', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
             "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"echo\"]', NULL, NULL, NULL, NULL, "
             "'/tmp/w2.log', NULL, 'exited', 0, 'normal_exit', 0, NULL, 0, 0, NULL, ?, NULL, ?)",
             (now, now),
@@ -2555,16 +2563,24 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             "'/tmp/TASK.md', 'created', 0, NULL, NULL, NULL, ?, NULL, NULL)",
             (now,),
         )
+        _worker_cols = (
+            "(worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+            "model, effort, permission_mode, allowed_tools_json, disallowed_tools_json, "
+            "skip_permissions, timeout_sec, stall_timeout_sec, command_json, prompt_prefix, "
+            "pid, pgid, supervisor_pid, log_file, result_file, status, exit_code, "
+            "termination_reason, stalled_alerted, last_heartbeat_at, last_log_size, "
+            "last_result_size, started_at, ended_at, released_at, created_at)"
+        )
         with self.assertRaises(sqlite3.IntegrityError):
             chk.execute(
-                "INSERT INTO workers VALUES ('wrk-bad-to', 'd-v3-2', 't-v3', 'run-v3', 'generic', 'local', '/tmp', "
+                f"INSERT INTO workers {_worker_cols} VALUES ('wrk-bad-to', 'd-v3-2', 't-v3', 'run-v3', 'generic', 'local', '/tmp', "
                 "NULL, NULL, NULL, '[]', '[]', 0, 0, 30, '[\"echo\"]', NULL, NULL, NULL, NULL, "
                 "'/tmp/w2.log', NULL, 'exited', 0, 'normal_exit', 0, NULL, 0, 0, NULL, ?, NULL, ?)",
                 (now, now),
             )
         with self.assertRaises(sqlite3.IntegrityError):
             chk.execute(
-                "INSERT INTO workers VALUES ('wrk-bad-stall', 'd-v3-2', 't-v3', 'run-v3', 'generic', 'local', '/tmp', "
+                f"INSERT INTO workers {_worker_cols} VALUES ('wrk-bad-stall', 'd-v3-2', 't-v3', 'run-v3', 'generic', 'local', '/tmp', "
                 "NULL, NULL, NULL, '[]', '[]', 0, 60, 0, '[\"echo\"]', NULL, NULL, NULL, NULL, "
                 "'/tmp/w2.log', NULL, 'exited', 0, 'normal_exit', 0, NULL, 0, 0, NULL, ?, NULL, ?)",
                 (now, now),

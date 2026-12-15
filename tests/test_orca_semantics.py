@@ -492,8 +492,8 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         with self.assertRaises(ConflictError):
             self.wm.release_worker(w_lost["worker_id"])
 
-        # 4. Remote normal_exit with SSH transport error (255) or signal exit (-15 / 137) -> unverifiable
-        for idx, rc_val in enumerate((255, -15, 137)):
+        # 4. Remote normal_exit with SSH transport error (255), remote timeout (124), or signal exit (-15 / 137) -> unverifiable
+        for idx, rc_val in enumerate((255, 124, -15, 137)):
             _, _, w_sig = _make_remote_worker(f"rem-sig-{idx}", pid=dead_pid, status="running")
             self.store.settle_worker_and_dispatch(
                 w_sig["worker_id"],
@@ -508,8 +508,8 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
             self.assertEqual(st_sig["liveness"], "unverifiable", f"rc={rc_val} must be unverifiable")
             self.assertIsNone(st_sig["next_action"])
 
-        # 5. Remote normal_exit with clean non-signal exit code (0, 1, 124) -> exited + release allowed
-        for idx, rc_val in enumerate((0, 1, 124)):
+        # 5. Remote normal_exit with clean non-signal, non-timeout exit code (0, 1) -> exited + release allowed
+        for idx, rc_val in enumerate((0, 1)):
             _, _, w_ok = _make_remote_worker(f"rem-ok-{idx}", pid=dead_pid, status="running")
             self.store.settle_worker_and_dispatch(
                 w_ok["worker_id"],
@@ -859,7 +859,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         expect_ok: bool = True,
         extra_env: dict[str, str] | None = None,
     ) -> tuple[int, dict | None, str, str]:
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MAO_")}
         existing = env.get("PYTHONPATH", "")
         parts = [p for p in existing.split(os.pathsep) if p] if existing else []
         if str(REPO_ROOT) not in parts:
