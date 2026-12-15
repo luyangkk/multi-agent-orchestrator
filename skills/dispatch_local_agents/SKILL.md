@@ -104,3 +104,23 @@ Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`,
 - Run the research directly in the main session when the task is small or needs interactive judgment, and reserve local-agent dispatch for work that benefits from a separate machine or a long unattended run.
 
 - Split a large brief into sequential dispatches (or DAG-linked tasks via `mao task create --depends-on`) with a checkpoint review or decision gate between them when one run would need an open-ended search budget.
+
+## mao v4 semantics (2026-12-15 review-fix cycle, head de2106c, 90 tests)
+
+- Concurrent `worker start` on the same task is fenced by an atomic claim +
+  active-worker unique index: the loser gets a clean error, no duplicate agent.
+- Settlement is crash-safe with stranded-worker reconciliation; orphaned-child
+  timeout ingests an already-written receipt before claiming timed_out.
+- Gates refuse to open on tasks with active workers; reopening a task with
+  active/completed downstream dependents is blocked; `--retry-of` must name
+  the current dispatch (older ancestors no longer bypass the circuit breaker);
+  `check --ack` is scoped to the selected run/recipient; completed runs cannot
+  be stopped/resumed; verify after reopen cannot reuse the pre-reopen receipt.
+- Remote SSH workers report honest liveness (`unverifiable` when only the
+  local SSH process is known dead); `worker release` on such workers needs
+  `--force`. Remote `unverified` no longer auto-trips the circuit breaker
+  before manual `mao receipt ingest`.
+- State dir/artifacts are permission-hardened (0700/0600, O_NOFOLLOW);
+  dispatch/task IDs are validated (no path traversal); `--json` covers
+  argparse/OS/SQLite errors with a structured envelope; `worker start --wait`
+  reports deadline expiry via exit code + `wait_timed_out` flag.
