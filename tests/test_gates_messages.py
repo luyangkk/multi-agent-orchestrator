@@ -693,6 +693,44 @@ class TestReceiptsAndVerification(unittest.TestCase):
         self.assertEqual(r_unv["verification_notes"], "Needs re-check")
         self.assertIsNone(r_unv["verified_at"])
 
+    def test_verify_task_after_reopen_rejects_stale_pre_reopen_receipt(self) -> None:
+        d1 = self.store.create_dispatch(self.task["task_id"])
+        self.store.record_receipt(d1["dispatch_id"], "succeeded", "First deliverable")
+        self.store.verify_task(self.task["task_id"], status="verified", notes="Checked v1")
+        self.assertEqual(self.store.get_receipt(d1["dispatch_id"])["verification_status"], "verified")
+
+        # Reopen task -> clears current_dispatch_id and resets verification_status
+        reopened = self.store.reopen_task(self.task["task_id"], notes="Redo deliverable")
+        self.assertIsNone(reopened["current_dispatch_id"])
+        self.assertEqual(reopened["verification_status"], "unverified")
+
+        # Attempting to verify before a new receipt MUST raise ValidationError (cannot reuse d1's receipt)
+        with self.assertRaises(ValidationError):
+            self.store.verify_task(self.task["task_id"], status="verified", notes="Premature verify")
+        self.assertEqual(self.store.get_task(self.task["task_id"])["verification_status"], "unverified")
+
+        # Setting internal-only on reopened task must NOT overwrite historical pre-reopen receipt d1
+        t_int = self.store.verify_task(
+            self.task["task_id"], status="internal-only", notes="Reopened internal note"
+        )
+        self.assertEqual(t_int["verification_status"], "internal-only")
+        d1_rcpt = self.store.get_receipt(d1["dispatch_id"])
+        self.assertEqual(d1_rcpt["verification_status"], "verified")
+        self.assertEqual(d1_rcpt["verification_notes"], "Checked v1")
+
+        # New dispatch d2 without receipt still refuses verify_task(..., 'verified')
+        d2 = self.store.create_dispatch(self.task["task_id"])
+        with self.assertRaises(ValidationError):
+            self.store.verify_task(self.task["task_id"], status="verified", notes="No d2 receipt yet")
+
+        # Recording receipt on d2 allows verifying task and syncs only d2's receipt
+        self.store.record_receipt(d2["dispatch_id"], "succeeded", "Second deliverable")
+        t_v2 = self.store.verify_task(self.task["task_id"], status="verified", notes="Checked v2")
+        self.assertEqual(t_v2["verification_status"], "verified")
+        self.assertEqual(self.store.get_receipt(d2["dispatch_id"])["verification_status"], "verified")
+        self.assertEqual(self.store.get_receipt(d2["dispatch_id"])["verification_notes"], "Checked v2")
+        self.assertEqual(self.store.get_receipt(d1["dispatch_id"])["verification_notes"], "Checked v1")
+
 
 if __name__ == "__main__":
     unittest.main()

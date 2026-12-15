@@ -1620,14 +1620,6 @@ class MaoStore:
         with self._connect(write=True) as conn:
             task_row = self._get_task_row(conn, task_id)
             target_dispatch_id = task_row["current_dispatch_id"]
-            if target_dispatch_id is None:
-                latest_dispatch = conn.execute(
-                    "SELECT dispatch_id FROM dispatches "
-                    "WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if latest_dispatch is not None:
-                    target_dispatch_id = latest_dispatch["dispatch_id"]
 
             receipt_row = None
             if target_dispatch_id is not None:
@@ -1637,7 +1629,9 @@ class MaoStore:
                 ).fetchone()
 
             if status == "verified" and receipt_row is None:
-                raise ValidationError("Cannot verify task without a completion receipt")
+                raise ValidationError(
+                    "Cannot verify task without a completion receipt on its current dispatch"
+                )
 
             conn.execute(
                 "UPDATE tasks SET verification_status = ?, verification_notes = ?, "
