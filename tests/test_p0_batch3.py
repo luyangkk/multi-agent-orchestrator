@@ -22,8 +22,13 @@ from mao._supervisor import (
     terminate_process_group,
 )
 from mao.adapters import _REMOTE_PYTHON_TIMEOUT_SCRIPT, wrap_ssh_command
-from mao.db import MaoStore
-from mao.errors import ConflictError
+from mao.db import (
+    MaoStore,
+    _REQUIRED_INDEXES,
+    _REQUIRED_TABLE_COLUMNS,
+    _inspect_schema_gaps_conn,
+)
+from mao.errors import ConflictError, MaoError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
     SCHEMA_VERSION,
@@ -1415,6 +1420,561 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         )
         self.assertEqual(proc_human.returncode, 0, proc_human.stderr)
         self.assertIn("Prior Worker Override: YES", proc_human.stdout)
+
+    def _run_cli_for_state(
+        self,
+        state_dir: Path,
+        *args: str,
+        expect_ok: bool = True,
+    ) -> tuple[int, dict | None, str, str]:
+        cmd = [
+            sys.executable,
+            "-m",
+            "mao",
+            "--json",
+            "--state-dir",
+            str(state_dir),
+            *args,
+        ]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(self.tmp_dir),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        parsed = None
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+        elif proc.returncode != 0 and proc.stderr.strip():
+            try:
+                parsed = json.loads(proc.stderr)
+            except json.JSONDecodeError:
+                parsed = None
+        if expect_ok and proc.returncode != 0:
+            self.fail(f"CLI failed (rc={proc.returncode}): {cmd}\nstderr:\n{proc.stderr}")
+        return proc.returncode, parsed, proc.stdout, proc.stderr
+
+    def _build_legacy_shape_db(
+        self,
+        target_dir: Path,
+        *,
+        user_version: int,
+        include_v5_cols: bool,
+        wal_mode: bool = False,
+        include_active_index: bool = True,
+    ) -> Path:
+        """Build a genuine v4 or v5/bricked-v6 SQLite DB (missing v6 columns & termination index)."""
+        import re as _re
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        db_path = target_dir / "state.db"
+
+        # Derive exact DDL from a fresh v6 DB and strip v6 (and optionally v5) columns/indexes.
+        seed_dir = self.tmp_dir / f"_seed_{target_dir.name}"
+        MaoStore(seed_dir)
+        src = sqlite3.connect(str(seed_dir / "state.db"))
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = OFF")
+        if wal_mode:
+            conn.execute("PRAGMA journal_mode = WAL")
+
+        for obj_type, name, sql in src.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
+        ).fetchall():
+            if name == "idx_workers_termination_pending":
+                continue
+            if not include_active_index and name == "idx_workers_one_active_per_task":
+                continue
+            if obj_type == "table" and name == "workers":
+                lines = [
+                    ln
+                    for ln in sql.splitlines()
+                    if "termination_pending" not in ln
+                    and "exit_confirmed_at" not in ln
+                    and "process_start_token" not in ln
+                ]
+                sql = _re.sub(r",\s*\n(\s*\))", r"\n\1", "\n".join(lines))
+            elif obj_type == "table" and name == "dispatches":
+                drop_tokens = ["prior_worker_override"]
+                if not include_v5_cols:
+                    drop_tokens.extend(["launch_token", "upstream_dispatches_json"])
+                lines = [
+                    ln
+                    for ln in sql.splitlines()
+                    if not any(tok in ln for tok in drop_tokens)
+                ]
+                sql = _re.sub(r",\s*\n(\s*\))", r"\n\1", "\n".join(lines))
+            conn.execute(sql)
+        src.close()
+
+        conn.execute(f"PRAGMA user_version = {user_version}")
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_schema_spec_matches_fresh_database_and_guards_version_mismatch(self) -> None:
+        """_REQUIRED_* metadata matches fresh DB 1-to-1 and version divergence fails closed."""
+        fresh_dir = self.tmp_dir / "fresh_spec_check"
+        MaoStore(fresh_dir)
+        conn = sqlite3.connect(str(fresh_dir / "state.db"))
+        conn.row_factory = sqlite3.Row
+        try:
+            gaps = _inspect_schema_gaps_conn(conn)
+            self.assertTrue(gaps["is_complete"], gaps)
+            actual_tables = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            self.assertEqual(actual_tables, set(_REQUIRED_TABLE_COLUMNS))
+            for table, expected_cols in _REQUIRED_TABLE_COLUMNS.items():
+                actual_cols = {
+                    r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                self.assertEqual(actual_cols, expected_cols, f"Column mismatch on {table}")
+            actual_indexes = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            self.assertEqual(actual_indexes, set(_REQUIRED_INDEXES))
+        finally:
+            conn.close()
+
+        # Simulated models.SCHEMA_VERSION bump ahead of mao.db must fail closed without bumping user_version.
+        v5_dir = self.tmp_dir / "version_mismatch_v5"
+        v5_db = self._build_legacy_shape_db(v5_dir, user_version=5, include_v5_cols=True)
+        with mock.patch("mao.db.SCHEMA_VERSION", SCHEMA_VERSION + 1):
+            with self.assertRaises(MaoError) as ctx:
+                MaoStore(v5_dir)
+            self.assertIn("schema version mismatch", ctx.exception.message.lower())
+        chk = sqlite3.connect(str(v5_db))
+        self.assertEqual(chk.execute("PRAGMA user_version").fetchone()[0], 5)
+        chk.close()
+
+    def test_bricked_v6_missing_columns_migrates_in_place_idempotently(self) -> None:
+        """A WAL DB with PRAGMA user_version=6 but missing v6 columns/index repairs in place with zero data loss."""
+        bricked_dir = self.tmp_dir / "bricked_v6_wal"
+        db_path = self._build_legacy_shape_db(
+            bricked_dir, user_version=6, include_v5_cols=True, wal_mode=True
+        )
+        now = utc_now_iso()
+        upstream_snap = json.dumps({"t-up": "d-up-1"})
+
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO runs (run_id, name, objective, status, metadata_json, created_at, updated_at) "
+            "VALUES ('run-b6', 'Bricked V6', 'Verify repair', 'active', '{\"k\":\"v\"}', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO tasks (task_id, run_id, slug, title, brief_path, task_dir, status, "
+            "verification_status, current_dispatch_id, created_at, updated_at) "
+            "VALUES ('t-up', 'run-b6', 'up', 'Upstream', '/tmp/up/TASK.md', '/tmp/up', "
+            "'completed', 'verified', 'd-up-1', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO tasks (task_id, run_id, slug, title, brief_path, task_dir, status, "
+            "verification_status, current_dispatch_id, created_at, updated_at) "
+            "VALUES ('t-sf', 'run-b6', 'sf', 'SpawnFail', '/tmp/sf/TASK.md', '/tmp/sf', "
+            "'failed', 'unverified', 'd-sf-1', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO tasks (task_id, run_id, slug, title, brief_path, task_dir, status, "
+            "verification_status, current_dispatch_id, created_at, updated_at) "
+            "VALUES ('t-rem', 'run-b6', 'rem', 'Remote', '/tmp/rem/TASK.md', '/tmp/rem', "
+            "'failed', 'unverified', 'd-rem-1', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO tasks (task_id, run_id, slug, title, brief_path, task_dir, status, "
+            "verification_status, current_dispatch_id, created_at, updated_at) "
+            "VALUES ('t-amb', 'run-b6', 'amb', 'Ambiguous', '/tmp/amb/TASK.md', '/tmp/amb', "
+            "'failed', 'unverified', 'd-amb-1', ?, ?)",
+            (now, now),
+        )
+        conn.execute("INSERT INTO task_dependencies VALUES ('t-rem', 't-up')")
+        conn.execute(
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, created_at, started_at, ended_at, "
+            "launch_token, upstream_dispatches_json) "
+            "VALUES ('d-up-1', 't-up', 'run-b6', 1, NULL, 'init', '/tmp/up', '/tmp/up/TASK.md', "
+            "'completed', 0, ?, ?, ?, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL)",
+            (now, now, now),
+        )
+        conn.execute(
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, created_at, started_at, ended_at, "
+            "launch_token, upstream_dispatches_json) "
+            "VALUES ('d-sf-1', 't-sf', 'run-b6', 1, NULL, '', '/tmp/sf', '/tmp/sf/TASK.md', "
+            "'failed', 1, ?, NULL, ?, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', NULL)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, created_at, started_at, ended_at, "
+            "launch_token, upstream_dispatches_json) "
+            "VALUES ('d-rem-1', 't-rem', 'run-b6', 1, NULL, '', '/tmp/rem', '/tmp/rem/TASK.md', "
+            "'unverified', 1, ?, ?, ?, 'cccccccccccccccccccccccccccccccc', ?)",
+            (now, now, now, upstream_snap),
+        )
+        conn.execute(
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, created_at, started_at, ended_at, "
+            "launch_token, upstream_dispatches_json) "
+            "VALUES ('d-amb-1', 't-amb', 'run-b6', 1, NULL, '', '/tmp/amb', '/tmp/amb/TASK.md', "
+            "'failed', 1, ?, NULL, ?, 'dddddddddddddddddddddddddddddddd', NULL)",
+            (now, now),
+        )
+        worker_rows = [
+            ("wrk-up", "d-up-1", "t-up", "local", "exited", 0, "normal_exit"),
+            ("wrk-sf", "d-sf-1", "t-sf", "local", "exited", 127, "spawn_failed"),
+            ("wrk-rem", "d-rem-1", "t-rem", "gpu1", "exited", 0, "normal_exit"),
+            ("wrk-amb", "d-amb-1", "t-amb", "local", "exited", None, "supervisor_crashed"),
+        ]
+        for wid, did, tid, host, status, rc, reason in worker_rows:
+            conn.execute(
+                "INSERT INTO workers (worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+                "allowed_tools_json, disallowed_tools_json, skip_permissions, timeout_sec, stall_timeout_sec, "
+                "command_json, log_file, status, exit_code, termination_reason, ended_at, created_at) "
+                "VALUES (?, ?, ?, 'run-b6', 'generic', ?, '/tmp', '[]', '[]', 0, 60, 30, '[\"true\"]', "
+                "'/tmp/w.log', ?, ?, ?, ?, ?)",
+                (wid, did, tid, host, status, rc, reason, now, now),
+            )
+        conn.execute(
+            "INSERT INTO receipts (receipt_id, dispatch_id, task_id, run_id, outcome, summary, "
+            "files_changed_json, remaining_work, verification_status, created_at) "
+            "VALUES ('rcpt-up', 'd-up-1', 't-up', 'run-b6', 'succeeded', 'Upstream done', '[\"a.py\"]', '', 'verified', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO messages (message_id, run_id, task_id, dispatch_id, recipient, sender, kind, "
+            "subject, body, payload_json, created_at) "
+            "VALUES ('msg-up', 'run-b6', 't-up', 'd-up-1', 'coordinator', 'wrk-up', 'worker_done', "
+            "'Done', 'All good', '{}', ?)",
+            (now,),
+        )
+        conn.commit()
+        conn.close()
+
+        # Pre-repair dry-run accurately reports schema gaps without mutating the DB.
+        _, pre_dry, _, _ = self._run_cli_for_state(
+            bricked_dir, "db", "recover-upgrade", "--dry-run"
+        )
+        assert pre_dry is not None
+        self.assertEqual(pre_dry["schema_version"], 6)
+        self.assertFalse(pre_dry["schema_complete"])
+        self.assertTrue(pre_dry["needs_upgrade"])
+        self.assertFalse(pre_dry["already_current"])
+        self.assertEqual(
+            pre_dry["missing_columns"]["workers"],
+            ["exit_confirmed_at", "process_start_token", "termination_pending"],
+        )
+        self.assertEqual(
+            pre_dry["missing_columns"]["dispatches"],
+            ["prior_worker_override", "prior_worker_override_json"],
+        )
+        self.assertEqual(pre_dry["missing_indexes"], ["idx_workers_termination_pending"])
+
+        # Normal CLI commands repair the bricked v6 DB in place and work immediately!
+        _, wlist, _, _ = self._run_cli_for_state(bricked_dir, "worker", "list")
+        assert wlist is not None
+        self.assertEqual(len(wlist["workers"]), 4)
+
+        _, st_amb, _, _ = self._run_cli_for_state(bricked_dir, "worker", "status", "wrk-amb")
+        assert st_amb is not None
+        self.assertEqual(st_amb["liveness"], "unverifiable")
+        self.assertIsNone(st_amb["worker"]["exit_confirmed_at"])
+        self.assertFalse(st_amb["worker"]["termination_pending"])
+
+        _, chk_res, _, _ = self._run_cli_for_state(bricked_dir, "check")
+        assert chk_res is not None
+
+        _, disp_rem, _, _ = self._run_cli_for_state(bricked_dir, "dispatch", "show", "d-rem-1")
+        assert disp_rem is not None
+        self.assertEqual(disp_rem["launch_token"], "cccccccccccccccccccccccccccccccc")
+        self.assertEqual(disp_rem["upstream_dispatches"], {"t-up": "d-up-1"})
+        self.assertFalse(disp_rem["prior_worker_override"])
+
+        # Verify schema completeness, CHECK constraints, backfill semantics, and preserved rows.
+        chk = sqlite3.connect(str(db_path))
+        chk.row_factory = sqlite3.Row
+        self.assertEqual(chk.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual(chk.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(chk.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertTrue(_inspect_schema_gaps_conn(chk)["is_complete"])
+        with self.assertRaises(sqlite3.IntegrityError):
+            chk.execute("UPDATE workers SET termination_pending = 2 WHERE worker_id = 'wrk-sf'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            chk.execute("UPDATE dispatches SET prior_worker_override = 2 WHERE dispatch_id = 'd-sf-1'")
+        chk.close()
+
+        reopened = MaoStore(bricked_dir)
+        self.assertEqual(reopened.get_run("run-b6")["metadata"], {"k": "v"})
+        self.assertEqual(reopened.get_receipt("d-up-1")["files_changed"], ["a.py"])
+        self.assertEqual(len(reopened.list_messages(run_id="run-b6")), 1)
+        self.assertEqual(reopened.get_worker("wrk-sf")["exit_confirmed_at"], now)
+        self.assertEqual(reopened.get_worker("wrk-rem")["exit_confirmed_at"], now)
+        self.assertIsNone(reopened.get_worker("wrk-amb")["exit_confirmed_at"])
+
+        # Re-open is idempotent and dry-run now reports already_current=True.
+        _, post_dry, _, _ = self._run_cli_for_state(
+            bricked_dir, "db", "recover-upgrade", "--dry-run"
+        )
+        assert post_dry is not None
+        self.assertTrue(post_dry["schema_complete"])
+        self.assertFalse(post_dry["needs_upgrade"])
+        self.assertTrue(post_dry["already_current"])
+
+    def test_v4_to_v6_migration_adds_all_columns_preserves_rows_and_cli_works(self) -> None:
+        """Migrating a v4-shape DB to v6 adds v5+v6 columns & index, preserves all rows, and is idempotent."""
+        v4_dir = self.tmp_dir / "v4_to_v6"
+        db_path = self._build_legacy_shape_db(
+            v4_dir, user_version=4, include_v5_cols=False, wal_mode=True
+        )
+        now = utc_now_iso()
+
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO runs (run_id, name, objective, status, metadata_json, created_at, updated_at) "
+            "VALUES ('run-v4', 'Legacy V4', 'Upgrade test', 'active', '{}', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO tasks (task_id, run_id, slug, title, brief_path, task_dir, status, "
+            "verification_status, current_dispatch_id, created_at, updated_at) "
+            "VALUES ('t-v4-1', 'run-v4', 'alpha', 'Alpha', '/tmp/a/TASK.md', '/tmp/a', "
+            "'completed', 'verified', 'd-v4-1', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO tasks (task_id, run_id, slug, title, brief_path, task_dir, status, "
+            "verification_status, current_dispatch_id, created_at, updated_at) "
+            "VALUES ('t-v4-2', 'run-v4', 'beta', 'Beta', '/tmp/b/TASK.md', '/tmp/b', "
+            "'failed', 'unverified', 'd-v4-2', ?, ?)",
+            (now, now),
+        )
+        conn.execute("INSERT INTO task_dependencies VALUES ('t-v4-2', 't-v4-1')")
+        conn.execute(
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, created_at, started_at, ended_at) "
+            "VALUES ('d-v4-1', 't-v4-1', 'run-v4', 1, NULL, 'v4 work', '/tmp/a', '/tmp/a/TASK.md', "
+            "'completed', 0, ?, ?, ?)",
+            (now, now, now),
+        )
+        conn.execute(
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
+            "task_dir, brief_path, status, failure_count, last_failure, created_at, started_at, ended_at) "
+            "VALUES ('d-v4-2', 't-v4-2', 'run-v4', 1, NULL, '', '/tmp/b', '/tmp/b/TASK.md', "
+            "'failed', 1, 'spawn err', ?, NULL, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO workers (worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+            "allowed_tools_json, disallowed_tools_json, skip_permissions, timeout_sec, stall_timeout_sec, "
+            "command_json, log_file, status, exit_code, termination_reason, ended_at, created_at) "
+            "VALUES ('wrk-v4-1', 'd-v4-1', 't-v4-1', 'run-v4', 'generic', 'gpu-box', '/tmp/a', "
+            "'[]', '[]', 0, 60, 30, '[\"true\"]', '/tmp/a.log', 'exited', 0, 'normal_exit', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO workers (worker_id, dispatch_id, task_id, run_id, adapter, host, workdir, "
+            "allowed_tools_json, disallowed_tools_json, skip_permissions, timeout_sec, stall_timeout_sec, "
+            "command_json, log_file, status, exit_code, termination_reason, ended_at, created_at) "
+            "VALUES ('wrk-v4-2', 'd-v4-2', 't-v4-2', 'run-v4', 'generic', 'local', '/tmp/b', "
+            "'[]', '[]', 0, 60, 30, '[\"false\"]', '/tmp/b.log', 'exited', 127, 'spawn_failed', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO receipts (receipt_id, dispatch_id, task_id, run_id, outcome, summary, "
+            "files_changed_json, remaining_work, verification_status, created_at) "
+            "VALUES ('rcpt-v4-1', 'd-v4-1', 't-v4-1', 'run-v4', 'succeeded', 'v4 ok', '[]', '', 'verified', ?)",
+            (now,),
+        )
+        conn.commit()
+        conn.close()
+
+        # Open directly via CLI commands -> migrates v4 -> v6 in place.
+        _, wlist, _, _ = self._run_cli_for_state(v4_dir, "worker", "list")
+        assert wlist is not None
+        self.assertEqual(len(wlist["workers"]), 2)
+
+        _, st1, _, _ = self._run_cli_for_state(v4_dir, "worker", "status", "wrk-v4-1")
+        assert st1 is not None
+        self.assertEqual(st1["liveness"], "exited")
+
+        _, chk_out, _, _ = self._run_cli_for_state(v4_dir, "check", "--run", "run-v4")
+        assert chk_out is not None
+
+        chk = sqlite3.connect(str(db_path))
+        chk.row_factory = sqlite3.Row
+        self.assertEqual(chk.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual(chk.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(chk.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertTrue(_inspect_schema_gaps_conn(chk)["is_complete"])
+        chk.close()
+
+        # Re-open idempotently and verify data + new v6 operations work.
+        store = MaoStore(v4_dir)
+        d1 = store.get_dispatch("d-v4-1")
+        self.assertIsNone(d1["launch_token"])
+        self.assertIsNone(d1["upstream_dispatches"])
+        self.assertFalse(d1["prior_worker_override"])
+        self.assertEqual(store.get_worker("wrk-v4-1")["exit_confirmed_at"], now)
+        self.assertEqual(store.get_worker("wrk-v4-2")["exit_confirmed_at"], now)
+        self.assertFalse(store.get_worker("wrk-v4-2")["termination_pending"])
+
+        # Retry on spawn_failed migrated task works without needing override because exit_confirmed_at was backfilled.
+        d_retry = store.create_dispatch("t-v4-2")
+        self.assertEqual(d_retry["attempt"], 2)
+        self.assertRegex(d_retry["launch_token"], r"^[0-9a-f]{32}$")
+        self.assertEqual(d_retry["upstream_dispatches"], {"t-v4-1": "d-v4-1"})
+
+    def test_v2_to_v6_migration_preserves_rows_and_cli_works(self) -> None:
+        """Migrating a genuine v2-shape DB directly to v6 adds all columns/constraints/indexes cleanly."""
+        from tests.test_p0_batch1 import _create_legacy_v2_db
+
+        v2_dir = self.tmp_dir / "v2_to_v6"
+        db_path = v2_dir / "state.db"
+        now = "2026-01-20T10:00:00Z"
+
+        conn = _create_legacy_v2_db(db_path)
+        conn.execute(
+            "INSERT INTO runs VALUES ('run-v2', 'Legacy V2', 'v2->v6', 'active', '{}', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO tasks VALUES ('t-v2', 'run-v2', 'v2task', 'V2 Task', '/tmp/TASK.md', '/tmp', "
+            "NULL, 'failed', NULL, 'd-v2', 'unverified', NULL, ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO dispatches VALUES ('d-v2', 't-v2', 'run-v2', 1, NULL, 'v2 change', '/tmp', "
+            "'/tmp/TASK.md', 'failed', 1, 'spawn failed', NULL, NULL, ?, NULL, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO workers VALUES ('wrk-v2', 'd-v2', 't-v2', 'run-v2', 'generic', 'local', '/tmp', "
+            "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"true\"]', NULL, NULL, NULL, NULL, "
+            "'/tmp/v2.log', NULL, 'exited', 127, 'spawn_failed', 0, NULL, 0, 0, NULL, ?, NULL)",
+            (now,),
+        )
+        conn.commit()
+        conn.close()
+
+        _, wlist, _, _ = self._run_cli_for_state(v2_dir, "worker", "list")
+        assert wlist is not None
+        self.assertEqual(len(wlist["workers"]), 1)
+        self.assertEqual(wlist["workers"][0]["worker_id"], "wrk-v2")
+
+        _, chk_res, _, _ = self._run_cli_for_state(v2_dir, "check", "--run", "run-v2")
+        assert chk_res is not None
+
+        chk = sqlite3.connect(str(db_path))
+        chk.row_factory = sqlite3.Row
+        self.assertEqual(chk.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual(chk.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(chk.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertTrue(_inspect_schema_gaps_conn(chk)["is_complete"])
+        chk.close()
+
+        store = MaoStore(v2_dir)
+        w = store.get_worker("wrk-v2")
+        self.assertEqual(w["created_at"], now)
+        self.assertEqual(w["exit_confirmed_at"], now)
+        self.assertFalse(w["termination_pending"])
+        self.assertEqual(store.get_dispatch("d-v2")["change_summary"], "v2 change")
+
+    def test_bricked_v6_via_db_recover_upgrade_handles_schema_gaps_and_duplicate_conflicts(
+        self,
+    ) -> None:
+        """mao db recover-upgrade repairs bricked v6 DBs both with and without duplicate active workers."""
+        now = utc_now_iso()
+
+        # Subtest A: bricked v6 without conflicts -> recover-upgrade repairs cleanly and is idempotent.
+        dir_a = self.tmp_dir / "bricked_v6_rec_a"
+        self._build_legacy_shape_db(dir_a, user_version=6, include_v5_cols=True, wal_mode=True)
+        _, rec_a, _, _ = self._run_cli_for_state(dir_a, "db", "recover-upgrade")
+        assert rec_a is not None
+        self.assertTrue(rec_a["upgraded"])
+        self.assertFalse(rec_a["already_current"])
+
+        _, rec_a2, _, _ = self._run_cli_for_state(dir_a, "db", "recover-upgrade")
+        assert rec_a2 is not None
+        self.assertFalse(rec_a2["upgraded"])
+        self.assertTrue(rec_a2["already_current"])
+
+        # Subtest B: bricked v6 missing v6 columns AND active index WITH duplicate dead 'starting' workers.
+        dir_b = self.tmp_dir / "bricked_v6_rec_b"
+        db_b = self._build_legacy_shape_db(
+            dir_b,
+            user_version=6,
+            include_v5_cols=True,
+            wal_mode=True,
+            include_active_index=False,
+        )
+        cb = sqlite3.connect(str(db_b))
+        cb.execute("PRAGMA foreign_keys = ON")
+        cb.execute(
+            "INSERT INTO runs VALUES ('run-b', 'Bricked Dup', '', 'active', '{}', ?, ?)",
+            (now, now),
+        )
+        cb.execute(
+            "INSERT INTO tasks VALUES ('t-b', 'run-b', 'tb', 'TB', '/tmp/TASK.md', '/tmp', NULL, "
+            "'dispatched', NULL, 'd-b2', 'unverified', NULL, ?, ?)",
+            (now, now),
+        )
+        cb.execute(
+            "INSERT INTO dispatches VALUES ('d-b1', 't-b', 'run-b', 1, NULL, '', '/tmp', '/tmp/TASK.md', "
+            "'stopped', 0, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL)",
+            (now, now),
+        )
+        cb.execute(
+            "INSERT INTO dispatches VALUES ('d-b2', 't-b', 'run-b', 2, 'd-b1', '', '/tmp', '/tmp/TASK.md', "
+            "'created', 0, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL)",
+            (now,),
+        )
+        cb.execute(
+            "INSERT INTO workers VALUES ('w-b1', 'd-b1', 't-b', 'run-b', 'generic', 'local', '/tmp', "
+            "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"true\"]', NULL, NULL, NULL, NULL, "
+            "'/tmp/1.log', NULL, 'starting', NULL, NULL, 0, NULL, 0, 0, NULL, NULL, NULL, ?)",
+            (now,),
+        )
+        cb.execute(
+            "INSERT INTO workers VALUES ('w-b2', 'd-b2', 't-b', 'run-b', 'generic', 'local', '/tmp', "
+            "NULL, NULL, NULL, '[]', '[]', 0, 60, 30, '[\"true\"]', NULL, NULL, NULL, NULL, "
+            "'/tmp/2.log', NULL, 'starting', NULL, NULL, 0, NULL, 0, 0, NULL, NULL, NULL, ?)",
+            (now,),
+        )
+        cb.commit()
+        cb.close()
+
+        # Normal open raises actionable ConflictError instead of crashing on missing columns or index.
+        with self.assertRaises(ConflictError) as ctx:
+            MaoStore(dir_b)
+        self.assertIn("db recover-upgrade", ctx.exception.message)
+
+        # db recover-upgrade repairs schema, retires dead duplicate, and restores normal CLI operation.
+        _, rec_b, _, _ = self._run_cli_for_state(dir_b, "db", "recover-upgrade")
+        assert rec_b is not None
+        self.assertTrue(rec_b["upgraded"])
+        self.assertEqual([w["worker_id"] for w in rec_b["retired_workers"]], ["w-b1"])
+        self.assertEqual([w["worker_id"] for w in rec_b["kept_workers"]], ["w-b2"])
+
+        _, wlist_b, _, _ = self._run_cli_for_state(dir_b, "worker", "list")
+        assert wlist_b is not None
+        self.assertEqual(len(wlist_b["workers"]), 2)
+        store_b = MaoStore(dir_b)
+        self.assertEqual(store_b.get_worker("w-b1")["status"], "exited")
+        self.assertEqual(store_b.get_worker("w-b2")["status"], "starting")
 
 
 if __name__ == "__main__":
