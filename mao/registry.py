@@ -11,6 +11,7 @@ from mao.errors import ConflictError, NotFoundError
 from mao.routing_data import (
     COLLECTION, effective_nodes, fields, identifier, require, validate_entity, validate_site,
 )
+from mao.selector import validate_evidence
 
 
 _TABLES = {"profile": "capability_profiles", "node": "runtime_nodes", "unit": "routing_units"}
@@ -153,6 +154,8 @@ def snapshot(store: MaoStore, wave_id: str, preflights: dict, inputs: dict) -> d
             for row in conn.execute(store._POOL_QUERY)
         }
     index = validate_site(site)
+    evidence = inputs.get("evidence", {})
+    validate_evidence(index, evidence)
     reports = {}
     for key, node in index["node"].items():
         host = preflights.get(node["host"], {})
@@ -164,5 +167,5 @@ def snapshot(store: MaoStore, wave_id: str, preflights: dict, inputs: dict) -> d
     return {
         "site": site, "wave_id": wave_id, "as_of": as_of, "usage": usage, "reports": reports,
         "measurements": measurements, "effective_nodes": effective_nodes(index, reports, measurements),
-        "evidence": inputs.get("evidence", {}),
+        "evidence": evidence,
     }

@@ -28,6 +28,12 @@ _SECRET = re.compile(
     r"secret|password|passwd|token|credential|api[_-]?key|private[_-]?key|cookie|authorization|bearer",
     re.I,
 )
+_VERSION = re.compile(
+    r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+_MAX_VERSION_LENGTH = 64
 
 
 def require(condition: Any, message: str) -> None:
@@ -182,6 +188,11 @@ def validate_site(site: dict) -> dict[str, dict]:
     return index
 
 
+def _valid_version(version: Any) -> bool:
+    return (isinstance(version, str) and len(version) <= _MAX_VERSION_LENGTH
+            and not _SECRET.search(version) and _VERSION.fullmatch(version) is not None)
+
+
 def effective_node(node: dict, report: dict, measured: dict) -> dict:
     """L0 supplies readiness only. Separately measured tools default to denied."""
     fields(measured, (), ("permission", "tools"))
@@ -190,8 +201,7 @@ def effective_node(node: dict, report: dict, measured: dict) -> dict:
     observed = measured.get("tools", {})
     tools(observed)
     version = report.get("version")
-    require(version is None or isinstance(version, str) and re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}", version),
-            "Invalid preflight version")
+    require(version is None or _valid_version(version), "Invalid preflight version")
     ready = bool(node["headless_ok"] and report.get("binary_found") is True
                  and report.get("headless_supported") is True and version)
     return {

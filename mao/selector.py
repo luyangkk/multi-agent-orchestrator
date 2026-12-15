@@ -9,7 +9,8 @@ from typing import Any
 
 from mao.models import FAILURE_CLASSES, wave_block
 from mao.routing_data import (
-    ACCESS, DIMS, DIRECT, ENFORCEMENT, PATCH, SENSITIVITY, choices, effective_nodes, fields, identifier, identifiers,
+    ACCESS, DIMS, DIRECT, ENFORCEMENT, PATCH, SENSITIVITY, _reject_secrets, choices, effective_nodes,
+    fields, identifier, identifiers,
     integer, number, require, timestamp, tools, validate_site,
 )
 
@@ -100,6 +101,21 @@ def _counts(stat: dict) -> tuple[int, int]:
     return n, s
 
 
+def validate_evidence(index: dict, evidence: Any) -> None:
+    """Apply the planner's evidence schema and secret-key rejection at capture time."""
+    _reject_secrets(evidence)
+    fields(evidence, (), tuple(index["unit"]))
+    for key, tiers in evidence.items():
+        fields(tiers, (), tuple(index["unit"][key].get("effort_tiers", ["default"])))
+        for record in tiers.values():
+            fields(record, ("stats",), ("p90_seconds",))
+            if "p90_seconds" in record:
+                number(record["p90_seconds"], "p90_seconds", 1e12)
+            fields(record["stats"], (), METRICS)
+            for stat in record["stats"].values():
+                _counts(stat)
+
+
 def _snapshot(data: dict) -> tuple[dict, dict]:
     fields(data, ("site", "as_of", "wave_id", "usage", "reports", "measurements", "evidence"),
            ("effective_nodes",))
@@ -116,16 +132,7 @@ def _snapshot(data: dict) -> tuple[dict, dict]:
     effective = effective_nodes(index, data["reports"], data["measurements"])
     if "effective_nodes" in data:
         require(data["effective_nodes"] == effective, "Inconsistent effective permission snapshot")
-    fields(data["evidence"], (), tuple(index["unit"]))
-    for key, tiers in data["evidence"].items():
-        fields(tiers, (), tuple(index["unit"][key].get("effort_tiers", ["default"])))
-        for record in tiers.values():
-            fields(record, ("stats",), ("p90_seconds",))
-            if "p90_seconds" in record:
-                number(record["p90_seconds"], "p90_seconds", 1e12)
-            fields(record["stats"], (), METRICS)
-            for stat in record["stats"].values():
-                _counts(stat)
+    validate_evidence(index, data["evidence"])
     return index, effective
 
 
@@ -261,14 +268,15 @@ def _candidates(req: dict, path: str, index: dict, effective: dict, data: dict,
     return candidates
 
 
-def _conflict(candidate: dict, assigned: dict, req: dict) -> str | None:
+def _conflict(candidate: dict, assigned: dict, req: dict, *, enforce_deadline: bool = True) -> str | None:
     other = assigned.values()
     if any(c["principal_id"] == candidate["principal_id"] for c in other):
         return "role_conflict"
     if req.get("independence", {}).get("different_family"):
         if any(c["family"] == candidate["family"] for c in other):
             return "family_conflict"
-    if "deadline_seconds" in req:
+    # Shadows run off the critical path; their own isolation timeouts apply.
+    if enforce_deadline and "deadline_seconds" in req:
         seconds = sum(c["p90_seconds"] or 0 for c in other) + (candidate["p90_seconds"] or 0)
         if seconds > req["deadline_seconds"]:
             return "deadline_p90"
@@ -337,7 +345,7 @@ def _rank(combination: dict, high: bool) -> tuple:
 def _shadow(req: dict, pick: dict, shadows: list, data: dict, pools: dict) -> dict | None:
     available = []
     for path, prior, candidate in shadows:
-        if path != pick["path"] or _conflict(candidate, pick["roles"], req):
+        if path != pick["path"] or _conflict(candidate, pick["roles"], req, enforce_deadline=False):
             continue
         key = candidate["pool_id"]
         pool, usage = pools[key], data["usage"][key]
@@ -416,6 +424,8 @@ def plan(requirement: dict, strategy_version: str, snapshot: dict) -> dict:
         "status": "planned" if pick else "frozen", "reasons": [] if pick else freezes,
         "PICK": pick, "NEXT": best[1:], "feasible_count": feasible,
         "SKIP": skips + [conflicts[k] for k in sorted(conflicts)],
-        "overrides": [approvals[k] for k in sorted(approvals)],
+        # A successful PICK needs no statistical override, including for
+        # named tiers or alternate paths that were explored and rejected.
+        "overrides": [] if pick else [approvals[k] for k in sorted(approvals)],
         "shadow": _shadow(req, pick, shadows, snapshot, index["pool"]) if pick else None,
     }

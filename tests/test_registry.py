@@ -114,6 +114,43 @@ class RegistryTest(RoutingTest):
         self.assertEqual(effective_node(node, report, {})["tools"]["files"], "denied")
         self.assertEqual(effective_node(node, report, dict(measured, permission="read"))["permission"], "read")
 
+    def test_preflight_version_accepts_bounded_suffixes_and_rejects_unsafe_input(self):
+        data = pair()
+        node, measured = data["site"]["runtime_nodes"][0], data["measurements"]["a"]
+        report = data["reports"]["a"]
+        for version in ("1.2.3-rc1", "1.2.3-beta.2", "1.2.3+build.7"):
+            with self.subTest(version=version):
+                effective = effective_node(node, dict(report, version=version), measured)
+                self.assertEqual(effective["version"], version)
+                self.assertTrue(effective["ready"])
+        for version in ("1.2.3 PRIVATE_VERSION", "1.2.3-api-key", "../../secret",
+                        "1.2.3-rc 1", "1.2.3-", "1.2.3-rc1\n", "1.2.3-" + "a" * 1000, 123):
+            with self.subTest(version=version):
+                with self.assertRaises(ValidationError):
+                    effective_node(node, dict(report, version=version), measured)
+
+    def test_snapshot_rejects_malformed_or_secret_like_evidence(self):
+        data = pair()
+        store = MaoStore(self.state)
+        registry.import_site(store, data["site"])
+        preflights = {"local": {"agents": {"example": {
+            "binary_found": True, "version": "1.2.3", "headless_supported": True,
+        }}}}
+        inputs = {key: data[key] for key in ("measurements", "evidence")}
+        snapshot = registry.snapshot(store, "wave", preflights, inputs)
+        self.assertEqual(snapshot["evidence"], data["evidence"])
+
+        malformed = deepcopy(inputs)
+        malformed["evidence"]["unknown"] = {"default": {"stats": {}}}
+        with self.assertRaisesRegex(ValidationError, "Unsupported field"):
+            registry.snapshot(store, "wave", preflights, malformed)
+
+        secret = deepcopy(inputs)
+        secret["evidence"]["a"]["default"]["stats"][BUILD]["api_key"] = "sentinel"
+        with self.assertRaisesRegex(ValidationError, "Secret-like") as caught:
+            registry.snapshot(store, "wave", preflights, secret)
+        self.assertNotIn("sentinel", str(caught.exception))
+
     def test_preflight_cli_to_registry_to_plan_no_reservation_or_forged_permissions(self):
         data = pair()
         for item in data["site"]["runtime_nodes"] + data["site"]["capability_profiles"]:

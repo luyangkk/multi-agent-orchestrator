@@ -182,6 +182,44 @@ class SelectorTest(unittest.TestCase):
         self.data["evidence"]["below"]["default"]["stats"]["delivery"] = PASS.copy()
         self.assertEqual(self.result()["feasible_count"], 2)
 
+    def test_shadow_is_excluded_from_serial_deadline_but_not_independence(self):
+        add(self.data, "cold", REVIEW)
+        self.data["evidence"]["cold"]["default"]["stats"]["defect_recall"] = {"n": 0, "s": 0}
+        self.data["evidence"]["a"]["default"]["p90_seconds"] = 300
+        self.data["evidence"]["b"]["default"]["p90_seconds"] = 250
+        self.data["evidence"]["cold"]["default"]["p90_seconds"] = 180
+        self.req["deadline_seconds"] = 600
+        result = self.result()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["PICK"]["p90_seconds"], 550)
+        self.assertEqual(result["shadow"]["unit_id"], "cold")
+        self.assertEqual(result["shadow"]["no_first_artifact_seconds"], 360)
+        self.assertEqual(result["shadow"]["no_receipt_seconds"], 600)
+
+        self.data["site"]["agents"][2]["principal_id"] = "a"
+        self.assertIsNone(self.result()["shadow"])
+
+    def test_planned_pick_clears_stale_overrides_but_frozen_miss_retains_them(self):
+        self.req["named"] = {"lead_reviewer": "b"}
+        tiers = self.data["evidence"]["b"]
+        tiers["bad"] = tiers.pop("default")
+        tiers["good"] = deepcopy(tiers["bad"])
+        tiers["bad"]["stats"]["defect_recall"] = {"n": 0, "s": 0}
+        self.data["site"]["agents"][1]["effort_tiers"] = ["bad", "good"]
+
+        result = self.result()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["PICK"]["roles"]["lead_reviewer"]["effort"], "good")
+        self.assertEqual(result["overrides"], [])
+
+        tiers["good"]["stats"]["defect_recall"] = {"n": 0, "s": 0}
+        frozen = self.result()
+        self.assertEqual(frozen["status"], "frozen")
+        self.assertIsNone(frozen["PICK"])
+        self.assertTrue(any(row["effort"] == "bad" and
+                            row["status"] == "override_requires_approval"
+                            for row in frozen["overrides"]))
+
     def test_named_never_bypasses_permission_sensitivity_or_independence(self):
         self.req["named"] = {"lead_reviewer": "b"}
         self.data["evidence"]["b"] = {}
