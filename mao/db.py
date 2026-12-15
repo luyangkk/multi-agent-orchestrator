@@ -1316,7 +1316,12 @@ class MaoStore:
     def stop_run(self, run_id: str) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
-            self._get_run_row(conn, run_id)
+            row = self._get_run_row(conn, run_id)
+            if row["status"] == "completed":
+                raise ConflictError(
+                    f"Cannot stop completed run: {run_id}",
+                    details={"run_id": run_id, "run_status": row["status"]},
+                )
             conn.execute(
                 "UPDATE runs SET status = 'stopped', updated_at = ? WHERE run_id = ?",
                 (now, run_id),

@@ -534,6 +534,9 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         completed = self.store.complete_run(run["run_id"])
         self.assertEqual(completed["status"], "completed")
         with self.assertRaises(ConflictError):
+            self.store.stop_run(run["run_id"])
+        self.assertEqual(self.store.get_run(run["run_id"])["status"], "completed")
+        with self.assertRaises(ConflictError):
             self.store.resume_run(run["run_id"])
         with self.assertRaises(ConflictError):
             self.store.create_task(run["run_id"], "t3", str(t2_brief), task_dir=str(t2_dir))
