@@ -1,11 +1,11 @@
 # Multi-Agent Orchestrator (`mao`)
 
-An Orca-aligned, zero-dependency Python 3 headless orchestration CLI and Muse skill for dispatching coding and research agents (**Claude Code**, **Antigravity CLI `agy`**, and **`generic`/Codex** templates) across local and SSH-connected macOS/Ubuntu machines — with verifiable results on the first attempt.
+A zero-dependency Python 3 headless orchestration CLI and coordinator skill for dispatching coding and research agents (**Claude Code**, **Antigravity CLI `agy`**, and **`generic`/Codex** templates) across local and SSH-connected macOS/Ubuntu machines — with DAG tasks, decision gates, acceptance contracts, evidence-based agent routing, and verifiable receipts.
 
 ## Core Features
 
 - **Zero third-party dependencies**: Pure Python 3.9–3.12 standard library (`sqlite3` in WAL mode with foreign keys enforced, `PRAGMA user_version` schema migrations, `synchronous=NORMAL`, `busy_timeout=5000`, and `0o600` DB/WAL/SHM file hardening).
-- **Orca-aligned orchestration model**: Named **Runs** (`create`/`complete`/`stop`/`resume` + DAG convergence), DAG **Tasks** (cycle rejection, `task reopen`), immutable **Dispatches** (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `retry_of` chains, 3-strike `circuit_broken` protection, passive `progress_note`), detached headless **Workers** (`start`/`status`/`read`/`stop`/`abandon`/`release` with 3-state `liveness` and `next_action`), typed **Messages** & threaded **Questions** (`ask`/`reply`), **Decision Gates**, **Completion Receipts**, and **`--request-id` mutation idempotency**.
+- **Orchestration model**: Named **Runs** (`create`/`complete`/`stop`/`resume` + DAG convergence), DAG **Tasks** (cycle rejection, `task reopen`), immutable **Dispatches** (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `retry_of` chains, 3-strike `circuit_broken` protection, passive `progress_note`), detached headless **Workers** (`start`/`status`/`read`/`stop`/`abandon`/`release` with 3-state `liveness` and `next_action`), typed **Messages** & threaded **Questions** (`ask`/`reply`), **Decision Gates**, **Completion Receipts**, and **`--request-id` mutation idempotency**.
 - **Safe headless adapters + `--prompt-prefix`**:
   - `claude`: `claude -p` with `--permission-mode dontAsk`, conservative `--allowedTools Read,Glob,Grep,Edit,Write`, interactive/shell tools (`Bash`, `AskUserQuestion`, `NotebookEdit`) disallowed by default; `--dangerously-skip-permissions` is never added unless passed deliberately (`bypassPermissions` rejected without it).
   - `agy`: `agy -p` with `--mode accept-edits` and `--sandbox`; optional `--model`, `--effort`, `--print-timeout`, `--add-dir`; `--dangerously-skip-permissions` only when passed deliberately.
@@ -14,6 +14,8 @@ An Orca-aligned, zero-dependency Python 3 headless orchestration CLI and Muse sk
 - **Non-interactive SSH placement**: `--host <alias>` wraps remote calls with `ssh -o BatchMode=yes -o ConnectTimeout=15`, explicit `PATH` export, `MAO_*` env vars, `cd <workdir>`, and remote + local hard timeouts (without erroneously `stat()`-ing remote result paths on the local host).
 - **Atomic supervision, crash recovery & passive progress**: Persists `supervisor_pid` and enforces terminal-state immutability; recovers crashed supervisors and orphaned children past `timeout_sec`; tracks log/result growth, `mao task/dispatch note` passive progress updates (without inbox spam), and explicit `heartbeat` messages; supports cursor-based `mao worker read --cursor <bytes> --max-bytes <N>`.
 - **No receipt = unverified**: Exiting without a completion receipt marks the dispatch `unverified` (counting toward the 3-failure circuit breaker), fails the task, and emits an `escalation`. Tasks cannot be marked `verified` without a receipt.
+- **Independent acceptance contracts**: Hash-sealed, immutable contracts (`mao contract create|show|list|verify|recheck`) bind argv-only checks (no shell, timeout, scrubbed environment) and protected-path hashes to a task/dispatch. Verdicts are three-state (`verified`/`refuted`/`unverified`) with hash-sealed evidence, vacuous-baseline detection, and Tree Drift downgrade if the tree changes after verification. The verified agent cannot sign off its own work.
+- **Evidence-based routing**: A three-entity registry (CapabilityProfile × QuotaPool × RuntimeNode; `mao registry create|update|show|list|delete|import|validate|export|snapshot`) declares capabilities, quota pools, and nodes as validated data — no vendor rankings in code — and `mao plan` is a pure, deterministic selector (hard-filter SKIP reasons, Beta evidence thresholds, unique lead-reviewer reservation, honest `frozen` when no plan qualifies). It never dispatches by itself; the coordinator decides.
 - **Machine-first CLI**: Every command accepts `--json` (before or after the subcommand), `--state-dir <path>` (defaults to `$MAO_STATE_DIR` or `./.mao`, gitignored), `--request-id` on key mutations, `--body-file`/`--summary-file`/`--note-file`/`--question-file` multiline file inputs, and `$MAO_RUN_ID`/`$MAO_TASK_ID`/`$MAO_DISPATCH_ID` fallbacks for worker calls.
 
 ## Getting Started
@@ -30,7 +32,7 @@ pip install -e .
 mao --version
 ```
 
-## Quickstart (Muse as Coordinator)
+## Quickstart (Coordinator Workflow)
 
 ```bash
 # 1. Create a run
@@ -107,6 +109,9 @@ Global options (valid before or after any subcommand): `--json`, `--state-dir <p
 | **`preflight`** | `mao preflight [--ttl 300] [--refresh]` | Check local CLI paths, versions, login hints and headless modes. |
 | **`ledger`** | `mao ledger record\|list` | Record or query failures by class and dispatch. |
 | **`pool`** | `mao pool create\|list\|show\|reserve\|release\|cooldown` | Reserve shared lanes by plan, enforce optional wave caps and set cooldowns. |
+| **`contract`** | `mao contract create\|show\|list\|verify\|recheck` | Independent acceptance contracts: hash-sealed checks and protected paths, three-state verdicts with sealed evidence, vacuous-baseline marking, Tree Drift downgrade. |
+| **`registry`** | `mao registry create\|update\|show\|list\|delete\|import\|validate\|export\|snapshot` | Manage routing declarations (CapabilityProfile, QuotaPool, RuntimeNode, routing units) as validated data; site-config import rejects secret-like fields. |
+| **`plan`** | `mao plan --requirement <file> --snapshot <file> --strategy-version <v>` | Pure deterministic routing-plan selector over a frozen snapshot: hard-filter SKIP reasons, Beta evidence gates, lead-reviewer reservation, `frozen` when nothing qualifies. No I/O, no dispatch. |
 | **`run`** | `mao run create\|list\|show\|stop\|complete\|resume` | Manage orchestration runs (`--name`, `--objective`, `--request-id`; `show` reports DAG convergence; `stop --stop-workers`, `complete [--force]`, `resume`). |
 | **`task`** | `mao task create\|add-dep\|list\|show\|ready\|dag\|verify\|reopen\|note` | Manage brief-backed tasks, DAG dependencies (cycles rejected), readiness queries, coordinator verification (`verified` \| `internal-only` \| `unverified`), explicit `reopen` (resets circuit breaker), and passive progress `note`. |
 | **`dispatch`** | `mao dispatch create\|list\|show\|note` | Create or inspect dispatches (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `--retry-of`, `--changes`, `--request-id`) and record passive non-mailed progress `note`s. |
@@ -116,13 +121,14 @@ Global options (valid before or after any subcommand): `--json`, `--state-dir <p
 | **`gate`** | `mao gate create\|list\|show\|resolve` | Create blocking decision gates (`spending`, `sending`, `deleting`, `permissions`, `direction`, `other`; `--request-id`) that emit an `escalation`, and resolve them to unblock tasks back into DAG readiness. |
 | **`receipt`** | `mao receipt record\|ingest\|show\|list\|verify` | Record (`--summary`/`--summary-file`, `--request-id`, `$MAO_DISPATCH_ID` fallback) or ingest `<task_dir>/<dispatch_id>.receipt.json` completion receipts, list/show receipts, and verify receipt sign-off. |
 | **`request`** | `mao request show\|list` | Inspect durable idempotency receipts recorded by `--request-id` across mutating commands. |
+| **`db`** | `mao db recover-upgrade` | Inspect and recover legacy SQLite schema-upgrade conflicts (duplicate active worker rows). |
 
 ## Architecture & Skills
 
-- [General routing](docs/general-routing.md) covers Batch 1 commands, the [scarce-senior profile](profiles/scarce-senior.json) and [example site settings](profiles/site-config.example.json).
-- [Architecture (`docs/architecture.md`)](docs/architecture.md) — Orca concept mapping, lifecycle state machines, SQLite schema v2, adapter safety model, SSH wrapper, and deliberate omissions.
+- [General routing](docs/general-routing.md) — capability/quota/node model, preflight, failure ledger, quota pools, acceptance contracts, registry and selector design; see the [scarce-senior profile](profiles/scarce-senior.json) (an example site profile) and [example site settings](profiles/site-config.example.json).
+- [Architecture (`docs/architecture.md`)](docs/architecture.md) — Orca concept mapping, lifecycle state machines, SQLite schema v9 (additive, verified migrations), adapter safety model, SSH wrapper, and deliberate omissions.
 - [Orca Gap Analysis (`docs/orca-gap-analysis.md`)](docs/orca-gap-analysis.md) — Source-level comparison against `stablyai/orca`, Tier-1 correctness fixes, Tier-2 orchestration semantics, and deliberate exclusions.
-- [`skills/dispatch_local_agents`](skills/dispatch_local_agents/SKILL.md) — Coordinator operating discipline for Muse driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, `--prompt-prefix`, dispatch IDs and retry chains, circuit breakers, completion receipts, decision gates, Q&A threads, stall recovery, and verification before reporting.
+- [`skills/dispatch_local_agents`](skills/dispatch_local_agents/SKILL.md) — Coordinator operating discipline for an agent driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, `--prompt-prefix`, dispatch IDs and retry chains, circuit breakers, completion receipts, decision gates, Q&A threads, stall recovery, and verification before reporting.
 
 ## Running Tests
 
@@ -139,3 +145,13 @@ git pull
 # then sync the skill into the agent's skill directory, e.g.
 cp -r skills/dispatch_local_agents <skills-dir>/
 ```
+
+## Contributing
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and our
+[Code of Conduct](CODE_OF_CONDUCT.md). For security issues, please follow
+[SECURITY.md](SECURITY.md) instead of opening a public issue.
+
+## License
+
+[MIT](LICENSE) © 2026 Lu Yang.

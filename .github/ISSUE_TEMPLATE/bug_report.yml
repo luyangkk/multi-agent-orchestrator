@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a reproducible problem with mao
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do not include credentials, tokens, or
+        private hostnames/IPs in logs you paste.
+  - type: input
+    id: mao-version
+    attributes:
+      label: mao version or commit
+      placeholder: "output of ./bin/mao --version, or commit hash"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS and Python version
+      placeholder: "e.g. Ubuntu 24.04, Python 3.12"
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Agent backend involved
+      options:
+        - Claude Code
+        - Antigravity CLI (agy)
+        - generic / Codex
+        - None (CLI/state only)
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, with secrets and private paths removed.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include relevant --json output or log excerpts if available.
+    validations:
+      required: true
