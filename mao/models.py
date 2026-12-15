@@ -81,6 +81,7 @@ DEFAULT_STALL_TIMEOUT_SEC = 300
 DEFAULT_STARTUP_GRACE_SEC = 30
 DEFAULT_CIRCUIT_BREAK_FAILURES = 3
 DEFAULT_COORDINATOR_RECIPIENT = "coordinator"
+MAX_RECEIPT_FILE_BYTES = 1024 * 1024
 
 
 def utc_now_iso() -> str:
@@ -264,3 +265,57 @@ def open_regular_nofollow(
     except BaseException:
         os.close(fd)
         raise
+
+
+def read_bounded_utf8_fd(
+    fd: int,
+    *,
+    max_bytes: int = MAX_RECEIPT_FILE_BYTES,
+    path: Path | str | None = None,
+) -> str:
+    """Read at most max_bytes from an open file descriptor and decode strictly as UTF-8."""
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+    label = str(path) if path is not None else "<fd>"
+    with fh:
+        st = os.fstat(fh.fileno())
+        if st.st_size > max_bytes:
+            raise ValidationError(
+                f"File {label} exceeds maximum allowed size of {max_bytes} bytes",
+                details={
+                    "path": str(path) if path is not None else None,
+                    "reason": "too_large",
+                    "size_bytes": int(st.st_size),
+                    "max_bytes": max_bytes,
+                },
+            )
+        raw = fh.read(max_bytes + 1)
+
+    if len(raw) > max_bytes:
+        raise ValidationError(
+            f"File {label} exceeds maximum allowed size of {max_bytes} bytes",
+            details={
+                "path": str(path) if path is not None else None,
+                "reason": "too_large",
+                "size_bytes": len(raw),
+                "max_bytes": max_bytes,
+            },
+        )
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValidationError(
+            f"Invalid UTF-8 in {label}: {exc}",
+            details={
+                "path": str(path) if path is not None else None,
+                "reason": "invalid_utf8",
+                "error": str(exc),
+            },
+        ) from exc

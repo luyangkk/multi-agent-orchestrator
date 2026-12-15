@@ -23,6 +23,7 @@ from mao.models import (
     DEFAULT_TIMEOUT_SEC,
     GATE_CATEGORIES,
     GATE_STATUSES,
+    MAX_RECEIPT_FILE_BYTES,
     MESSAGE_KINDS,
     QUESTION_STATUSES,
     RECEIPT_OUTCOMES,
@@ -32,6 +33,7 @@ from mao.models import (
     WORKER_STATUSES,
     canonicalize_local_path,
     open_regular_nofollow,
+    read_bounded_utf8_fd,
 )
 from mao._supervisor import is_pid_alive
 from mao.worker import (
@@ -94,7 +96,7 @@ def _read_text_or_file(
             raise ValidationError(f"File not found for {file_flag}: {p}")
         try:
             value = p.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise ValidationError(f"Could not read {file_flag} ({p}): {exc}") from exc
     elif text is not None:
         value = text
@@ -1806,9 +1808,13 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     ) from exc
                 raise ValidationError(f"Could not read receipt file {p}: {exc}") from exc
             try:
-                with os.fdopen(rcpt_fd, "r", encoding="utf-8") as fh:
-                    raw = json.loads(fh.read())
-            except json.JSONDecodeError as exc:
+                raw_text = read_bounded_utf8_fd(
+                    rcpt_fd, max_bytes=MAX_RECEIPT_FILE_BYTES, path=p
+                )
+                raw = json.loads(raw_text)
+            except ValidationError:
+                raise
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise ValidationError(f"Invalid JSON in receipt file {p}: {exc}") from exc
             except OSError as exc:
                 raise ValidationError(f"Could not read receipt file {p}: {exc}") from exc

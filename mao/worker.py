@@ -932,15 +932,23 @@ class WorkerManager:
                 else None
             )
             # Ingest any already-written receipt BEFORE claiming 'timed_out', since
-            # record_receipt fences timed_out workers.
-            timeout_receipt_ingested = ingest_receipt_file_if_present(
-                self.store,
-                worker_id=worker_id,
-                dispatch_id=dispatch_id,
-                task_id=worker["task_id"],
-                run_id=worker["run_id"],
-                receipt_file=receipt_file,
-            )
+            # record_receipt fences timed_out workers. Isolate parsing/recording errors
+            # so mandatory timeout settlement and process termination always run.
+            timeout_receipt_ingested = False
+            try:
+                timeout_receipt_ingested = ingest_receipt_file_if_present(
+                    self.store,
+                    worker_id=worker_id,
+                    dispatch_id=dispatch_id,
+                    task_id=worker["task_id"],
+                    run_id=worker["run_id"],
+                    receipt_file=receipt_file,
+                )
+            except Exception:
+                try:
+                    timeout_receipt_ingested = self.store.has_receipt(dispatch_id)
+                except Exception:
+                    timeout_receipt_ingested = False
 
             def _orphan_timeout_msg(
                 _wrk: dict[str, Any], disp_after: dict[str, Any], has_rcpt: bool

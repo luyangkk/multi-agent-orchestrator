@@ -15,17 +15,19 @@ import time
 from typing import Any
 
 from mao.db import MaoStore
-from mao.errors import ConflictError, MaoError
+from mao.errors import ConflictError, MaoError, ValidationError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
     DEFAULT_CIRCUIT_BREAK_FAILURES,
     DEFAULT_COORDINATOR_RECIPIENT,
+    MAX_RECEIPT_FILE_BYTES,
     RECEIPT_OUTCOMES,
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
     _is_proc_stat_dead,
     is_pid_alive,
     open_regular_nofollow,
+    read_bounded_utf8_fd,
     utc_now_iso,
 )
 
@@ -187,10 +189,20 @@ def ingest_receipt_file_if_present(
         return False
 
     try:
-        with os.fdopen(rcpt_fd, "r", encoding="utf-8") as rcpt_fh:
-            raw_text = rcpt_fh.read()
+        raw_text = read_bounded_utf8_fd(
+            rcpt_fd, max_bytes=MAX_RECEIPT_FILE_BYTES, path=path
+        )
         data = json.loads(raw_text)
-    except (OSError, json.JSONDecodeError) as exc:
+    except ValidationError as exc:
+        extra: dict[str, Any] = {"error": exc.message}
+        extra.update({k: v for k, v in exc.details.items() if v is not None})
+        _escalate(
+            "Invalid completion receipt file",
+            f"Could not read JSON receipt file at {path}: {exc.message}",
+            extra,
+        )
+        return False
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         _escalate(
             "Invalid completion receipt file",
             f"Could not parse JSON receipt file at {path}: {exc}",
@@ -426,14 +438,17 @@ def settle_exited_worker(
                 "has_receipt": store.has_receipt(dispatch_id),
             }
 
-        has_rcpt = ingest_receipt_file_if_present(
-            store,
-            worker_id=worker_id,
-            dispatch_id=dispatch_id,
-            task_id=task_id,
-            run_id=run_id,
-            receipt_file=receipt_file,
-        )
+        try:
+            has_rcpt = ingest_receipt_file_if_present(
+                store,
+                worker_id=worker_id,
+                dispatch_id=dispatch_id,
+                task_id=task_id,
+                run_id=run_id,
+                receipt_file=receipt_file,
+            )
+        except Exception:
+            has_rcpt = store.has_receipt(dispatch_id)
         if not has_rcpt:
             process_lost = termination_reason == "process_lost"
             last_fail = (
@@ -693,14 +708,17 @@ def reconcile_stranded_worker(
                 if worker["host"] == "local"
                 else None
             )
-            has_rcpt = ingest_receipt_file_if_present(
-                store,
-                worker_id=worker_id,
-                dispatch_id=dispatch_id,
-                task_id=task_id,
-                run_id=run_id,
-                receipt_file=receipt_file,
-            )
+            try:
+                has_rcpt = ingest_receipt_file_if_present(
+                    store,
+                    worker_id=worker_id,
+                    dispatch_id=dispatch_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    receipt_file=receipt_file,
+                )
+            except Exception:
+                has_rcpt = store.has_receipt(dispatch_id)
             if not has_rcpt:
                 rc = worker.get("exit_code")
                 process_lost = term_reason == "process_lost"
@@ -990,14 +1008,28 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 # until the hard timeout. Ingest that receipt BEFORE claiming
                 # 'timed_out', since receipt recording is fenced for
                 # timed_out workers.
-                timeout_receipt_ingested = ingest_receipt_file_if_present(
-                    store,
-                    worker_id=worker_id,
-                    dispatch_id=dispatch_id,
-                    task_id=task_id,
-                    run_id=run_id,
-                    receipt_file=receipt_file if host == "local" else None,
-                )
+                timeout_receipt_ingested = False
+                try:
+                    timeout_receipt_ingested = ingest_receipt_file_if_present(
+                        store,
+                        worker_id=worker_id,
+                        dispatch_id=dispatch_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        receipt_file=receipt_file if host == "local" else None,
+                    )
+                except Exception as exc:
+                    _write_log_line(
+                        log_fh,
+                        (
+                            f"[mao supervisor] receipt auto-ingest failed before hard timeout "
+                            f"({type(exc).__name__}: {exc}); continuing timeout settlement.\n"
+                        ),
+                    )
+                    try:
+                        timeout_receipt_ingested = store.has_receipt(dispatch_id)
+                    except Exception:
+                        timeout_receipt_ingested = False
 
                 def _timeout_msg(
                     _wrk: dict[str, Any], disp_after: dict[str, Any], has_rcpt: bool
