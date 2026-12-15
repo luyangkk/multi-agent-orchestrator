@@ -2366,6 +2366,55 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertTrue(res_settled["settled"])
         self.assertFalse(res_settled["wait_timed_out"])
 
+    def test_a05_macos_ps_zombie_detection_and_parser(self) -> None:
+        from mao import models as mao_models
+
+        # 1. Unit tests for BSD/macOS ps stat parser (portable across Linux & macOS)
+        for dead in ("Z", "Z+  \n", "ZN\n", "X", "x"):
+            self.assertTrue(mao_models._is_ps_stat_dead(dead), f"Expected dead for {dead!r}")
+        for alive in ("S", "S+", "Ss", "R+", "SNs", ""):
+            self.assertFalse(mao_models._is_ps_stat_dead(alive), f"Expected alive for {alive!r}")
+
+        # 2. Deterministic mocked darwin branch (verifies fallback even when run on Linux CI)
+        fake_zombie = subprocess.CompletedProcess(["ps"], 0, stdout="Z+  \n", stderr="")
+        fake_live = subprocess.CompletedProcess(["ps"], 0, stdout="S+  \n", stderr="")
+        with mock.patch("mao.models.sys.platform", "darwin"), mock.patch(
+            "mao.models.os.kill", return_value=None
+        ), mock.patch("mao.models.Path.is_file", return_value=False):
+            with mock.patch("mao.models.subprocess.run", return_value=fake_zombie):
+                self.assertFalse(mao_models.is_pid_alive(999999))
+            with mock.patch("mao.models.subprocess.run", return_value=fake_live):
+                self.assertTrue(mao_models.is_pid_alive(999999))
+
+        # 3. Live unreaped zombie child check on macOS
+        if sys.platform == "darwin":
+            proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            try:
+                deadline = time.monotonic() + 2.0
+                # Wait until the child has actually exited and become a zombie (without reaping it)
+                ps_state = ""
+                while time.monotonic() < deadline:
+                    chk = subprocess.run(
+                        ["/bin/ps", "-o", "stat=", "-p", str(proc.pid)],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                    )
+                    ps_state = chk.stdout.strip()
+                    if ps_state.startswith("Z"):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(
+                    ps_state.startswith("Z"),
+                    f"Expected unreaped child to enter zombie state, got {ps_state!r}",
+                )
+                self.assertFalse(
+                    mao_models.is_pid_alive(proc.pid),
+                    "is_pid_alive must return False for unreaped macOS zombie",
+                )
+            finally:
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

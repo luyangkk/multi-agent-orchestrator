@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import sys
 
 from mao.errors import SafetyError, ValidationError
 
@@ -100,6 +102,12 @@ def _is_proc_stat_dead(stat_content: str) -> bool:
     return bool(fields) and fields[0] in ("Z", "X", "x")
 
 
+def _is_ps_stat_dead(stat_output: str) -> bool:
+    """Return True if BSD/macOS `ps -o stat=` output reports a zombie or dead process."""
+    state = stat_output.strip()
+    return bool(state) and state[0] in ("Z", "X", "x")
+
+
 def is_pid_alive(pid: int | None) -> bool:
     """Return True if a live (non-zombie) POSIX process with the given PID currently exists."""
     if pid is None or pid <= 0:
@@ -120,8 +128,34 @@ def is_pid_alive(pid: int | None) -> bool:
             content = stat_path.read_text(encoding="utf-8", errors="replace")
             if _is_proc_stat_dead(content):
                 return False
+            return True
     except OSError:
         pass
+
+    # On macOS (no /proc), check BSD `ps` for zombie ('Z') state so long-lived callers
+    # do not observe stale pid_alive=True for exited, unreaped children.
+    if sys.platform == "darwin":
+        ps_bin = "/bin/ps" if os.path.isfile("/bin/ps") else "ps"
+        try:
+            proc = subprocess.run(
+                [ps_bin, "-o", "stat=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if proc.returncode == 0:
+                if _is_ps_stat_dead(proc.stdout):
+                    return False
+            else:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                except OSError:
+                    pass
+        except (OSError, subprocess.SubprocessError):
+            pass
     return True
 
 

@@ -38,6 +38,9 @@ _PLACEHOLDER_RE = re.compile(
     r"\{(brief|dispatch_id|task_id|task_dir|result_file|receipt_file|prompt)\}"
 )
 _DOLLAR_NOT_HOME_RE = re.compile(r"\$(?!HOME(?![A-Za-z0-9_]))")
+_SKIP_PERMISSIONS_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])--dangerously-skip-permissions(?![A-Za-z0-9_-])"
+)
 
 # Zero-dependency POSIX process-group timeout fallback for remote hosts lacking
 # GNU timeout / Homebrew gtimeout (e.g., stock macOS). Contains no single quotes
@@ -504,13 +507,15 @@ def _build_agy_command(
             details={"effort": effort, "allowed": list(AGY_EFFORTS)},
         )
 
-    if permission_mode == "bypassPermissions" and not dangerously_skip_permissions:
-        raise SafetyError(
-            "permission_mode='bypassPermissions' is forbidden without explicit dangerously_skip_permissions=True",
-            details={"permission_mode": permission_mode},
-        )
-
-    effective_mode = permission_mode or DEFAULT_AGY_MODE
+    if permission_mode == "bypassPermissions":
+        if not dangerously_skip_permissions:
+            raise SafetyError(
+                "permission_mode='bypassPermissions' is forbidden without explicit dangerously_skip_permissions=True",
+                details={"permission_mode": permission_mode},
+            )
+        effective_mode = DEFAULT_AGY_MODE
+    else:
+        effective_mode = permission_mode or DEFAULT_AGY_MODE
     if effective_mode not in AGY_MODES:
         raise ValidationError(
             f"Invalid agy mode {effective_mode!r}; expected one of {', '.join(AGY_MODES)}",
@@ -566,6 +571,7 @@ def _build_generic_command(
     }
 
     rendered: list[str] = []
+    has_skip_flag = False
     for idx, raw_token in enumerate(command_template):
         if not isinstance(raw_token, str):
             raise ValidationError(f"command_template[{idx}] must be a string")
@@ -573,16 +579,17 @@ def _build_generic_command(
             raise ValidationError(f"command_template[{idx}] must not contain NUL bytes")
         if idx == 0 and not raw_token.strip():
             raise ValidationError("command_template[0] (executable) must be non-empty")
-        if raw_token == "--dangerously-skip-permissions" and not dangerously_skip_permissions:
-            raise SafetyError(
-                "command_template includes '--dangerously-skip-permissions' without explicit dangerously_skip_permissions=True"
-            )
+        if _SKIP_PERMISSIONS_FLAG_RE.search(raw_token):
+            if not dangerously_skip_permissions:
+                raise SafetyError(
+                    "command_template includes '--dangerously-skip-permissions' without explicit dangerously_skip_permissions=True"
+                )
+            has_skip_flag = True
         token = _PLACEHOLDER_RE.sub(lambda m: replacements[m.group(1)], raw_token)
         rendered.append(token)
 
     # Generic adapter never auto-injects --dangerously-skip-permissions; record True
     # only if the explicitly opted-in template actually contains the flag.
-    has_skip_flag = any(t == "--dangerously-skip-permissions" for t in rendered)
     return rendered, None, [], [], has_skip_flag
 
 

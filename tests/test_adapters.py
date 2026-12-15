@@ -597,6 +597,99 @@ class TestAdaptersAndSSH(unittest.TestCase):
         self.assertEqual(warn_proc.stdout, "ran-without-timeout\n")
         self.assertIn("without remote timeout", warn_proc.stderr)
 
+    # ------------------------------------------------------------------
+    # Batch 4 regressions: F-16 & A-05
+    # ------------------------------------------------------------------
+
+    def test_f16_generic_skip_permissions_scans_shell_strings_and_equals_forms(self) -> None:
+        # Shell-embedded and =value skip-permissions flags rejected without explicit opt-in
+        shell_templates = [
+            ["/bin/sh", "-c", "claude --dangerously-skip-permissions {brief}"],
+            ["/bin/sh", "-c", "claude '--dangerously-skip-permissions' {brief}"],
+            ["claude", "--dangerously-skip-permissions=1", "{brief}"],
+            ["claude", "--dangerously-skip-permissions=true", "{brief}"],
+        ]
+        for tmpl in shell_templates:
+            with self.subTest(template=tmpl):
+                with self.assertRaises(SafetyError):
+                    render_launch_spec(
+                        adapter="generic",
+                        command_template=tmpl,
+                        dangerously_skip_permissions=False,
+                        **self._base_kwargs(),
+                    )
+
+        # Opting in permits shell-embedded flag and records skip_permissions=True
+        spec_opt_in = render_launch_spec(
+            adapter="generic",
+            command_template=["/bin/sh", "-c", "claude --dangerously-skip-permissions {brief}"],
+            dangerously_skip_permissions=True,
+            **self._base_kwargs(),
+        )
+        self.assertTrue(spec_opt_in.skip_permissions)
+
+        # Mentioning --dangerously-skip-permissions inside prompt text (via change_summary/prefix)
+        # does NOT false-positive on a safe generic command template.
+        spec_prompt_data = render_launch_spec(
+            adapter="generic",
+            command_template=["my-agent", "-p", "{prompt}"],
+            retry_of="2026-12-14-demo-00",
+            change_summary="Audit --dangerously-skip-permissions documentation",
+            dangerously_skip_permissions=False,
+            **self._base_kwargs(),
+        )
+        self.assertFalse(spec_prompt_data.skip_permissions)
+
+    def test_a05_agy_bypass_permissions_with_opt_in_and_claude_interactive_help(self) -> None:
+        # bypassPermissions without opt-in remains SafetyError
+        with self.assertRaises(SafetyError):
+            render_launch_spec(
+                adapter="agy",
+                permission_mode="bypassPermissions",
+                dangerously_skip_permissions=False,
+                **self._base_kwargs(),
+            )
+
+        # bypassPermissions WITH opt-in succeeds cleanly, mapping --mode to accept-edits
+        spec = render_launch_spec(
+            adapter="agy",
+            permission_mode="bypassPermissions",
+            dangerously_skip_permissions=True,
+            **self._base_kwargs(),
+        )
+        self.assertTrue(spec.skip_permissions)
+        self.assertEqual(spec.permission_mode, "accept-edits")
+        self.assertEqual(_flag_value(spec.exec_command, "--mode"), "accept-edits")
+        self.assertIn("--dangerously-skip-permissions", spec.exec_command)
+        self.assertNotIn("--sandbox", spec.exec_command)
+
+        # Other invalid modes are still rejected with ValidationError even when opted in
+        with self.assertRaises(ValidationError):
+            render_launch_spec(
+                adapter="agy",
+                permission_mode="unknownMode",
+                dangerously_skip_permissions=True,
+                **self._base_kwargs(),
+            )
+
+        # CLI help clarifies Claude dontAsk behavior for --allow-interactive-tools
+        from mao.cli import _build_parser
+
+        parser = _build_parser()
+        # Capture help for `worker start`
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                parser.parse_args(["worker", "start", "--help"])
+            self.assertEqual(cm.exception.code, 0)
+        help_text = buf.getvalue()
+        self.assertIn("--allow-interactive-tools", help_text)
+        self.assertIn("dontAsk", help_text)
+        self.assertIn("--allowed-tools", help_text)
+
 
 if __name__ == "__main__":
     unittest.main()

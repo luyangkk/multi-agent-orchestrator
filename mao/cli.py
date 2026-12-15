@@ -463,7 +463,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--allow-interactive-tools",
         action="store_true",
         default=False,
-        help="Explicitly allow interactive/shell tools normally disabled in headless mode.",
+        help=(
+            "Omit default interactive/shell tool restrictions (--disallowedTools on claude, --sandbox on agy). "
+            "On claude under default --permission-mode dontAsk, unlisted tools such as Bash remain denied "
+            "unless also granted via --allowed-tools (e.g. Read,Glob,Grep,Edit,Write,Bash) or a looser --permission-mode."
+        ),
     )
     p_wrk_start.add_argument(
         "--dangerously-skip-permissions",
