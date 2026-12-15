@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
-from mao import __version__
+from mao import __version__, registry
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
@@ -41,6 +41,8 @@ from mao.models import (
     read_bounded_utf8_fd,
 )
 from mao.preflight import DEFAULT_TTL, preflight
+from mao.routing_data import COLLECTION, identifier, validate_site
+from mao.selector import plan
 from mao._supervisor import is_pid_alive
 from mao.worker import (
     WorkerManager,
@@ -308,6 +310,26 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="group")
 
     # ---- routing ----
+    p_plan = sub.add_parser("plan", parents=[common], help="Rank offline routing plans.")
+    p_plan.add_argument("--requirement", required=True, help="Task requirement JSON file.")
+    p_plan.add_argument("--snapshot", required=True, help="Frozen registry and evidence JSON file.")
+    p_plan.add_argument("--strategy-version", required=True, help="Strategy version for replay.")
+
+    p_registry = sub.add_parser("registry", parents=[common], help="Manage routing declarations.")
+    registry_sub = p_registry.add_subparsers(dest="action", required=True)
+    for action in ("create", "update", "show", "list", "delete", "import", "validate", "export", "snapshot"):
+        command = registry_sub.add_parser(action, parents=[common], allow_abbrev=False)
+        if action in ("create", "update", "show", "list", "delete"):
+            command.add_argument("kind", choices=tuple(COLLECTION))
+        if action in ("show", "delete"):
+            command.add_argument("key")
+        if action in ("create", "update", "import", "validate"):
+            command.add_argument("--file", required=True, help="Entity or site JSON file.")
+        if action == "snapshot":
+            command.add_argument("--wave-id", default="default")
+            command.add_argument("--preflight", action="append", default=[], metavar="HOST=FILE")
+            command.add_argument("--inputs", help="JSON with external measurements and evidence.")
+
     p_preflight = sub.add_parser("preflight", parents=[common], help="Probe local agent CLIs.")
     p_preflight.add_argument("--refresh", action="store_true", help="Bypass the cached probes.")
     p_preflight.add_argument(
@@ -349,6 +371,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--id", dest="pool_id", required=True)
     p_create.add_argument("--max-lanes", type=int, required=True)
     p_create.add_argument("--per-wave-cap", type=int, help="Maximum cumulative units per wave.")
+    p_create.add_argument("--scarcity", default="low")
+    p_create.add_argument("--reserve-floor", type=int, default=0)
     pool_sub.add_parser("list", parents=[common], help="List pools and active lane counts.")
     for action in ("show", "reserve", "release", "cooldown"):
         p_action = pool_sub.add_parser(action, parents=[common])
@@ -358,6 +382,7 @@ def _build_parser() -> argparse.ArgumentParser:
         if action == "reserve":
             p_action.add_argument("--units", type=int, default=1, help="Lanes to reserve (default: 1).")
             p_action.add_argument("--wave-id", default="default", help="Wave name (default: default).")
+            p_action.add_argument("--adjudication", action="store_true", help="Allow use of the reserve floor.")
         if action == "cooldown":
             p_action.add_argument("--seconds", required=True, type=int, help="Set cooldown, 0 to clear.")
 
@@ -1007,6 +1032,46 @@ def _handle_preflight(args: argparse.Namespace, state_dir: Path, *, as_json: boo
     return 0
 
 
+def _routing_file(path: str) -> dict:
+    def unique(pairs: list) -> dict:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValidationError("Duplicate JSON key")
+        return result
+
+    try:
+        fd = open_regular_nofollow(Path(path), os.O_RDONLY | os.O_NONBLOCK)
+        content = read_bounded_utf8_fd(fd, path=path, max_bytes=1024 * 1024)
+        data = json.loads(content, object_pairs_hook=unique)
+        if not isinstance(data, dict):
+            raise ValidationError("Expected a routing JSON object")
+        json.dumps(data, allow_nan=False)
+        return data
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValidationError("Expected a regular UTF-8 routing JSON file") from exc
+
+
+def _registry_command(args: argparse.Namespace, state_dir: Path) -> dict:
+    item = _routing_file(args.file) if hasattr(args, "file") else None
+    if args.action == "validate":
+        index = validate_site(item)
+        return {"valid": True, "counts": {k: len(v) for k, v in index.items()}}
+    store = MaoStore(state_dir)
+    if args.action == "import":
+        return registry.import_site(store, item)
+    if args.action == "export":
+        return registry.export_site(store)
+    if args.action == "snapshot":
+        reports = {}
+        for pair in args.preflight:
+            host, _, path = pair.partition("=")
+            if not path or host in reports:
+                raise ValidationError("Provide --preflight HOST=FILE once per host")
+            reports[identifier(host, "host")] = _routing_file(path)
+        return registry.snapshot(store, args.wave_id, reports, _routing_file(args.inputs) if args.inputs else {})
+    return registry.entity(store, args.action, args.kind, key=getattr(args, "key", None), item=item)
+
+
 def _handle_contract(args: argparse.Namespace, store: MaoStore, as_json: bool) -> int:
     if args.action == "list":
         rows = list_contracts(store, args.task_id, args.dispatch_id)
@@ -1071,7 +1136,8 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
         if action in ("reserve", "release"):
             if action == "reserve":
                 reservation = store.reserve_pool(
-                    args.pool_id, args.plan_id, units=args.units, wave_id=args.wave_id
+                    args.pool_id, args.plan_id, units=args.units, wave_id=args.wave_id,
+                    adjudication=args.adjudication,
                 )
             else:
                 reservation = store.release_pool(args.pool_id, args.plan_id)
@@ -1087,7 +1153,10 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
         if action == "list":
             pools = store.list_pools()
         elif action == "create":
-            pools = [store.create_pool(args.pool_id, args.max_lanes, per_wave_cap=args.per_wave_cap)]
+            pools = [store.create_pool(
+                args.pool_id, args.max_lanes, per_wave_cap=args.per_wave_cap,
+                scarcity=args.scarcity, reserve_floor=args.reserve_floor,
+            )]
         elif action == "cooldown":
             pools = [store.cooldown_pool(args.pool_id, args.seconds)]
         else:
@@ -2330,7 +2399,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.group == "plan":
+            result = plan(_routing_file(args.requirement), args.strategy_version, _routing_file(args.snapshot))
+            print(json.dumps(result, sort_keys=True, allow_nan=False, indent=2))
+            return 0
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
+        if args.group == "registry":
+            _print_output(_registry_command(args, state_dir), as_json=as_json)
+            return 0
         if args.group == "preflight":
             return _handle_preflight(args, state_dir, as_json=as_json)
         if args.group == "db":

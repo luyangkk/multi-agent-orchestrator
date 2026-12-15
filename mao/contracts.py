@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -191,6 +191,9 @@ def _in_window(mtime_ns: int | None, window: dict | None) -> bool:
         return False
     try:
         start = datetime.fromisoformat(window["started_at"].replace("Z", "+00:00"))
+        if "." not in window["started_at"]:
+            # Legacy second-resolution starts leave that first second ambiguous.
+            start += timedelta(seconds=1)
         end = window["ended_at"]
         timestamp = mtime_ns / 1_000_000_000
         return start.timestamp() <= timestamp and (
@@ -242,9 +245,9 @@ def _save(
             (contract["contract_id"], _canonical(evidence), _canonical(tree), digest),
         )
         if failure_class:
-            store.record_failure(
-                failure_class, f"contract {contract['contract_id']} evidence {digest}",
-                dispatch_id=evidence["dispatch_id"],
+            store._insert_failure_conn(
+                conn, evidence["dispatch_id"], failure_class, "manual",
+                f"contract {contract['contract_id']} evidence {digest}",
             )
     return dict(evidence, evidence_hash=digest)
 
@@ -334,6 +337,14 @@ def recheck_contract(store: MaoStore, contract_id: str) -> dict:
         "previous_tree_hash": previous["tree_hash"], "previous_verdict": previous["verdict"],
     }
     reasons = ["tree_drift" if changed else "snapshot_error"]
-    evidence = dict(previous, verdict="unverified", reasons=reasons, drift=drift)
+    if previous["verdict"] == "refuted":
+        reasons.extend(["previous_refuted", *previous["reasons"]])
+    elif "previous_refuted" in previous["reasons"]:
+        reasons.extend(previous["reasons"][previous["reasons"].index("previous_refuted"):])
+    evidence = dict(
+        previous, verdict="unverified", reasons=reasons, drift=drift,
+        checks=[], protected_paths=[], checks_run=False,
+        verification_evidence_hash=previous.get("verification_evidence_hash", previous["evidence_hash"]),
+    )
     del evidence["evidence_hash"]
     return _save(store, dict(contract, evidence=previous), evidence, tree)

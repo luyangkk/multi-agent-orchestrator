@@ -1,8 +1,8 @@
 # mao 通用多 Agent 能力判断与派发方案
 
-> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1 和 Batch 2 已实现 backlog 1–2，backlog 3–5 仍在计划中。
+> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1–3 已实现 backlog 1–3。后验更新、试派、按需探针与 worktree 隔离仍在计划中。
 > 来源为 Codex 与 agy 的互盲方案、交叉答辩、Codex 裁决（`2026-12-15-general-routing-codex-adjudication-02`）和 Muse 整合。
-> 下文描述目标设计。当前 CLI 只提供第 9 节列出的基础操作，编排者负责执行策略。
+> 下文描述目标设计。第 9 节列出已实现的 CLI 操作。编排者负责核实证据、预留资源、审批和派发。
 
 ## 1. 总原则
 
@@ -77,16 +77,13 @@
 ## 8. Profile 与站点实例 [agy、裁决修正]
 
 - Profile 只调权重、门槛和无解策略。本批提供 scarce-senior 模板，其他候选模板为 flagship-trio / single-agent / cheap-swarm / compliance。[Muse+agy]
-- [scarce-senior 模板](../profiles/scarce-senior.json) 规定门槛、排序和缺位策略。[站点配置示例](../profiles/site-config.example.json) 给出节点能力提示、共享池和工具限制。两份 JSON 均为示例数据，本批 CLI 不加载它们。
-- Claude 火山 auto 池成本低、能力先验弱，优先试派低风险批量机械任务。必须同时满足范围有界、规格已定、可机验、无未知根因四个条件。
-- Codex 团队账号池未达限时完整回执门槛时仅作非阻塞 shadow 补查。交付指标达标且独立性等其余门槛通过后，策略自动提升为主审，避免写死角色表。[裁决]
-- agy 池稀缺，并发 1、每波 3 次、裁决保留 1 次。无头模式仅文件操作，禁用命令。建造走补丁路径，绑定隔离执行器并保留原作者。没有独立主审时冻结并报告。[codex+裁决]
+- [scarce-senior 模板](../profiles/scarce-senior.json) 记录默认门槛、排序和缺位策略。选择器使用本节所述固定策略，版本参数用于标识回放输入，不加载策略脚本。[站点配置示例](../profiles/site-config.example.json) 可供注册表直接导入。所有模型提示、账号映射和节点限制均由站点提供。
 
 ## 9. 落地 backlog [裁决采 agy 顺序]
 
 1. **Batch 1 已实现** · L0 预检、五类失败台账、池锁与冷却。
 2. **Batch 2 已实现** · 独立验收契约与三态判定。检查测试篡改、空断言和验后改树，保留证据包作为质量标签的真值来源。
-3. **计划中** · 三实体注册表 + 纯函数选择器 + 回放/并发不变量测试（唯一主审留位、末份额度单扣、截断无法放行）。
+3. **Batch 3 已实现** · 三实体注册表、只读快照、纯函数选择器、回放与并发不变量测试。同步修正 Batch 2 的执行器、归责窗口、台账原子性及漂移证据，见下文。
 4. **计划中** · 低风险试派 + 后验更新（影子推荐与人工选择对照）。
 5. **计划中** · 按需探针（廉价池漂移复测）+ worktree 写隔离。
 
@@ -94,7 +91,7 @@
 
 ### Batch 1 操作说明
 
-所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7、v8 表和索引、核对完整性及外键，再更新版本号。健康 v6、v7 的原表和记录保持不变。升级前同步更新所有节点，旧程序会拒绝打开更高版本的库。
+所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7–v9 表和索引、核对完整性及外键，再更新版本号。健康 v6–v8 的原表和记录保持不变。升级前同步更新所有节点，旧程序会拒绝打开更高版本的库。
 
 #### L0 本地预检
 
@@ -119,7 +116,7 @@ mao ledger list --class INFRA --limit 20 --json
 #### 共享配额池
 
 ```bash
-mao pool create --id senior --max-lanes 1 --per-wave-cap 3 --json
+mao pool create --id senior --max-lanes 1 --per-wave-cap 3 --scarcity high --reserve-floor 1 --json
 mao pool list --json
 mao pool reserve senior --plan-id plan-01 --wave-id wave-01 --units 1 --json
 mao pool show senior --json
@@ -129,8 +126,9 @@ mao pool cooldown senior --seconds 900 --json
 
 - 每次修改使用 SQLite 写事务。池内 `plan_id` 唯一。同参数重放返回现有记录及 `replayed=true`，修改单位或波次报冲突。释放后重放保留 `released_at`，不会重新占槽。再次调用请用新计划 ID。
 - 每单位占一个并发槽，默认 1。释放返还并发单位。可选的每波上限按同波累计预留单位计算，释放不退波内用量。波 ID 默认 `default`，新波请显式更换。
-- 冷却按秒设置，0 清除，过期自动允许新预留。冷却时仍可释放和重放旧计划。拒绝新预留时错误在 stderr 的 `error.details.reason`，分别为 `cooldown`、`lane_limit` 或 `wave_cap`。
-- 本批按单池操作。编排者在启动前显式预留，终止并确认退出后释放，遇到限流设置冷却，手动守住裁决保底。尚未将池绑定到 worker，也未实现跨池联合选择、自动角色提升或主动探针。
+- 冷却按秒设置，0 清除，过期自动允许新预留。冷却时仍可释放和重放旧计划。拒绝新预留时错误在 stderr 的 `error.details.reason`，分别为 `cooldown`、`lane_limit`、`wave_cap` 或 `reserve_floor`。
+- `scarcity` 为 low/medium/high，默认 low。`reserve_floor` 默认 0，非零要求设置每波上限且不超过上限。普通预留满足“波内累计 + 请求量 ≤ 上限 − 保底”。仅独立裁决用量可由协调者加 `--adjudication` 使用到上限。该标记由协调者背书，CLI 不认证角色。保底保护波末的固定份额，提前裁决也计入累计。
+- 预留按单池提交，启动前逐池确认。若后续池拒绝，停止派发并释放已占槽，重取用量后重排。退出后确认释放，遇限流设置冷却。worker 不自动绑定池。
 
 ### Batch 2 独立验收契约
 
@@ -178,14 +176,104 @@ mao contract recheck acceptance-1 --json
 | 可信树上有基线正常失败的检查再次返回非预期退出码 | `refuted`，记 `QUALITY`。明确证伪优先于其他检查的未知结果。 |
 | 没有明确证伪，但基线或验收超时、启动出错、进程被信号终止，或基线已绿项回归 | `unverified`，按原因修复环境、换断言或重验。 |
 
-归因采用独占派发窗口假设。仅对执行检查前已经发现的内容变化，比较本机文件 mtime 与派发的 `started_at`（缺失则取 `created_at`）至 `ended_at`（未结束则截至检查时）。删除取父目录 mtime，末级被换成链接时取链接自身时间。没有派发、时间不可得或超出窗口则不归责。验收期间首次出现的变化也不归责。时间戳可改写，删除时间仅为估计，并发编辑、跨机时钟差和低精度时间都会影响判断。混合作者或无法确认独占窗口时使用任务级契约且不传派发，另行核对归属。每次证伪与证据在同一事务中通过 Batch 1 协调者接口写一条台账，沿用 `source=manual`，原因只含契约 ID 和证据哈希。
+归因采用独占派发窗口假设。仅对执行检查前已经发现的内容变化，比较本机文件 mtime 与派发的 `started_at`（缺失则取 `created_at`）至 `ended_at`（未结束则截至检查时）。新建派发的创建与启动时刻使用微秒，旧秒级开始时间的首秒不归责。删除（包括整个祖先目录）取根内最近可达父目录的 mtime。逐段检查时遇到链接或其他替换物取它自身的时间，不穿越链接。根目录失效时不向根外找时间。没有派发、时间不可得或超出窗口则不归责。验收期间首次出现的变化也不归责。时间戳可改写，删除时间仅为估计，并发编辑、跨机时钟差和低精度时间都会影响判断。混合作者或无法确认独占窗口时使用任务级契约且不传派发，另行核对归属。每次证伪与证据在同一事务中通过 Batch 1 协调者接口写一条台账，沿用 `source=manual`，原因只含契约 ID 和证据哈希。
 
 #### 证据、树漂移与安全边界
 
-- v8 在状态库中追加 `contracts`、`contract_evidence`。契约 SHA-256 覆盖绑定、版本前驱、规范化规格、保护文件与基线。对 `show` 结果去掉 `contract_hash`、`superseded_by`、`evidence` 即可复算。证据包含契约哈希、前次证据哈希、派发窗口、各项结果、退出码、耗时、输出及哈希、空断言标志、保护文件对比、树哈希、判定和原因。对证据去掉 `evidence_hash` 后复算。两者均用 Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)` 的 UTF-8 字节。读取时校验封存值和清单哈希，异常拒绝使用。没有导入判定或直接设置契约结论的命令。
-- 快照覆盖根下文件，包括未跟踪文件。清单按相对路径记录模式和内容 SHA-256，链接只摘要链接文本，特殊文件只记模式和类型，不读设备或管道。不计空目录和 mtime，排除各层的 `.mao`、`.git`、`.hg`、`.svn` 以及当前状态目录。保持根目录无凭据和无并发写入，缓存、日志和临时输出放在树外。`verify` 比较检查前后两份快照。`recheck` 只重算快照，变化时追加带时间、旧哈希和变动路径的 `unverified` 证据，快照不可读同样无法放行。不回滚文件、不记违约。即使恢复原内容也需重新 `verify`。
-- 基线和验收共用 POSIX 执行器。逐项重新核对 cwd，直接执行 argv，不拼接 shell，关闭 stdin。仅继承 PATH、LANG，HOME 与 TMPDIR 指向本项私有临时目录。密钥、令牌、会话等环境变量不传给子进程。每项独立进程组，超时向整组发送 SIGKILL。合并 stdout 和 stderr，持续排空，只保存前 64 KiB，`output_sha256` 针对该段原始字节，展示时用 UTF-8 替换无效字符。`truncated` 表示超出上限。不要在参数或输出中包含秘密。
+- v8 在状态库中追加 `contracts`、`contract_evidence`。契约 SHA-256 覆盖绑定、版本前驱、规范化规格、保护文件与基线。对 `show` 结果去掉 `contract_hash`、`superseded_by`、`evidence` 即可复算。证据包含契约哈希、前次证据哈希、派发窗口、各项结果、退出码、耗时、输出及哈希、空断言标志、保护文件对比、树哈希、判定和原因。对证据去掉 `evidence_hash` 后复算。两者均用 Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)` 的 UTF-8 字节。读取时校验封存契约、最新证据和对应清单哈希，异常拒绝使用。`previous_evidence_hash` 供审计追溯，常规读取不逐项重算历史链，以免在写事务内反复读取全部旧清单。没有导入判定或直接设置契约结论的命令。
+- 快照覆盖根下文件，包括未跟踪文件。清单按相对路径记录模式和内容 SHA-256，链接只摘要链接文本，特殊文件只记模式和类型，不读设备或管道。不计空目录和 mtime，排除各层的 `.mao`、`.git`、`.hg`、`.svn` 以及当前状态目录。保持根目录无凭据和无并发写入，缓存、日志和临时输出放在树外。`verify` 比较检查前后两份快照。`recheck` 只重算快照，变化时追加带时间、旧哈希和变动路径的 `unverified` 证据，快照不可读同样无法放行。不回滚文件、不增加台账。若上轮被证伪，连续漂移的 reasons 保留 `previous_refuted` 和原原因（含 `protected_path_violation`），原违约仍有效。漂移记录的 `checks_run=false`、`checks=[]`，`verification_evidence_hash` 和 `verified_at` 指向上次实际验收。树未变时原样返回最新记录。恢复原内容也需重新 `verify`。
+- 基线和验收共用 POSIX 执行器。逐项重新核对 cwd，直接执行 argv，不拼接 shell，关闭 stdin。仅继承 PATH、LANG，HOME 与 TMPDIR 指向本项私有临时目录，设置 `PYTHONDONTWRITEBYTECODE=1` 减少导入产生的树漂移。密钥、令牌、会话等环境变量不传给子进程。每项独立进程组，超时、异常及正常退出均尝试 SIGKILL 清理整组。可用 `waitid(WNOWAIT)` 时先清组再回收组长，其他平台回收后立即尝试清组。禁止启动脱离该组的守护进程。合并 stdout 和 stderr，持续排空，只保存前 64 KiB，新记录的 `output_hash_scope=drained_stream` 表示 `output_sha256` 流式覆盖全部已读原始字节（超时仅至中止处），无此标记的旧记录仅覆盖保存段，展示时用 UTF-8 替换无效字符。`truncated` 表示超出上限。不要在参数或输出中包含秘密。
+- 执行名忽略大小写及 `.exe` 后缀，拒绝常用 shell（含 ash、pwsh、cmd）。改名、解释器、`env` 或 `busybox` 包装仍可运行任意命令。只有 Linux 且 `/proc/self/fd` 可用时才用目录描述符固定 cwd。macOS 等回退到路径，验证与子进程 chdir 之间仍有替换竞态。检查期间必须确保目录独占受控。
 - 仅协调者执行 `create/verify/recheck`。检测到 worker 标记 `MAO_DISPATCH_ID`、`MAO_TASK_ID` 或 `MAO_LAUNCH_TOKEN` 时拒绝写入。该检查防误用，同一系统用户可清除环境、改库、重算哈希。哈希没有签名，不能证明身份。argv 和 cwd 约束也无法限制任意程序的文件、网络或子进程权限。使用受信的 mao 安装、PATH 和检查代码。面对不可信作者，应在独立系统账号或外部沙箱中执行，并隔离协调者的数据库和写权限。
+
+### Batch 3 注册表与离线选择
+
+#### 准备站点
+
+```bash
+mao registry validate --file profiles/site-config.example.json --json
+mao registry import --file profiles/site-config.example.json --json
+mao registry export --json > site.json
+mao registry list profile --json
+mao registry show node "$NODE_ID" --json
+mao registry create pool --file pool.json --json
+mao registry update pool --file changed-pool.json --json
+mao registry delete pool "$UNUSED_POOL_ID" --json
+```
+
+- `profile/node/pool/unit` 均支持上述五种实体操作。`create/update` 接受带 `id` 的单个完整对象，更新按 ID 全量替换声明。池文件示例为 `{"id":"shared","max_lanes":2,"per_wave_cap":6,"scarcity":"medium","reserve_floor":1}`。站点文件用 `quota_pools` 的键替代池的 id。修改池不会清除预留、累计用量和冷却，不能将槽数改到低于在用量。被引用的实体、有预留历史的池均不能删除。
+- 以[站点示例](../profiles/site-config.example.json)为准。顶层可选 `profile` 是站点策略标签。`capability_profiles`、`runtime_nodes` 和 `agents` 是数组。`agents` 中的单元绑定 profile_id、pool_id、node_id、principal_id，用量和冷却由池维护，工具权限由节点维护。节点与能力档案须使用同一 harness。跨账号同一主体复用 principal_id，禁止按会话生成。单元可限制 task_families、risks、require_all（任务 flags 必须全部具备）、author_paths，可声明 effort_tiers 和 require_delivery。
+- 档案的 dims 取六维子集，名称为 `coupled_implementation`、`mechanical_execution`、`adversarial_review`、`adjudication`、`verifiable_research`、`long_context_multimodal`。priors 对每个声明维度恰好一项，score 取 0–5，confidence 取 0–1，source 是来源 ID，timestamp 为带时区的 ISO 时间。ID、主机别名、版本标签等用字母数字开头，可含点、横线、下划线，禁止连续点。
+- 只导入受信的无凭据配置。未知字段、疑似密钥字段、重复键、越界值、悬空引用会被拒绝。错误以非零退出码和 stderr 的 `error` 对象报告。字段筛查无法识别伪装在普通值中的秘密。路由输入均为 UTF-8 JSON 普通文件，每份不超过 1 MiB。
+- `validate` 离线校验完整站点。`import` 在一个事务合并，不删除缺席条目。相同声明重放成功，冲突回滚，改动请用 update；站点策略标签首次设置后保持固定。`export` 仅含声明，按 ID 排列并补齐池默认值。v9 只追加档案、节点、池策略、单元绑定和站点标签表，旧 v8 池无策略时使用 low 和 0。
+
+#### 生成可回放的输入
+
+```bash
+# 在每台执行主机运行，分别保留结果
+mao preflight --refresh --json > local-l0.json
+# 回到共享状态的协调端，按主机别名传入，可重复 --preflight
+mao registry snapshot --wave-id wave-01 --preflight local=local-l0.json \
+  --inputs inputs.json --json > snapshot.json
+mao plan --requirement requirement.json --strategy-version routing-v1 \
+  --snapshot snapshot.json --json > plan.json
+```
+
+快照的 `site`、`usage`（active_units、wave_used、cooldown_until）取自一次一致性读取。`as_of` 固定冷却比较时刻，`wave_id` 指定波次。按 host 和 harness 投影 L0 为节点 reports。二进制存在、取得版本、明确支持 headless 且节点允许才 ready。预检无法证明登录与权限，协调者核实报告来源、版本、时效及实际运行模式，独立填写 measurements。未提供报告的节点不就绪。
+
+节点 permission 按 none < read < write，工具 files/shell/network/isolation 按 denied < advisory < enforced，逐项取声明与测量较小者。未测为 none 或 denied，不就绪时也关闭权限。快照列出 effective_nodes，选择器重新计算并拒绝不一致的结果。敏感级上限由受信站点声明，顺序为 public < internal < restricted。
+
+以下 `inputs.json` 用虚构节点和单元 ID 说明格式，实际需换成本站 ID 和独立取得的数据。两部分都可以省略，缺少证据会冻结。
+
+```json
+{
+  "measurements": {
+    "build-node": {"permission":"write","tools":{"files":"enforced"}},
+    "check-node": {"permission":"read","tools":{"files":"enforced"}}
+  },
+  "evidence": {
+    "writer": {"default":{"p90_seconds":300,"stats":{
+      "mechanical_execution":{"n":12,"s":12},
+      "delivery":{"n":12,"s":11}
+    }}},
+    "checker": {"default":{"p90_seconds":180,"stats":{
+      "defect_recall":{"n":10,"s":9},
+      "clean_pass":{"n":10,"s":10},
+      "delivery":{"n":12,"s":12}
+    }}}
+  }
+}
+```
+
+- 调用方按第 3–4 节先切分同任务族、版本、难度和验收条件的近 60 天证据，独立核验、去重。选择器不读台账。无标记的 `{n,s}` 断言为已筛选汇总，0 ≤ s ≤ n ≤ 1,000,000。质量失败计入 n 而不计入 s。交付率单独按限时完整回执统计。若某桶带非空 failure_class（含 TRUNCATION）、verified=false 或 verdict 为 unverified/refuted，整桶按零有效样本处理，不能用它表示干净汇总。无法从裸计数辨别内部混入的无效样本。
+- evidence 按单元、effort、stats 索引，未分档用 default，声明多档时各自提供记录。每个必需维度独立过门，审查维度必须同时有 defect_recall、clean_pass。若另有审查总分或同名角色指标也需过门。任务或单元要求交付率、或单元任一档提供 delivery 时，选中档必须独立通过交付门。缺证据按零样本，不跨档借用。
+- 低风险沿用普通统计门。按第 4 节计算 Beta 的 10% 分位，普通需 n≥5 且 L≥0.55，高风险需 n≥10 且 L≥0.75。角色 dims 中的数值为附加 L 下限，取与风险门槛的较大者。先验分不参与正式候选过滤、排序或 Beta 计算。
+
+`requirement.json` 示例给出两条允许的路径。只列能满足同一验收契约的路径，事先核准范围、工具、旗标和敏感级。
+
+```json
+{
+  "task_family":"mechanical", "risk":"normal", "sensitivity":"internal",
+  "deadline_seconds":600, "flags":["bounded_scope"], "require_delivery":true,
+  "paths":["direct-write","patch+isolated-executor"],
+  "roles":{
+    "author":{"dims":{"mechanical_execution":0.55}},
+    "lead_reviewer":{"dims":{"adversarial_review":0.6},"permission":"read","tools":{"files":"enforced"}}
+  },
+  "independence":{"authors":[],"author_families":[],"different_family":false},
+  "named":{}
+}
+```
+
+#### 阅读计划并预留
+
+1. 必需 author 和 lead_reviewer，列出 adjudicator 时也必须满足。所有角色至少 read，files 默认 enforced，可显式要求 advisory。直写作者须 write。补丁作者可只读，保留其主体和历史作者；额外的 executor 默认需 mechanical_execution，必须 write，files、shell、isolation 必须 enforced。roles.executor 可指定维度和附加要求，仅适用于补丁路径。这里的隔离能力须由外部提供和核实，mao 不创建 worktree。
+2. 主体两两不同，历史作者不得担任其他角色。different_family=true 还要求模型族分离，有历史作者时须填 author_families。按剩余候选数从少到多选角，每步前瞻并回溯，避免占用唯一主审。每单位提供的 p90_seconds 按串行路径相加，与可选 deadline_seconds 比较；缺测只检查已知小计，总时长为 null，协调者另行核实。
+3. `status=planned` 时 PICK 给出路径、各角色的单元与档位、主体、门槛计算、作者集合和 reservations。高风险先最大化最小余量，再最小化高稀缺池单位数；low/normal 反序。再比总耗时（未知排后）、稳定路径名、按角色排序的单元和档位 ID。feasible_count 含首选，NEXT 最多列前三个备选。SKIP 按路径、角色、单元和档位记录原因，带 when_assigned 的条目只在所示部分组合下冲突，每类保留一个见证。
+4. `status=frozen` 时 PICK 为空，即使命令退出码为 0 也必须停派。检查 reasons 和 SKIP，补齐合格人选或可信测量后重排。选择器不批准记债。点名如 `"named":{"author":"writer"}` 限定候选；仅当完整组合除被点名者统计门外可行，overrides 才列 override_requires_approval，approver、reason、expiry 留空待外部逐单审批。无授权输入开关，不能据此派发或自审。
+5. shadow 最多推荐一个未过主审指标、仍满足权限与独立性且有余量的补查者，优先避开高稀缺池，再比较先验最低分和稳定 ID。不可签核、不可阻塞主线，360 秒无首件或 600 秒无回执隔离。它不占用 PICK 的预留，实际补查须另行预留并执行隔离策略。
+6. 按 reservations 中的 wave_id、pool_id、units 调用 `mao pool reserve`，全计划复用同一 plan_id，每池一次，同池多角色串行共用一个单位。仅 adjudication=true 可加 `--adjudication`。确认全部预留成功、角色独立及环境仍有效后才由协调者启动。计划本身不预留、不派发。
+7. 保存两份输入、策略版本、代码版本和输出。`mao.selector.plan(requirement, strategy_version, snapshot)` 无 I/O、时钟、随机数或输入修改。snapshot_sha256 和 requirement_sha256 按与契约相同的规范 JSON 计算。相同输入即使对象键重排也可重放，数组顺序属于输入。重新生成快照会改变时间或用量。哈希只用于校对，不能证明数据真实或仍有效。
 
 ## 10. 分歧裁决表
 
@@ -205,5 +293,5 @@ mao contract recheck acceptance-1 --json
 ## 11. 已确认的默认值（Lu，2026-12-15）
 
 1. 无主审时，只有契约允许延期、低风险且全部检查通过的任务，才可逐单获批后记债放行。登记补审人和到期日，债未清不得标 verified。中高风险、P0 和共享状态任务冻结。
-2. agy 盲测预算默认为零。仅在第 4 节的条件成立时逐单另批一对盲题，保护必需任务和裁决保底额度。
+2. 稀缺池盲测预算默认为零。仅在第 4 节的条件成立时逐单另批一对盲题，保护必需任务和裁决保底额度。
 3. 局部修复上限为实现 1 次、审修最多 2 轮。每轮都要提供新证据，同错复现则重选。

@@ -55,9 +55,12 @@ from mao.models import (
     inspect_worker_process,
     is_pid_alive,
     normalize_task_path,
+    dispatch_timestamp,
     utc_now_iso,
     utc_today_str,
+    validate_pool_policy,
     validate_safe_id,
+    wave_block,
 )
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -344,7 +347,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     _QUESTIONS_TABLE_SQL,
     _MUTATION_RECEIPTS_TABLE_SQL,
-    # v7 and v8 are additive. Both upgrade paths validate these statements
+    # v7 through v9 are additive. Both upgrade paths validate these statements
     # against the required objects below before stamping user_version.
     """
     CREATE TABLE IF NOT EXISTS failure_ledger (
@@ -394,6 +397,41 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         evidence_hash TEXT NOT NULL CHECK(length(evidence_hash) = 64)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS pool_policies (
+        pool_id TEXT PRIMARY KEY REFERENCES quota_pools(pool_id) ON DELETE CASCADE,
+        scarcity TEXT NOT NULL CHECK(scarcity IN ('low','medium','high')),
+        reserve_floor INTEGER NOT NULL CHECK(reserve_floor >= 0),
+        account_plan TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS capability_profiles (
+        id TEXT PRIMARY KEY,
+        content_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS runtime_nodes (
+        id TEXT PRIMARY KEY,
+        content_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS routing_units (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES capability_profiles(id),
+        node_id TEXT NOT NULL REFERENCES runtime_nodes(id),
+        pool_id TEXT NOT NULL REFERENCES quota_pools(pool_id),
+        content_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS routing_site (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+        profile TEXT NOT NULL
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_contracts_task ON contracts(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_contract_evidence ON contract_evidence(contract_id, evidence_id)",
     "CREATE INDEX IF NOT EXISTS idx_failure_ledger_dispatch ON failure_ledger(dispatch_id, entry_id)",
@@ -418,9 +456,14 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 8
+_DB_SCHEMA_VERSION = 9
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    "pool_policies": frozenset({"pool_id", "scarcity", "reserve_floor", "account_plan"}),
+    "capability_profiles": frozenset({"id", "content_json"}),
+    "runtime_nodes": frozenset({"id", "content_json"}),
+    "routing_units": frozenset({"id", "profile_id", "node_id", "pool_id", "content_json"}),
+    "routing_site": frozenset({"singleton", "profile"}),
     "contracts": frozenset(
         {"contract_id", "task_id", "dispatch_id", "supersedes", "content_json", "contract_hash"}
     ),
@@ -614,6 +657,17 @@ _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
+    "pool_policies": (
+        "pool_id TEXT PRIMARY KEY REFERENCES quota_pools(pool_id) ON DELETE CASCADE",
+        "CHECK(scarcity IN", "CHECK(reserve_floor >= 0)",
+    ),
+    "capability_profiles": ("id TEXT PRIMARY KEY", "content_json TEXT NOT NULL"),
+    "runtime_nodes": ("id TEXT PRIMARY KEY", "content_json TEXT NOT NULL"),
+    "routing_units": (
+        "id TEXT PRIMARY KEY", "REFERENCES capability_profiles(id)", "REFERENCES runtime_nodes(id)",
+        "REFERENCES quota_pools(pool_id)", "content_json TEXT NOT NULL",
+    ),
+    "routing_site": ("CHECK(singleton = 1)",),
     "contracts": (
         "contract_id TEXT PRIMARY KEY", "REFERENCES tasks(task_id)", "REFERENCES dispatches(dispatch_id)",
         "supersedes TEXT UNIQUE REFERENCES contracts(contract_id)", "CHECK(length(contract_hash) = 64)",
@@ -691,12 +745,6 @@ def _harden_db_files(db_path: Path) -> None:
         except OSError:
             # Missing sidecar or network filesystem rejecting chmod; never prevent startup.
             pass
-
-
-def _dispatch_end_iso() -> str:
-    # Do not round a dispatch window down to the previous second. A protected
-    # file can change and the receipt can arrive in that same second.
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _slugify(value: str, fallback: str = "run", max_len: int = 24) -> str:
@@ -2511,7 +2559,9 @@ class MaoStore:
     _POOL_QUERY = (
         "SELECT p.*, COALESCE((SELECT SUM(r.units) FROM pool_reservations r "
         "WHERE r.pool_id = p.pool_id AND r.released_at IS NULL), 0) AS active_units "
-        "FROM quota_pools p"
+        ", COALESCE(policy.scarcity, 'low') AS scarcity, "
+        "COALESCE(policy.reserve_floor, 0) AS reserve_floor, policy.account_plan "
+        "FROM quota_pools p LEFT JOIN pool_policies policy ON policy.pool_id = p.pool_id"
     )
 
     def _get_pool_conn(self, conn: sqlite3.Connection, pool_id: str) -> dict[str, Any]:
@@ -2521,17 +2571,23 @@ class MaoStore:
         return dict(row)
 
     def create_pool(
-        self, pool_id: str, max_lanes: int, *, per_wave_cap: int | None = None
+        self, pool_id: str, max_lanes: int, *, per_wave_cap: int | None = None,
+        scarcity: str = "low", reserve_floor: int = 0,
     ) -> dict[str, Any]:
         pool_id = validate_safe_id(pool_id, "pool_id")
         _require_positive_int(max_lanes, "max_lanes")
         if per_wave_cap is not None:
             _require_positive_int(per_wave_cap, "per_wave_cap")
+        validate_pool_policy(scarcity, reserve_floor, per_wave_cap)
         with self._connect(write=True) as conn:
             try:
                 conn.execute(
                     "INSERT INTO quota_pools (pool_id, max_lanes, per_wave_cap) VALUES (?, ?, ?)",
                     (pool_id, max_lanes, per_wave_cap),
+                )
+                conn.execute(
+                    "INSERT INTO pool_policies (pool_id, scarcity, reserve_floor) VALUES (?, ?, ?)",
+                    (pool_id, scarcity, reserve_floor),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ConflictError(f"Quota pool {pool_id!r} already exists") from exc
@@ -2560,12 +2616,15 @@ class MaoStore:
             return self._get_pool_conn(conn, pool_id)
 
     def reserve_pool(
-        self, pool_id: str, plan_id: str, *, units: int = 1, wave_id: str = "default"
+        self, pool_id: str, plan_id: str, *, units: int = 1, wave_id: str = "default",
+        adjudication: bool = False,
     ) -> dict[str, Any]:
         pool_id = validate_safe_id(pool_id, "pool_id")
         plan_id = validate_safe_id(plan_id, "plan_id")
         wave_id = validate_safe_id(wave_id, "wave_id")
         _require_positive_int(units, "units")
+        if type(adjudication) is not bool:
+            raise ValidationError("adjudication must be boolean")
         # BEGIN IMMEDIATE precedes all checks, including the idempotency lookup.
         with self._connect(write=True) as conn:
             pool = self._get_pool_conn(conn, pool_id)
@@ -2598,10 +2657,11 @@ class MaoStore:
                     "SELECT COALESCE(SUM(units), 0) FROM pool_reservations "
                     "WHERE pool_id = ? AND wave_id = ?", (pool_id, wave_id),
                 ).fetchone()[0]
-                if used + units > pool["per_wave_cap"]:
+                reason = wave_block(pool["per_wave_cap"], used, units, pool["reserve_floor"], adjudication)
+                if reason:
                     raise BlockedError(
-                        f"Pool {pool_id!r} would exceed the cap for wave {wave_id!r}",
-                        details={**pool, "reason": "wave_cap", "wave_id": wave_id, "used": used},
+                        f"Pool {pool_id!r} has insufficient available units for wave {wave_id!r}",
+                        details={**pool, "reason": reason, "wave_id": wave_id, "used": used},
                     )
             now = utc_now_iso()
             conn.execute(
@@ -3794,7 +3854,7 @@ class MaoStore:
                         upstream_snapshot_json,
                         override_flag,
                         override_json,
-                        now,
+                        dispatch_timestamp(),
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -3885,13 +3945,13 @@ class MaoStore:
             new_started_at = (
                 started_at
                 if started_at is not None
-                else (now if status == "running" and row["started_at"] is None else row["started_at"])
+                else (dispatch_timestamp() if status == "running" and row["started_at"] is None else row["started_at"])
             )
             is_terminal = status in TERMINAL_DISPATCH_STATUSES
             new_ended_at = (
                 ended_at
                 if ended_at is not None
-                else (_dispatch_end_iso() if is_terminal and row["ended_at"] is None else row["ended_at"])
+                else (dispatch_timestamp() if is_terminal and row["ended_at"] is None else row["ended_at"])
             )
             new_last_failure = last_failure if last_failure is not None else row["last_failure"]
             if is_terminal:
@@ -3938,7 +3998,7 @@ class MaoStore:
     ) -> tuple[bool, dict[str, Any]]:
         """Atomically settle an unsettled dispatch; returns (claimed, dispatch)."""
         _validate_enum(status, TERMINAL_DISPATCH_STATUSES, "terminal dispatch status")
-        now = ended_at or _dispatch_end_iso()
+        now = ended_at or dispatch_timestamp()
         with self._connect(write=True) as conn:
             row = self._get_dispatch_row(conn, dispatch_id)
             if row["status"] in TERMINAL_DISPATCH_STATUSES:
@@ -4039,7 +4099,7 @@ class MaoStore:
             else validate_safe_id(worker_id, "worker_id")
         )
 
-        now = utc_now_iso()
+        now = dispatch_timestamp()
         started_at = now if status == "running" else None
         last_heartbeat_at = now if status == "running" else None
         effective_start_token = process_start_token
@@ -4331,7 +4391,7 @@ class MaoStore:
                     "UPDATE dispatches SET status = 'running', "
                     "started_at = COALESCE(started_at, ?) "
                     "WHERE dispatch_id = ? AND status IN ('created', 'stalled')",
-                    (now, row["dispatch_id"]),
+                    (dispatch_timestamp(), row["dispatch_id"]),
                 )
                 conn.execute(
                     "UPDATE tasks SET status = 'running', updated_at = ? "
@@ -4359,7 +4419,7 @@ class MaoStore:
         process_start_token: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Atomically transition a 'starting' worker to 'running'; returns (claimed, worker)."""
-        now = started_at or utc_now_iso()
+        now = started_at or dispatch_timestamp()
         with self._connect(write=True) as conn:
             row = self._get_worker_row(conn, worker_id)
             actual_worker_id = row["worker_id"]
@@ -5495,7 +5555,7 @@ class MaoStore:
                 signal = classify_failure(summary_clean)
                 if signal:
                     self._insert_failure_conn(conn, dispatch_id, signal[0], "receipt", signal[1])
-            ended_at = _dispatch_end_iso()
+            ended_at = dispatch_timestamp()
             if settled_status == "completed" and dispatch_row["status"] in (
                 "unverified",
                 "circuit_broken",

@@ -37,6 +37,7 @@ from mao.models import (
     list_live_pgid_pids,
     open_regular_nofollow,
     read_bounded_utf8_fd,
+    dispatch_timestamp,
     utc_now_iso,
 )
 
@@ -1216,7 +1217,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         child_pid = proc.pid
         child_pgid = _safe_getpgid(child_pid)
         child_start_token = get_process_start_token(child_pid)
-        start_now = utc_now_iso()
+        start_now = dispatch_timestamp()
         try:
             claimed_run, _ = store.claim_worker_running(
                 worker_id,

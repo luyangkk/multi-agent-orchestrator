@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import errno
 import os
 from pathlib import Path
 import selectors
@@ -53,7 +54,9 @@ def validate_check(raw: Any, root: Path) -> dict[str, Any]:
             or not all(isinstance(a, str) and "\x00" not in a for a in argv)
             or not argv[0].strip()):
         raise ValidationError("argv must be a non-empty list of strings with an executable")
-    if Path(argv[0]).name in {"sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh"}:
+    if Path(argv[0]).name.lower().removesuffix(".exe") in {
+        "sh", "bash", "dash", "ash", "zsh", "ksh", "fish", "csh", "tcsh", "pwsh", "powershell", "cmd",
+    }:
         raise ValidationError("Specify a check executable directly, without a shell")
     expected = raw.get("expected_exit", 0)
     if type(expected) is not int or not 0 <= expected <= 255:
@@ -87,20 +90,44 @@ def _file_hash(parent: int, name: str) -> tuple[str, os.stat_result]:
 
 def protected_state(root: Path, name: str) -> dict[str, Any]:
     """Never read a replacement link, FIFO or device. Preserve timing for attribution."""
-    path = root / name
     result = {"path": name, "sha256": None, "mtime_ns": None}
     try:
-        with _directory(path.parent) as parent:
-            try:
-                info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                return dict(result, error="missing", mtime_ns=os.fstat(parent).st_mtime_ns)
-            if not stat.S_ISREG(info.st_mode):
-                return dict(result, error="not_regular", mtime_ns=info.st_mtime_ns)
-            digest, info = _file_hash(parent, path.name)
-            return dict(result, sha256=digest, mtime_ns=info.st_mtime_ns)
+        # Stop at the first missing/replaced component. Never attribute a
+        # missing root using a timestamp from outside the contract tree.
+        with _directory(root) as fd:
+            parent = os.dup(fd)
+        try:
+            parts = Path(name).parts
+            for i, part in enumerate(parts):
+                try:
+                    info = os.stat(part, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    return dict(result, error="missing", mtime_ns=os.fstat(parent).st_mtime_ns)
+                if i == len(parts) - 1:
+                    if not stat.S_ISREG(info.st_mode):
+                        return dict(result, error="not_regular", mtime_ns=info.st_mtime_ns)
+                    digest, info = _file_hash(parent, part)
+                    return dict(result, sha256=digest, mtime_ns=info.st_mtime_ns)
+                if not stat.S_ISDIR(info.st_mode):
+                    return dict(result, error="not_directory", mtime_ns=info.st_mtime_ns)
+                try:
+                    child = os.open(part, _DIR_FLAGS, dir_fd=parent)
+                except OSError as exc:
+                    # The ancestor may have changed since the no-follow stat.
+                    if exc.errno == errno.ENOENT:
+                        return dict(result, error="missing", mtime_ns=os.fstat(parent).st_mtime_ns)
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        replacement = os.stat(part, dir_fd=parent, follow_symlinks=False)
+                        if not stat.S_ISDIR(replacement.st_mode):
+                            return dict(result, error="not_directory", mtime_ns=replacement.st_mtime_ns)
+                    raise
+                os.close(parent)
+                parent = child
+        finally:
+            os.close(parent)
     except OSError:
-        return dict(result, error="unreadable_or_unsafe")
+        pass
+    return dict(result, error="unreadable_or_unsafe")
 
 
 def _raise_walk_error(exc: OSError) -> None:
@@ -134,7 +161,7 @@ def snapshot(root: Path, state_dir: Path) -> dict[str, str]:
     return files
 
 
-def _capture(proc: subprocess.Popen, deadline: float, output: bytearray) -> None:
+def _capture(proc: subprocess.Popen, deadline: float, output: bytearray, digest: Any) -> None:
     """Drain both streams without unbounded buffering, including after leader exit."""
     assert proc.stdout is not None
     with selectors.DefaultSelector() as selector:
@@ -146,16 +173,32 @@ def _capture(proc: subprocess.Popen, deadline: float, output: bytearray) -> None
             chunk = os.read(proc.stdout.fileno(), OUTPUT_LIMIT)
             if not chunk:
                 break
+            digest.update(chunk)
             # One extra byte distinguishes exact fits from truncation even on timeout.
             output.extend(chunk[:OUTPUT_LIMIT + 1 - len(output)])
-    proc.wait(timeout=max(0, deadline - time.monotonic()))
+    # EOF alone doesn't imply exit. Keep the leader unreaped until group
+    # cleanup wherever waitid supports WNOWAIT, preventing PGID reuse.
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        while True:
+            event = os.waitid(os.P_PID, proc.pid, flags)
+            if event is not None and event.si_pid == proc.pid:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, 0)
+            time.sleep(min(0.005, remaining))
+    else:
+        proc.wait(timeout=max(0, deadline - time.monotonic()))
 
 
-def _execute(check: dict[str, Any], directory: int, cwd: Path, home: str, output: bytearray) -> int:
-    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": home, "TMPDIR": home}
+def _execute(check: dict, directory: int, cwd: Path, home: str, output: bytearray, digest: Any) -> int:
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": home, "TMPDIR": home,
+           "PYTHONDONTWRITEBYTECODE": "1"}
     if "LANG" in os.environ:
         env["LANG"] = os.environ["LANG"]
-    # Where available, chdir through the already validated directory descriptor.
+    # Linux procfs pins the validated directory. On macOS the pathname
+    # fallback leaves a race between validation and the child's chdir.
     pinned = Path(f"/proc/self/fd/{directory}")
     deadline = time.monotonic() + check["timeout_sec"]
     with subprocess.Popen(
@@ -164,27 +207,27 @@ def _execute(check: dict[str, Any], directory: int, cwd: Path, home: str, output
         start_new_session=True,
     ) as proc:
         try:
-            _capture(proc, deadline, output)
-        except BaseException:
-            # Kill descendants even if the leader exited but a child kept stdout open.
+            _capture(proc, deadline, output, digest)
+        finally:
+            # Also kill background children that redirected both streams.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            raise
-        return proc.returncode
+        return proc.wait()
 
 
 def run_check(root: Path, check: dict[str, Any], *, skip: bool = False) -> dict[str, Any]:
     started = time.monotonic()
     output = bytearray()
+    digest = hashlib.sha256()
     code = None
     status = "skipped"
     if not skip:
         try:
             cwd = root / check["cwd"]
             with _directory(cwd) as directory, tempfile.TemporaryDirectory() as home:
-                code = _execute(check, directory, cwd, home, output)
+                code = _execute(check, directory, cwd, home, output, digest)
             status = "passed" if code == check["expected_exit"] else "failed"
             if code < 0:
                 status = "signal"
@@ -198,6 +241,6 @@ def run_check(root: Path, check: dict[str, Any], *, skip: bool = False) -> dict[
         "status": status, "exit_code": code, "expected_exit": check["expected_exit"],
         "duration_ms": round((time.monotonic() - started) * 1000, 3),
         "output": output.decode("utf-8", errors="replace"),
-        "output_sha256": hashlib.sha256(output).hexdigest(),
+        "output_sha256": digest.hexdigest(), "output_hash_scope": "drained_stream",
         "truncated": truncated,
     }

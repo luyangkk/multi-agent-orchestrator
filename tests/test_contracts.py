@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import time
 from unittest import mock
 
 from mao.contract_runner import OUTPUT_LIMIT
+from mao.contracts import _in_window
 from mao.db import MaoStore, _SCHEMA_STATEMENTS
 from mao.errors import MaoError
+from mao.models import SCHEMA_VERSION
 from tests.test_general_routing import RoutingTest
 
 
@@ -111,10 +116,100 @@ class ContractTest(RoutingTest):
         with mock.patch.dict(os.environ, MAO_DISPATCH_ID="bound"):
             self.create(code=7)
         self.create()
+        with mock.patch.dict(os.environ, MAO_LAUNCH_TOKEN=""):
+            self.verify(code=7)
         with mock.patch.dict(os.environ, MAO_TASK_ID=self.task):
             self.verify(code=7)
             self.cli("contract", "recheck", "first", code=7)
         self.assertIsNone(self.cli("contract", "show", "first")["evidence"])
+
+    def test_reject_mixed_case_and_additional_shells(self):
+        for name in ("/bin/SH", "BaSh", "ash", "pwsh", "CMD", "cmd.exe"):
+            self.create(checks=[{"argv": [name, "-c", "true"]}], code=2)
+
+    def test_pre_dispatch_edit_in_same_second_is_not_attributable(self):
+        self.create()
+        self.protected.write_text("before launch")
+        created = self.store.create_dispatch(self.task, dispatch_id="author")
+        running = self.store.update_dispatch_status("author", "running")
+        for stamp in (created["created_at"], running["started_at"]):
+            self.assertRegex(stamp, r"\.\d{6}Z$")
+        start = datetime.fromisoformat(running["started_at"].replace("Z", "+00:00"))
+        ns = int(start.timestamp() * 1e9) - 1000
+        os.utime(self.protected, ns=(ns, ns))
+        self.assertEqual(self.verify("--dispatch", "author")["verdict"], "unverified")
+        self.assertFalse(self.store.list_failures())
+
+    def test_legacy_seconds_start_excludes_ambiguous_first_second(self):
+        window = {"started_at": "2025-01-01T00:00:00Z", "ended_at": "2025-01-01T00:00:03Z"}
+        self.assertFalse(_in_window(1735689600500000000, window))
+        self.assertTrue(_in_window(1735689601000000000, window))
+
+    def test_linux_procfs_pins_cwd_during_path_swap(self):
+        if not sys.platform.startswith("linux") or not Path("/proc/self/fd").is_dir():
+            self.skipTest("Linux procfs only")
+        cwd = self.work / "sub"
+        cwd.mkdir()
+        outside = self.root / "other"
+        outside.mkdir()
+        self.create(checks=[check(cwd="sub")])
+        (cwd / "done").touch()
+        popen = subprocess.Popen
+
+        def swap(*args, **kwargs):
+            cwd.rename(self.work / "moved")
+            cwd.symlink_to(outside)
+            return popen(*args, **kwargs)
+
+        with mock.patch("mao.contract_runner.subprocess.Popen", side_effect=swap):
+            evidence = self.verify()
+        self.assertEqual(evidence["checks"][0]["status"], "passed")
+        self.assertEqual(evidence["verdict"], "unverified")
+
+    def test_removed_or_replaced_ancestor_and_recheck_after_refutation(self):
+        nested = self.work / "tests" / "unit"
+        nested.mkdir(parents=True)
+        (nested / "accept").touch()
+        self.create(protected_paths=["tests/unit/accept"])
+        self.store.create_dispatch(self.task, dispatch_id="author")
+        time.sleep(0.02)
+        shutil.rmtree(nested.parent)
+        for expected in ("missing", "not_directory"):
+            if expected == "not_directory":
+                nested.parent.symlink_to(self.root)
+            result = self.verify("--dispatch", "author")
+            self.assertEqual(result["verdict"], "refuted")
+            self.assertEqual(result["protected_paths"][0]["error"], expected)
+            self.assertEqual(self.store.list_failures()[0]["failure_class"], "CONTRACT_VIOLATION")
+        for i in range(2):
+            self.done.write_text(str(i))
+            drift = self.cli("contract", "recheck", "first")
+            self.assertEqual(drift["verdict"], "unverified")
+            self.assertIn("previous_refuted", drift["reasons"])
+            self.assertIn("protected_path_violation", drift["reasons"])
+            self.assertEqual(drift["checks"], [])
+            self.assertEqual(drift["verification_evidence_hash"], result["evidence_hash"])
+        self.assertEqual(len(self.store.list_failures()), 2)
+
+    def test_import_does_not_create_bytecode_or_drift(self):
+        self.create(checks=[check("import implementation")])
+        (self.work / "implementation.py").write_text("value = 1")
+        self.assertEqual(self.verify()["verdict"], "verified")
+        self.assertFalse((self.work / "__pycache__").exists())
+
+    def test_normal_exit_kills_background_child_with_redirected_output(self):
+        child = "import time; from pathlib import Path; time.sleep(.4); Path('escaped').touch()"
+        command = (
+            "import subprocess, sys; from pathlib import Path; "
+            "Path('done').exists() or sys.exit(1); "
+            f"subprocess.Popen([sys.executable, '-c', {child!r}], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+        )
+        self.create(checks=[check(command)])
+        self.done.touch()
+        self.assertEqual(self.verify()["verdict"], "verified")
+        time.sleep(.6)
+        self.assertFalse((self.work / "escaped").exists())
 
     def test_protected_tamper_between_dispatch_and_receipt_is_a_violation(self):
         self.create()
@@ -168,7 +263,7 @@ class ContractTest(RoutingTest):
         self.store.create_dispatch(other, dispatch_id="wrong")
         self.verify("--dispatch", "wrong", code=2)
         self.store.create_dispatch(self.task, dispatch_id="bound")
-        with mock.patch.object(MaoStore, "record_failure", side_effect=sqlite3.OperationalError):
+        with mock.patch.object(MaoStore, "_insert_failure_conn", side_effect=sqlite3.OperationalError):
             self.verify("--dispatch", "bound", code=1)
         self.assertIsNone(self.cli("contract", "show", "first")["evidence"])
         result = self.verify("--dispatch", "bound")
@@ -233,7 +328,7 @@ class ContractTest(RoutingTest):
         for item in (contract["checks"][0]["baseline"], result["checks"][0]):
             self.assertTrue(item["truncated"])
             self.assertEqual(item["output"], "a" * OUTPUT_LIMIT)
-            self.assertEqual(item["output_sha256"], hashlib.sha256(b"a" * OUTPUT_LIMIT).hexdigest())
+            self.assertEqual(item["output_sha256"], hashlib.sha256(b"a" * 500000).hexdigest())
 
     def test_cwd_swapped_for_external_symlink_after_creation(self):
         cwd = self.work / "sub"
@@ -356,7 +451,7 @@ class ContractMigrationTest(RoutingTest):
 
     def assert_upgraded(self):
         with closing(sqlite3.connect(self.db)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             for table, rows in self.rows.items():
                 self.assertEqual(conn.execute(f"SELECT * FROM {table}").fetchall(), rows)

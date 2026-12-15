@@ -14,7 +14,9 @@ from typing import Any
 
 from mao.errors import SafetyError, ValidationError
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
+
+SCARCITY = ("low", "medium", "high")
 
 FAILURE_CLASSES = ("INFRA", "QUOTA", "TRUNCATION", "CONTRACT_VIOLATION", "QUALITY")
 
@@ -87,9 +89,31 @@ DEFAULT_COORDINATOR_RECIPIENT = "coordinator"
 MAX_RECEIPT_FILE_BYTES = 1024 * 1024
 
 
+def validate_pool_policy(scarcity: str, floor: int, cap: int | None) -> None:
+    if scarcity not in SCARCITY:
+        raise ValidationError("scarcity must be low, medium or high")
+    if type(floor) is not int or not 0 <= floor <= (cap or 0):
+        raise ValidationError("reserve_floor must be between zero and per_wave_cap")
+
+
+def wave_block(cap: int | None, used: int, units: int, floor: int, adjudication: bool) -> str | None:
+    if cap is not None:
+        if used + units > cap:
+            return "wave_cap"
+        if not adjudication and used + units > cap - floor:
+            return "reserve_floor"
+    return None
+
+
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format with Z suffix."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def dispatch_timestamp() -> str:
+    # Do not round a dispatch window down to the previous second. A protected
+    # file can change and the receipt can arrive in that same second.
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def utc_today_str() -> str:

@@ -53,6 +53,66 @@ The coordinator makes these routing decisions.
   approval funds one blind pair, one known defect and one clean case. Protect
   required work and the adjudication reserve.
 
+### Register the site and plan offline
+
+1. Prepare a credential-free site file using the [registry format](../../docs/general-routing.md#batch-3-注册表与离线选择).
+   Give each versioned capability profile its dimensions and sourced priors.
+   Bind each unit to that profile, one shared pool and one runtime node.
+   Reuse the principal ID across accounts and machines. Importing identical
+   declarations is safe. Resolve conflicting declarations with an explicit
+   `registry update <kind> --file <file>` after checking dependent units.
+
+   ```bash
+   mao registry validate --file site.json --json
+   mao registry import --file site.json --json
+   mao registry list unit --json
+   mao registry export --json > declarations.json
+   ```
+
+2. Run `mao preflight --refresh --json > local-l0.json` on each execution host.
+   Check freshness and actual login separately. Supply each result under its
+   declared host alias. Record independently measured node access in
+   `inputs.json` under `measurements`. The snapshot intersects measured and
+   declared permissions. Missing tools are denied. Advisory access cannot
+   meet an enforced requirement. L0 flags alone establish no tool privileges.
+3. Supply `inputs.json` evidence for this task family, acceptance version,
+   effort tier and execution conditions. Use independently verified first
+   attempts for quality, separate recall and clean-pass evidence for review,
+   and on-time complete receipts for delivery. Exclude unverified or truncated
+   work from quality samples. Never borrow evidence from another effort tier.
+   The ledger does not compute these counts.
+4. Put required role dimensions, risk, tools, sensitivity, permissible paths,
+   deadline budget, prior authors and independence constraints in
+   `requirement.json`. Only allow a patch path if an independently isolated
+   executor can apply it under the same contract. Save both input files,
+   the strategy and code versions, and the output for replay.
+
+   ```bash
+   mao registry snapshot --wave-id wave-01 --preflight local=local-l0.json \
+     --inputs inputs.json --json > snapshot.json
+   mao plan --requirement requirement.json --snapshot snapshot.json \
+     --strategy-version routing-v1 --json > plan.json
+   ```
+
+5. Check `status` even on exit 0. Read `PICK` for the whole assignment,
+   `NEXT` for up to three other complete plans and `SKIP` for rejected
+   candidates. A `when_assigned` reason depends on that partial assignment.
+   Check any unknown P90 before launch. On `frozen`, pause dispatch and
+   resolve the missing role or constraint. Never substitute a shadow or
+   self-review. Naming a unit cannot relax physical, safety, capacity or
+   independence constraints. An `override_requires_approval` entry requests
+   a separate case decision on statistics with approver, reason and expiry.
+   The planner grants no exception.
+6. Reserve each entry in the chosen plan's `reservations` before dispatch.
+   Use one plan ID across pools. Serialize roles sharing a single unit of
+   capacity. Only use `--adjudication` for an adjudication-only reservation.
+   If a pool rejects the request, release earlier unused lanes and rebuild
+   the snapshot. Confirm every reservation and recheck the environment,
+   then start workers using the selected host, model, effort and approved
+   permissions. The planner has no launch or reservation side effects.
+   Reserve optional shadow work separately with spare capacity. Never wait
+   for it or count it as a signature. Enforce the returned isolation deadlines.
+
 ### Preflight and shared pools
 
 Run L0 on the execution node. Check `cached_at`, `from_cache`, binary path,
@@ -72,8 +132,8 @@ mao pool release shared --plan-id build-01 --json
 Create each pool once in the shared state directory. Explicitly reserve before
 launch. Retry a lost response with the same pool, plan, wave and units. A replay
 does not authorize another launch. Release frees lanes and preserves cumulative
-wave usage. Use a fresh plan ID for new work. Respect `cooldown`, `lane_limit`
-and `wave_cap` in `error.details.reason`. Keep adjudication units available.
+wave usage. Use a fresh plan ID for new work. Respect `cooldown`, `lane_limit`,
+`wave_cap` and `reserve_floor` in `error.details.reason`. Keep adjudication units available.
 
 ### Classify before retrying
 
@@ -148,7 +208,9 @@ If no replacement qualifies, wait or split off independently verifiable work.
 4. **Just before merging**, run `mao contract recheck acceptance-1 --json`.
    This recomputes the tree snapshot without running the checks. Drift records
    changed paths when available and downgrades the verdict to `unverified`.
-   Inspect changes and rerun verification. Never roll back someone else's work
+   A drift record has no fresh check results. Follow `previous_refuted` and
+   the original violation reasons before proceeding. Inspect changes and
+   rerun verification. Never roll back someone else's work
    automatically. Require a current `verified` result, the receipt and all
    independent sign-offs before marking the task verified.
 
@@ -290,8 +352,7 @@ If no replacement qualifies, wait or split off independently verifiable work.
   Settlement records operational signals without changing receipt handling
   or the retry circuit breaker. Findings outside contract checks require manual entries.
 - Pools use explicit transactions. Coordinators still bind workers to pools,
-  apply cooldowns and manage review policy. Automatic selection and capability
-  statistics remain planned.
+  apply cooldowns and manage review policy. Offline planning arrived in v9.
 
 ## mao v8 semantics (2026-12-15 routing Batch 2)
 
@@ -307,3 +368,16 @@ If no replacement qualifies, wait or split off independently verifiable work.
   bounded combined output and a process-group timeout. They can still run
   arbitrary code with the invoking user's permissions. See the
   [contract specification and trust boundary](../../docs/general-routing.md#batch-2-独立验收契约).
+
+## mao v9 semantics (2026-12-15 routing Batch 3)
+
+- v9 adds registry and pool policy tables. Existing pool rows retain their
+  limits, reservations and cooldowns. Missing policies default to low scarcity
+  and zero reserve. Both upgrade paths validate completeness and foreign keys
+  before updating the version. Upgrade all clients sharing the database.
+- Use `--reserve-floor` with a wave cap to protect the last units for
+  adjudication. A release returns lanes and leaves wave usage intact.
+- `registry validate` and `plan` run without opening the database. Planning
+  consumes a frozen snapshot. Keep its hash and verify the snapshot is still
+  applicable before reserving. No posterior updates, active probes or
+  workspace isolation are performed by planning.

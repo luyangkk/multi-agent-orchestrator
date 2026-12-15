@@ -1,47 +1,183 @@
 {
   "profile": "scarce-senior",
   "quota_pools": {
-    "cheap": {"cost": "low", "scarcity": "low", "max_lanes": 4},
-    "team": {"account_plan": "team", "scarcity": "medium", "max_lanes": 2},
+    "cheap": {
+      "max_lanes": 4,
+      "scarcity": "low",
+      "reserve_floor": 0,
+      "account_plan": "volcano-auto"
+    },
     "senior": {
-      "scarcity": "high",
       "max_lanes": 1,
       "per_wave_cap": 3,
-      "adjudication_reserve": 1,
-      "blind_pair_budget": 0
+      "scarcity": "high",
+      "reserve_floor": 1
+    },
+    "team": {
+      "max_lanes": 2,
+      "scarcity": "medium",
+      "reserve_floor": 0,
+      "account_plan": "team"
     }
   },
-  "agents": [
+  "capability_profiles": [
     {
+      "id": "bounded",
       "harness": "claude",
-      "channel": "volcano-auto",
-      "pool_id": "cheap",
-      "capability_prior": "weak",
-      "preferred_tasks": ["low_risk_mechanical_batch"],
-      "require_all": ["bounded_scope", "fixed_spec", "machine_verifiable", "no_unknown_root_cause"]
-    },
-    {
-      "harness": "codex",
-      "adapter": "generic",
-      "pool_id": "team",
-      "delivery_gate": {
-        "metric": "on_time_complete_receipts",
-        "thresholds": "profile.evidence",
-        "until_pass": "nonblocking_shadow",
-        "on_pass": "auto_lead_reviewer_if_other_gates_pass",
-        "isolate_if_no_artifact_seconds": 360,
-        "isolate_if_no_receipt_seconds": 600
+      "model": "volcano-auto",
+      "family": "claude",
+      "dims": [
+        "mechanical_execution"
+      ],
+      "priors": {
+        "mechanical_execution": {
+          "score": 1.5,
+          "source": "site-estimate",
+          "timestamp": "2026-12-15T00:00:00Z",
+          "confidence": 0.25
+        }
       }
     },
     {
+      "id": "review",
+      "harness": "codex",
+      "model": "team-model",
+      "family": "codex",
+      "dims": [
+        "adversarial_review",
+        "verifiable_research"
+      ],
+      "priors": {
+        "adversarial_review": {
+          "score": 3,
+          "source": "site-estimate",
+          "timestamp": "2026-12-15T00:00:00Z",
+          "confidence": 0.25
+        },
+        "verifiable_research": {
+          "score": 3,
+          "source": "site-estimate",
+          "timestamp": "2026-12-15T00:00:00Z",
+          "confidence": 0.25
+        }
+      }
+    },
+    {
+      "id": "senior",
       "harness": "agy",
+      "model": "senior-model",
+      "family": "senior",
+      "dims": [
+        "coupled_implementation",
+        "adversarial_review",
+        "adjudication",
+        "long_context_multimodal"
+      ],
+      "priors": {
+        "coupled_implementation": {
+          "score": 4,
+          "source": "site-estimate",
+          "timestamp": "2026-12-15T00:00:00Z",
+          "confidence": 0.25
+        },
+        "adversarial_review": {
+          "score": 4,
+          "source": "site-estimate",
+          "timestamp": "2026-12-15T00:00:00Z",
+          "confidence": 0.25
+        },
+        "adjudication": {
+          "score": 4,
+          "source": "site-estimate",
+          "timestamp": "2026-12-15T00:00:00Z",
+          "confidence": 0.25
+        },
+        "long_context_multimodal": {
+          "score": 4,
+          "source": "site-estimate",
+          "timestamp": "2026-12-15T00:00:00Z",
+          "confidence": 0.25
+        }
+      }
+    }
+  ],
+  "runtime_nodes": [
+    {
+      "id": "file-only",
+      "harness": "agy",
+      "host": "local",
+      "permission": "write",
+      "headless_ok": true,
+      "sensitivity": "internal",
+      "tools": {
+        "files": "enforced",
+        "shell": "denied",
+        "network": "denied",
+        "isolation": "denied"
+      }
+    },
+    {
+      "id": "local-cheap",
+      "harness": "claude",
+      "host": "local",
+      "permission": "write",
+      "headless_ok": true,
+      "sensitivity": "internal",
+      "tools": {
+        "files": "enforced",
+        "shell": "enforced",
+        "network": "denied",
+        "isolation": "denied"
+      }
+    },
+    {
+      "id": "local-team",
+      "harness": "codex",
+      "host": "local",
+      "permission": "write",
+      "headless_ok": true,
+      "sensitivity": "internal",
+      "tools": {
+        "files": "enforced",
+        "shell": "enforced",
+        "network": "denied",
+        "isolation": "denied"
+      }
+    }
+  ],
+  "agents": [
+    {
+      "id": "bounded-worker",
+      "profile_id": "bounded",
+      "node_id": "local-cheap",
+      "pool_id": "cheap",
+      "principal_id": "bounded-worker",
+      "risks": ["low"],
+      "task_families": [
+        "low_risk_mechanical_batch"
+      ],
+      "require_all": [
+        "bounded_scope",
+        "fixed_spec",
+        "machine_verifiable",
+        "no_unknown_root_cause"
+      ]
+    },
+    {
+      "id": "senior-worker",
+      "profile_id": "senior",
+      "node_id": "file-only",
       "pool_id": "senior",
-      "headless": true,
-      "tools": "file_only",
-      "shell": "denied",
-      "build_path": "patch_with_isolated_executor",
-      "retain_patch_author": true,
-      "without_independent_lead_reviewer": "freeze_and_report"
+      "principal_id": "senior-worker",
+      "author_paths": ["patch+isolated-executor"]
+    },
+    {
+      "id": "team-worker",
+      "profile_id": "review",
+      "node_id": "local-team",
+      "pool_id": "team",
+      "principal_id": "team-worker",
+      "require_delivery": true
     }
   ]
 }
