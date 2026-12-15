@@ -2095,6 +2095,180 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertTrue(spec_link.is_symlink())
         self.assertEqual(self.store.get_dispatch(disp_spec_id)["status"], "failed")
 
+    def test_f11_safe_id_validation_and_cwd_independent_local_paths(self) -> None:
+        # 1. Unsafe IDs (slashes, '..', leading '.'/'-', whitespace) rejected across all entity types
+        bad_ids = [
+            "../escape",
+            "../../escaped-dispatch",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            "a..b",
+            ".hidden",
+            "-leading",
+            "has space",
+        ]
+        for bad in bad_ids:
+            with self.subTest(entity="run_id", bad=bad):
+                with self.assertRaises(ValidationError):
+                    self.store.create_run(name="Bad Run", run_id=bad)
+
+        run = self.store.create_run(name="F11 Paths & IDs", run_id="run-f11")
+        t_dir, brief = self._brief("f11-valid")
+        for bad in bad_ids:
+            with self.subTest(entity="slug", bad=bad):
+                with self.assertRaises(ValidationError):
+                    self.store.create_task(run["run_id"], bad, str(brief), task_dir=str(t_dir))
+            with self.subTest(entity="task_id", bad=bad):
+                with self.assertRaises(ValidationError):
+                    self.store.create_task(
+                        run["run_id"], "f11-ok", str(brief), task_dir=str(t_dir), task_id=bad
+                    )
+
+        task = self.store.create_task(run["run_id"], "f11-valid", str(brief), task_dir=str(t_dir))
+        for bad in bad_ids:
+            with self.subTest(entity="dispatch_id", bad=bad):
+                with self.assertRaises(ValidationError):
+                    self.store.create_dispatch(task["task_id"], dispatch_id=bad)
+            with self.subTest(entity="gate_id", bad=bad):
+                with self.assertRaises(ValidationError):
+                    self.store.create_gate(task["task_id"], "Approve?", gate_id=bad)
+            with self.subTest(entity="start_worker_dry_run", bad=bad):
+                with self.assertRaises(ValidationError):
+                    self.wm.start_worker(
+                        task["task_id"],
+                        adapter="generic",
+                        dispatch_id=bad,
+                        command_template=["/bin/true"],
+                        dry_run=True,
+                    )
+
+        good_disp = self.store.create_dispatch(task["task_id"])
+        for bad in bad_ids:
+            with self.subTest(entity="worker_id", bad=bad):
+                with self.assertRaises(ValidationError):
+                    self.store.register_worker(
+                        good_disp["dispatch_id"],
+                        worker_id=bad,
+                        adapter="generic",
+                        workdir=str(t_dir),
+                        command=["/bin/true"],
+                        log_file=str(t_dir / "ok.log"),
+                    )
+
+        # CLI rejects traversal --dispatch-id with ValidationError (exit 2) before mutating DB
+        env = os.environ.copy()
+        for k in list(env):
+            if k.startswith("MAO_"):
+                env.pop(k, None)
+        env["MAO_STATE_DIR"] = str(self.state_dir)
+        cli_bad = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mao",
+                "--json",
+                "worker",
+                "start",
+                "--task",
+                task["task_id"],
+                "--agent",
+                "generic",
+                "--dispatch-id",
+                "../escape-cli",
+                "--",
+                "/bin/true",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(cli_bad.returncode, 2, cli_bad.stderr)
+        self.assertEqual(json.loads(cli_bad.stderr)["error"]["code"], "validation_error")
+
+        # 2. Relative paths canonicalized at task create / worker start survive cwd changes
+        rel_root = self.tmp_dir / "rel-workspace"
+        rel_task_dir = rel_root / "sub" / "demo"
+        rel_task_dir.mkdir(parents=True, exist_ok=True)
+        (rel_task_dir / "TASK.md").write_text("# Relative Brief\n", encoding="utf-8")
+        other_cwd = self.tmp_dir / "other-cwd"
+        other_cwd.mkdir(parents=True, exist_ok=True)
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(rel_root)
+            rel_task = self.store.create_task(
+                run["run_id"],
+                "f11-rel",
+                "./sub/demo/TASK.md",
+                task_dir="./sub/demo",
+                result_file="./sub/demo/OUT.md",
+            )
+            self.assertTrue(os.path.isabs(rel_task["brief_path"]))
+            self.assertTrue(os.path.isabs(rel_task["task_dir"]))
+            self.assertTrue(os.path.isabs(rel_task["result_file"]))
+
+            # Launch with relative --workdir and --log-file, then switch cwd before reading/refreshing
+            started = self.wm.start_worker(
+                rel_task["task_id"],
+                adapter="generic",
+                workdir="./sub/demo",
+                log_file="./sub/demo/rel-worker.log",
+                timeout_sec=15,
+                command_template=[
+                    sys.executable,
+                    "-c",
+                    (
+                        "import pathlib; "
+                        "pathlib.Path('OUT.md').write_text('deliverable-ok\\n', encoding='utf-8'); "
+                        "print('relative-path-log-output')"
+                    ),
+                ],
+                wait=True,
+            )
+            self.assertTrue(os.path.isabs(started["worker"]["workdir"]))
+            self.assertTrue(os.path.isabs(started["worker"]["log_file"]))
+            self.assertTrue(os.path.isabs(started["worker"]["result_file"]))
+
+            # Switch to an unrelated cwd and verify worker read + refresh still see log & result
+            os.chdir(other_cwd)
+            read_info = self.wm.read_worker(started["worker"]["worker_id"])
+            self.assertGreater(read_info["byte_size"], 0)
+            self.assertIn("relative-path-log-output", read_info["log_tail"])
+            self.assertTrue(read_info["result_exists"])
+            self.assertGreater(read_info["result_size"], 0)
+
+            ref_info = self.wm.refresh_worker(started["worker"]["worker_id"])
+            self.assertGreater(ref_info["log_size"], 0)
+            self.assertGreater(ref_info["result_size"], 0)
+        finally:
+            os.chdir(orig_cwd)
+
+        # 3. Remote SSH absolute paths (including /tmp/... on macOS) are preserved verbatim
+        rem_task = self.store.create_task(
+            run["run_id"],
+            "f11-remote",
+            "/tmp/remote-host-task/TASK.md",
+            task_dir="/tmp/remote-host-task",
+            result_file="/tmp/remote-host-task/OUT.md",
+        )
+        self.assertEqual(rem_task["brief_path"], "/tmp/remote-host-task/TASK.md")
+        self.assertEqual(rem_task["task_dir"], "/tmp/remote-host-task")
+        self.assertEqual(rem_task["result_file"], "/tmp/remote-host-task/OUT.md")
+        rem_dry = self.wm.start_worker(
+            rem_task["task_id"],
+            adapter="generic",
+            host="macbook",
+            workdir="/tmp/remote-work",
+            command_template=["echo", "ok"],
+            dry_run=True,
+        )
+        self.assertEqual(rem_dry["launch_spec"]["workdir"], "/tmp/remote-work")
+        self.assertEqual(rem_dry["launch_spec"]["env"]["MAO_TASK_DIR"], "/tmp/remote-host-task")
+
 
 if __name__ == "__main__":
     unittest.main()

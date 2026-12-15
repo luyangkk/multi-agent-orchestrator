@@ -9,7 +9,7 @@ import shlex
 from typing import Any, Mapping, Sequence
 
 from mao.errors import SafetyError, ValidationError
-from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC
+from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, validate_safe_id
 
 DEFAULT_CLAUDE_PERMISSION_MODE = "dontAsk"
 SAFE_CLAUDE_PERMISSION_MODES = ("dontAsk", "plan", "acceptEdits", "auto")
@@ -235,7 +235,7 @@ def build_worker_prompt(
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
     brief_str = _require_non_empty(brief_path, "brief_path")
-    dispatch_str = _require_non_empty(dispatch_id, "dispatch_id")
+    dispatch_str = validate_safe_id(dispatch_id, "dispatch_id")
     task_str = _require_non_empty(task_id, "task_id")
     task_dir_str = _require_non_empty(task_dir, "task_dir")
     prefix_clean = _normalize_prompt_prefix(prompt_prefix)
@@ -623,7 +623,7 @@ def render_launch_spec(
         )
 
     brief_str = _require_non_empty(brief_path, "brief_path")
-    dispatch_str = _require_non_empty(dispatch_id, "dispatch_id")
+    dispatch_str = validate_safe_id(dispatch_id, "dispatch_id")
     task_str = _require_non_empty(task_id, "task_id")
     run_str = _require_non_empty(run_id, "run_id")
     task_dir_str = _require_non_empty(task_dir, "task_dir")

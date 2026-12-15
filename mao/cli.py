@@ -29,6 +29,7 @@ from mao.models import (
     TASK_STATUSES,
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
+    canonicalize_local_path,
     open_regular_nofollow,
 )
 from mao._supervisor import is_pid_alive
@@ -776,13 +777,28 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
     if group == "task":
         if action == "create":
             deps = _parse_csv_list(args.depends_on)
+            norm_brief = (
+                canonicalize_local_path(args.brief, "brief_path")
+                if args.brief and args.brief.strip()
+                else args.brief
+            )
+            norm_task_dir = (
+                canonicalize_local_path(args.task_dir, "task_dir")
+                if args.task_dir is not None and args.task_dir.strip()
+                else args.task_dir
+            )
+            norm_result_file = (
+                canonicalize_local_path(args.result_file, "result_file")
+                if args.result_file is not None and args.result_file.strip()
+                else args.result_file
+            )
             payload = {
                 "run_id": args.run_id,
                 "slug": args.slug,
-                "brief_path": args.brief,
+                "brief_path": norm_brief,
                 "title": args.title,
-                "task_dir": args.task_dir,
-                "result_file": args.result_file,
+                "task_dir": norm_task_dir,
+                "result_file": norm_result_file,
                 "depends_on": deps,
                 "task_id": args.task_id,
             }
@@ -793,10 +809,10 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 lambda: store.create_task(
                     run_id=args.run_id,
                     slug=args.slug,
-                    brief_path=args.brief,
+                    brief_path=norm_brief,
                     title=args.title,
-                    task_dir=args.task_dir,
-                    result_file=args.result_file,
+                    task_dir=norm_task_dir,
+                    result_file=norm_result_file,
                     depends_on=deps,
                     task_id=args.task_id,
                 ),

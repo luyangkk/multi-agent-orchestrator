@@ -43,14 +43,15 @@ from mao.models import (
     TERMINAL_WORKER_STATUSES,
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
+    canonicalize_local_path,
     ensure_private_dir,
     harden_private_dir,
     is_pid_alive,
     utc_now_iso,
     utc_today_str,
+    validate_safe_id,
 )
 
-_SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 _ACTIVE_WORKER_STATUSES = ACTIVE_WORKER_STATUSES
@@ -1236,7 +1237,7 @@ class MaoStore:
         if not isinstance(objective, str):
             raise ValidationError("objective must be a string")
         metadata_dict = _validate_dict(metadata, "metadata")
-        explicit_id = _require_non_empty_str(run_id, "run_id") if run_id is not None else None
+        explicit_id = validate_safe_id(run_id, "run_id") if run_id is not None else None
 
         now = utc_now_iso()
         date_compact = utc_today_str().replace("-", "")
@@ -1443,26 +1444,28 @@ class MaoStore:
         depends_on: list[str] | None = None,
         task_id: str | None = None,
     ) -> dict[str, Any]:
-        slug_clean = _require_non_empty_str(slug, "slug")
-        if not _SAFE_SLUG_RE.match(slug_clean):
-            raise ValidationError(
-                f"Task slug {slug_clean!r} must match [a-zA-Z0-9._-]+"
-            )
-        brief_clean = _require_non_empty_str(brief_path, "brief_path")
+        slug_clean = validate_safe_id(slug, "slug")
+        brief_clean = canonicalize_local_path(
+            _require_non_empty_str(brief_path, "brief_path"), "brief_path"
+        )
         title_clean = slug_clean if title is None else _require_non_empty_str(title, "title")
         resolved_task_dir = (
             str(Path(brief_clean).parent)
             if task_dir is None or not str(task_dir).strip()
-            else str(task_dir)
+            else canonicalize_local_path(str(task_dir), "task_dir")
         )
-        resolved_result_file = str(result_file) if result_file is not None else None
+        resolved_result_file = (
+            canonicalize_local_path(str(result_file), "result_file")
+            if result_file is not None and str(result_file).strip()
+            else (None if result_file is None else str(result_file))
+        )
         deps_raw = _validate_str_list(depends_on, "depends_on")
         deps = list(dict.fromkeys(deps_raw))
 
         final_task_id = (
             f"{run_id}-{slug_clean}"
             if task_id is None
-            else _require_non_empty_str(task_id, "task_id")
+            else validate_safe_id(task_id, "task_id")
         )
 
         now = utc_now_iso()
@@ -1954,7 +1957,7 @@ class MaoStore:
         if not isinstance(change_summary, str):
             raise ValidationError("change_summary must be a string")
         explicit_id = (
-            _require_non_empty_str(dispatch_id, "dispatch_id")
+            validate_safe_id(dispatch_id, "dispatch_id")
             if dispatch_id is not None
             else None
         )
@@ -2321,8 +2324,13 @@ class MaoStore:
         _validate_enum(adapter, ADAPTER_NAMES, "adapter")
         _validate_enum(status, WORKER_STATUSES, "worker status")
         host_clean = _require_non_empty_str(host, "host")
-        workdir_clean = _require_non_empty_str(workdir, "workdir")
-        log_file_clean = _require_non_empty_str(log_file, "log_file")
+        if host_clean == "local":
+            workdir_clean = canonicalize_local_path(workdir, "workdir")
+            if result_file is not None and str(result_file).strip():
+                result_file = canonicalize_local_path(str(result_file), "result_file")
+        else:
+            workdir_clean = _require_non_empty_str(workdir, "workdir")
+        log_file_clean = canonicalize_local_path(log_file, "log_file")
         cmd_list = _validate_str_list(command, "command", allow_empty_items=True)
         if not cmd_list:
             raise ValidationError("command must be a non-empty list of strings")
@@ -2341,7 +2349,7 @@ class MaoStore:
         final_worker_id = (
             f"wrk-{dispatch_id}"
             if worker_id is None
-            else _require_non_empty_str(worker_id, "worker_id")
+            else validate_safe_id(worker_id, "worker_id")
         )
 
         now = utc_now_iso()
@@ -3274,7 +3282,7 @@ class MaoStore:
         _validate_enum(category, GATE_CATEGORIES, "gate category")
         options_list = _validate_str_list(options, "options")
         explicit_id = (
-            _require_non_empty_str(gate_id, "gate_id") if gate_id is not None else None
+            validate_safe_id(gate_id, "gate_id") if gate_id is not None else None
         )
 
         now = utc_now_iso()

@@ -6,9 +6,10 @@ from datetime import datetime, timezone
 import errno
 import os
 from pathlib import Path
+import re
 import stat
 
-from mao.errors import SafetyError
+from mao.errors import SafetyError, ValidationError
 
 SCHEMA_VERSION = 3
 
@@ -122,6 +123,31 @@ def is_pid_alive(pid: int | None) -> bool:
     except OSError:
         pass
     return True
+
+
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+
+
+def validate_safe_id(value: object, field_name: str) -> str:
+    """Validate an identifier/slug safe for filenames and paths (no slashes or '..')."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{field_name} must be a non-empty string")
+    cleaned = value.strip()
+    if ".." in cleaned or not _SAFE_ID_RE.fullmatch(cleaned):
+        raise ValidationError(
+            f"{field_name} {cleaned!r} must match [a-zA-Z0-9][a-zA-Z0-9._-]* and must not contain '..'",
+            details={field_name: cleaned},
+        )
+    return cleaned
+
+
+def canonicalize_local_path(path_value: str, field_name: str = "path") -> str:
+    """Expand '~' and resolve relative local paths against cwd without dereferencing symlinks."""
+    if not isinstance(path_value, str) or not path_value.strip():
+        raise ValidationError(f"{field_name} must be a non-empty string")
+    if "\x00" in path_value:
+        raise ValidationError(f"{field_name} must not contain NUL bytes")
+    return os.path.abspath(os.path.expanduser(path_value.strip()))
 
 
 def harden_private_dir(dir_path: Path, *, reject_symlink: bool = False) -> None:

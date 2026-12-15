@@ -32,10 +32,12 @@ from mao.models import (
     DEFAULT_TIMEOUT_SEC,
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
+    canonicalize_local_path,
     ensure_private_dir,
     open_regular_nofollow,
     utc_now_iso,
     utc_today_str,
+    validate_safe_id,
 )
 
 _SETTLED_DISPATCH_STATUSES = TERMINAL_DISPATCH_STATUSES
@@ -267,11 +269,31 @@ class WorkerManager:
                 details={"stall_timeout_sec": stall_timeout_sec},
             )
 
+        if dispatch_id is not None:
+            dispatch_id = validate_safe_id(dispatch_id, "dispatch_id")
+
         task = self.store.get_task(task_id)
-        effective_workdir = (
-            workdir.strip() if workdir is not None and workdir.strip() else task["task_dir"]
-        )
-        effective_result_file = result_file if result_file is not None else task["result_file"]
+        if host == "local":
+            effective_brief_path = canonicalize_local_path(task["brief_path"], "brief_path")
+            effective_task_dir = canonicalize_local_path(task["task_dir"], "task_dir")
+            effective_workdir = (
+                canonicalize_local_path(workdir, "workdir")
+                if workdir is not None and workdir.strip()
+                else effective_task_dir
+            )
+            raw_result_file = result_file if result_file is not None else task["result_file"]
+            effective_result_file = (
+                canonicalize_local_path(str(raw_result_file), "result_file")
+                if raw_result_file is not None and str(raw_result_file).strip()
+                else raw_result_file
+            )
+        else:
+            effective_brief_path = task["brief_path"]
+            effective_task_dir = task["task_dir"]
+            effective_workdir = (
+                workdir.strip() if workdir is not None and workdir.strip() else task["task_dir"]
+            )
+            effective_result_file = result_file if result_file is not None else task["result_file"]
         open_gates = self.store.list_gates(task_id=task_id, status="open")
 
         # Validate adapter, brief existence, SSH host safety, and permission gates BEFORE
@@ -279,11 +301,11 @@ class WorkerManager:
         preview_dispatch_id = dispatch_id or f"{utc_today_str()}-{task['slug']}-preview"
         preview_spec = render_launch_spec(
             adapter=adapter,
-            brief_path=task["brief_path"],
+            brief_path=effective_brief_path,
             dispatch_id=preview_dispatch_id,
             task_id=task["task_id"],
             run_id=task["run_id"],
-            task_dir=task["task_dir"],
+            task_dir=effective_task_dir,
             workdir=effective_workdir,
             state_dir=str(self.store.state_dir),
             host=host,
@@ -331,11 +353,11 @@ class WorkerManager:
             real_disp_id = disp["dispatch_id"]
             rendered = render_launch_spec(
                 adapter=adapter,
-                brief_path=task["brief_path"],
+                brief_path=effective_brief_path,
                 dispatch_id=real_disp_id,
                 task_id=task["task_id"],
                 run_id=task["run_id"],
-                task_dir=task["task_dir"],
+                task_dir=effective_task_dir,
                 workdir=effective_workdir,
                 state_dir=str(self.store.state_dir),
                 host=host,
@@ -358,9 +380,9 @@ class WorkerManager:
                 prompt_prefix=prompt_prefix,
             )
             eff_log = (
-                log_file.strip()
+                canonicalize_local_path(log_file, "log_file")
                 if log_file is not None and log_file.strip()
-                else str(Path(task["task_dir"]) / f"{real_disp_id}.log")
+                else str(Path(effective_task_dir) / f"{real_disp_id}.log")
             )
             spec_holder.append(rendered)
             log_file_holder.append(eff_log)
