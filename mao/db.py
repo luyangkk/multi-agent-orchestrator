@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import shlex
 import sqlite3
 import stat
 import threading
@@ -556,6 +557,326 @@ def _deserialize_mutation_receipt(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _table_exists_conn(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _has_index_conn(conn: sqlite3.Connection, index_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (index_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns_conn(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(r["name"]) for r in rows}
+
+
+def _classify_legacy_worker_liveness(
+    *,
+    status: str,
+    host: str,
+    pid: int | None,
+    supervisor_pid: int | None,
+    pid_alive: bool,
+    supervisor_alive: bool,
+) -> tuple[str, str]:
+    """Classify a legacy active worker row's liveness conservatively before retirement."""
+    if pid_alive or supervisor_alive:
+        return "live", "process_or_supervisor_alive"
+    if host == "local":
+        if pid is not None:
+            return "exited", "local_pid_dead"
+        if status == "starting":
+            if supervisor_pid is not None:
+                return "exited", "local_supervisor_dead_in_starting"
+            return "exited", "local_unstarted_legacy_starting"
+        return "unverifiable", "local_active_without_pid"
+    if status == "starting" and supervisor_pid is not None:
+        return "exited", "remote_supervisor_dead_in_starting"
+    return "unverifiable", "remote_process_unverifiable"
+
+
+def _inspect_duplicate_active_workers_conn(
+    conn: sqlite3.Connection,
+    *,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    """Inspect tasks with >1 active worker row without executing DDL."""
+    if not _table_exists_conn(conn, "workers"):
+        return []
+
+    wrk_cols = _table_columns_conn(conn, "workers")
+    has_sup_pid = "supervisor_pid" in wrk_cols
+    has_created_at = "created_at" in wrk_cols
+    has_term_reason = "termination_reason" in wrk_cols
+    has_tasks = _table_exists_conn(conn, "tasks")
+    has_dispatches = _table_exists_conn(conn, "dispatches")
+
+    task_rows = conn.execute(
+        "SELECT task_id FROM workers "
+        "WHERE status IN ('starting', 'running', 'stalled') "
+        "GROUP BY task_id HAVING COUNT(*) > 1 "
+        "ORDER BY task_id ASC"
+    ).fetchall()
+    if not task_rows:
+        return []
+
+    sup_expr = "w.supervisor_pid" if has_sup_pid else "NULL AS supervisor_pid"
+    term_expr = "w.termination_reason" if has_term_reason else "NULL AS termination_reason"
+    if has_dispatches:
+        created_expr = (
+            "COALESCE(w.created_at, d.created_at)" if has_created_at else "d.created_at"
+        )
+        disp_join = "LEFT JOIN dispatches d ON d.dispatch_id = w.dispatch_id"
+        disp_cols = "d.attempt AS dispatch_attempt, d.status AS dispatch_status"
+        order_by = f"COALESCE(d.attempt, 0) ASC, {created_expr} ASC, w.rowid ASC"
+    else:
+        created_expr = "w.created_at" if has_created_at else "w.started_at"
+        disp_join = ""
+        disp_cols = "NULL AS dispatch_attempt, NULL AS dispatch_status"
+        order_by = f"{created_expr} ASC, w.rowid ASC"
+
+    conflicts: list[dict[str, Any]] = []
+    for task_item in task_rows:
+        task_id = str(task_item["task_id"])
+        task_current_disp: str | None = None
+        task_run_id: str | None = None
+        task_status: str | None = None
+        if has_tasks:
+            t_row = conn.execute(
+                "SELECT run_id, status, current_dispatch_id FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if t_row is not None:
+                task_run_id = t_row["run_id"]
+                task_status = t_row["status"]
+                task_current_disp = t_row["current_dispatch_id"]
+
+        rows = conn.execute(
+            f"SELECT w.worker_id, w.dispatch_id, w.task_id, w.run_id, w.adapter, w.host, "
+            f"w.status, w.pid, w.pgid, {sup_expr}, {term_expr}, w.started_at, "
+            f"{created_expr} AS created_at, {disp_cols} "
+            f"FROM workers w {disp_join} "
+            f"WHERE w.task_id = ? AND w.status IN ('starting', 'running', 'stalled') "
+            f"ORDER BY {order_by}",
+            (task_id,),
+        ).fetchall()
+
+        entries: list[dict[str, Any]] = []
+        for r in rows:
+            pid = r["pid"]
+            sup_pid = r["supervisor_pid"]
+            pid_alive = is_pid_alive(pid)
+            sup_alive = is_pid_alive(sup_pid)
+            disp_id = str(r["dispatch_id"])
+            disp_status = r["dispatch_status"]
+            is_current = task_current_disp is not None and disp_id == task_current_disp
+            superseded = (not is_current) or (disp_status in TERMINAL_DISPATCH_STATUSES)
+            liveness, liveness_reason = _classify_legacy_worker_liveness(
+                status=str(r["status"]),
+                host=str(r["host"]),
+                pid=pid,
+                supervisor_pid=sup_pid,
+                pid_alive=pid_alive,
+                supervisor_alive=sup_alive,
+            )
+            entries.append(
+                {
+                    "worker_id": str(r["worker_id"]),
+                    "dispatch_id": disp_id,
+                    "task_id": task_id,
+                    "run_id": str(r["run_id"]),
+                    "adapter": str(r["adapter"]),
+                    "host": str(r["host"]),
+                    "status": str(r["status"]),
+                    "pid": pid,
+                    "pgid": r["pgid"],
+                    "supervisor_pid": sup_pid,
+                    "dispatch_attempt": r["dispatch_attempt"],
+                    "dispatch_status": disp_status,
+                    "started_at": r["started_at"],
+                    "created_at": r["created_at"],
+                    "is_current_dispatch": is_current,
+                    "superseded": superseded,
+                    "pid_alive": pid_alive,
+                    "supervisor_alive": sup_alive,
+                    "liveness": liveness,
+                    "liveness_reason": liveness_reason,
+                    "planned_action": "keep",
+                    "action_reason": "",
+                }
+            )
+
+        live_entries = [e for e in entries if e["liveness"] == "live"]
+        unverif_entries = [e for e in entries if e["liveness"] == "unverifiable"]
+        blocking_reasons: list[str] = []
+        recoverable = True
+
+        if len(live_entries) > 1:
+            recoverable = False
+            for e in entries:
+                if e["liveness"] == "live":
+                    e["planned_action"] = "blocked_live"
+                    e["action_reason"] = (
+                        "Live process or supervisor cannot be retired automatically; stop conflicting worker(s) first."
+                    )
+                elif e["liveness"] == "exited" or (force and e["liveness"] == "unverifiable"):
+                    e["planned_action"] = "retire"
+                    e["action_reason"] = (
+                        f"Retirable conflicting row ({e['liveness_reason']})"
+                    )
+                else:
+                    e["planned_action"] = "blocked_unverifiable"
+                    e["action_reason"] = (
+                        f"Unverifiable liveness ({e['liveness_reason']}); confirm exit and pass --force if retiring."
+                    )
+            blocking_reasons.append(
+                f"Task {task_id!r} has {len(live_entries)} live active workers "
+                f"({', '.join(e['worker_id'] for e in live_entries)}); stop conflicting process(es) before upgrading."
+            )
+        elif len(live_entries) == 1:
+            survivor_id = live_entries[0]["worker_id"]
+            for e in entries:
+                if e["worker_id"] == survivor_id:
+                    e["planned_action"] = "keep"
+                    e["action_reason"] = "Live worker preserved"
+                elif e["liveness"] == "exited":
+                    e["planned_action"] = "retire"
+                    e["action_reason"] = f"Dead conflicting row ({e['liveness_reason']})"
+                elif force and e["liveness"] == "unverifiable":
+                    e["planned_action"] = "retire"
+                    e["action_reason"] = (
+                        f"Unverifiable conflicting row retired via --force ({e['liveness_reason']})"
+                    )
+                else:
+                    recoverable = False
+                    e["planned_action"] = "blocked_unverifiable"
+                    e["action_reason"] = (
+                        f"Unverifiable conflicting row ({e['liveness_reason']}); confirm exit and pass --force."
+                    )
+            if not recoverable:
+                blocked_ids = [
+                    e["worker_id"] for e in entries if e["planned_action"] == "blocked_unverifiable"
+                ]
+                blocking_reasons.append(
+                    f"Task {task_id!r} has unverifiable conflicting worker(s) ({', '.join(blocked_ids)}) "
+                    f"alongside live worker {survivor_id!r}; verify exit and re-run with --force."
+                )
+        else:
+            if len(unverif_entries) > 1 and not force:
+                recoverable = False
+                for e in entries:
+                    if e["liveness"] == "unverifiable":
+                        e["planned_action"] = "blocked_unverifiable"
+                        e["action_reason"] = (
+                            f"Unverifiable liveness ({e['liveness_reason']}); verify exit and pass --force."
+                        )
+                    else:
+                        e["planned_action"] = "retire"
+                        e["action_reason"] = f"Dead conflicting row ({e['liveness_reason']})"
+                blocking_reasons.append(
+                    f"Task {task_id!r} has {len(unverif_entries)} unverifiable active workers "
+                    f"({', '.join(e['worker_id'] for e in unverif_entries)}); verify remote/process exit and re-run with --force."
+                )
+            elif len(unverif_entries) == 1 and not force:
+                survivor_id = unverif_entries[0]["worker_id"]
+                for e in entries:
+                    if e["worker_id"] == survivor_id:
+                        e["planned_action"] = "keep"
+                        e["action_reason"] = "Single unverifiable worker preserved"
+                    else:
+                        e["planned_action"] = "retire"
+                        e["action_reason"] = f"Dead conflicting row ({e['liveness_reason']})"
+            else:
+                non_superseded = [e for e in entries if not e["superseded"]]
+                keep_id = non_superseded[-1]["worker_id"] if non_superseded else None
+                for e in entries:
+                    if keep_id is not None and e["worker_id"] == keep_id:
+                        e["planned_action"] = "keep"
+                        e["action_reason"] = "Current dispatch active worker preserved"
+                    else:
+                        e["planned_action"] = "retire"
+                        if e["superseded"]:
+                            e["action_reason"] = (
+                                f"Superseded dead/legacy active row ({e['liveness_reason']})"
+                                if e["liveness"] == "exited"
+                                else f"Superseded unverifiable row retired via --force ({e['liveness_reason']})"
+                            )
+                        else:
+                            e["action_reason"] = (
+                                f"Older dead conflicting row ({e['liveness_reason']})"
+                                if e["liveness"] == "exited"
+                                else f"Older unverifiable row retired via --force ({e['liveness_reason']})"
+                            )
+
+        conflicts.append(
+            {
+                "task_id": task_id,
+                "run_id": task_run_id or entries[0]["run_id"],
+                "task_status": task_status,
+                "current_dispatch_id": task_current_disp,
+                "workers": entries,
+                "recoverable": recoverable,
+                "blocking_reasons": blocking_reasons,
+            }
+        )
+
+    return conflicts
+
+
+def _build_upgrade_conflict_error(
+    state_dir: Path,
+    version: int,
+    conflicts: list[dict[str, Any]],
+) -> ConflictError:
+    conflict_summary = ", ".join(
+        f"{c['task_id']} ({', '.join(w['worker_id'] for w in c['workers'])})"
+        for c in conflicts[:5]
+    )
+    if len(conflicts) > 5:
+        conflict_summary += f", ... (+{len(conflicts) - 5} more task(s))"
+    total_rows = sum(len(c["workers"]) for c in conflicts)
+    state_arg = f" --state-dir {shlex.quote(str(state_dir))}"
+    return ConflictError(
+        (
+            f"Cannot upgrade database schema (v{version} -> v{SCHEMA_VERSION}): "
+            f"found {len(conflicts)} task(s) with multiple active worker rows "
+            f"({total_rows} row(s) total) blocking idx_workers_one_active_per_task: "
+            f"{conflict_summary}. "
+            f"Run `mao{state_arg} db recover-upgrade --dry-run` to inspect conflicting rows "
+            f"and `mao{state_arg} db recover-upgrade` to verify process liveness, retire "
+            f"dead/superseded legacy rows, and complete the schema upgrade."
+        ),
+        details={
+            "schema_version": version,
+            "target_schema_version": SCHEMA_VERSION,
+            "conflict_task_count": len(conflicts),
+            "conflict_worker_count": total_rows,
+            "conflicts": [
+                {
+                    "task_id": c["task_id"],
+                    "worker_ids": [w["worker_id"] for w in c["workers"]],
+                }
+                for c in conflicts
+            ],
+            "recovery_command": [
+                "mao",
+                "--state-dir",
+                str(state_dir),
+                "db",
+                "recover-upgrade",
+            ],
+        },
+    )
+
+
 class MaoStore:
     """SQLite-backed state store and DAG coordinator for mao."""
 
@@ -717,6 +1038,244 @@ class MaoStore:
                 conn.execute("DROP TABLE workers")
                 conn.execute("ALTER TABLE workers_new RENAME TO workers")
 
+    def _run_schema_migrations(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        version: int,
+        has_existing_tables: bool,
+    ) -> None:
+        if has_existing_tables and version < 2:
+            self._migrate_v0_to_v2(conn)
+        if has_existing_tables and version < 3:
+            self._migrate_v2_to_v3(conn)
+        if has_existing_tables and version < 4:
+            self._migrate_v3_to_v4(conn)
+
+    @classmethod
+    def inspect_upgrade_conflicts(
+        cls, state_dir: str | Path, *, force: bool = False
+    ) -> dict[str, Any]:
+        """Open an existing state database read-only (no DDL) and inspect upgrade conflicts."""
+        resolved_dir = Path(state_dir)
+        db_path = resolved_dir / "state.db"
+        if not db_path.is_file():
+            raise NotFoundError(
+                f"State database not found: {db_path}",
+                details={"state_dir": str(resolved_dir), "db_path": str(db_path)},
+            )
+        conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA query_only = ON")
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > SCHEMA_VERSION:
+                raise MaoError(
+                    f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+                )
+            has_active_index = _has_index_conn(conn, "idx_workers_one_active_per_task")
+            conflicts = _inspect_duplicate_active_workers_conn(conn, force=force)
+        finally:
+            conn.close()
+
+        recoverable = all(c["recoverable"] for c in conflicts)
+        blocking_reasons = [r for c in conflicts for r in c["blocking_reasons"]]
+        planned_retirements = [
+            w
+            for c in conflicts
+            for w in c["workers"]
+            if w["planned_action"] == "retire"
+        ]
+        planned_keeps = [
+            w
+            for c in conflicts
+            for w in c["workers"]
+            if w["planned_action"] == "keep"
+        ]
+        return {
+            "state_dir": str(resolved_dir),
+            "db_path": str(db_path),
+            "schema_version": version,
+            "target_schema_version": SCHEMA_VERSION,
+            "has_active_worker_index": has_active_index,
+            "needs_upgrade": version < SCHEMA_VERSION or not has_active_index,
+            "already_current": version == SCHEMA_VERSION and has_active_index and not conflicts,
+            "conflict_task_count": len(conflicts),
+            "conflict_worker_count": sum(len(c["workers"]) for c in conflicts),
+            "recoverable": recoverable,
+            "blocking_reasons": blocking_reasons,
+            "planned_retirements": planned_retirements,
+            "planned_keeps": planned_keeps,
+            "conflicts": conflicts,
+        }
+
+    @classmethod
+    def recover_upgrade(
+        cls,
+        state_dir: str | Path,
+        *,
+        dry_run: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect and recover legacy duplicate active worker rows, then complete schema upgrade."""
+        pre = cls.inspect_upgrade_conflicts(state_dir, force=force)
+        if dry_run:
+            pre["dry_run"] = True
+            pre["upgraded"] = False
+            pre["retired_workers"] = []
+            pre["kept_workers"] = pre["planned_keeps"]
+            return pre
+
+        if not pre["recoverable"]:
+            raise ConflictError(
+                "Cannot complete schema upgrade recovery automatically: "
+                + " ".join(pre["blocking_reasons"]),
+                details={
+                    "schema_version": pre["schema_version"],
+                    "target_schema_version": SCHEMA_VERSION,
+                    "blocking_reasons": pre["blocking_reasons"],
+                    "conflicts": pre["conflicts"],
+                },
+            )
+
+        resolved_dir = Path(state_dir)
+        db_path = resolved_dir / "state.db"
+
+        helper = cls.__new__(cls)
+        helper.state_dir = resolved_dir
+        helper.db_path = db_path
+        helper._tx_local = threading.local()
+
+        retired_workers: list[dict[str, Any]] = []
+        kept_workers: list[dict[str, Any]] = []
+
+        conn = helper._open_connection(foreign_keys=False)
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if version > SCHEMA_VERSION:
+                    raise MaoError(
+                        f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+                    )
+                has_existing_tables = helper._table_exists(conn, "runs")
+                had_active_index = _has_index_conn(conn, "idx_workers_one_active_per_task")
+                conflicts = _inspect_duplicate_active_workers_conn(conn, force=force)
+
+                if any(not c["recoverable"] for c in conflicts):
+                    blocking = [r for c in conflicts for r in c["blocking_reasons"]]
+                    raise ConflictError(
+                        "Cannot complete schema upgrade recovery automatically: "
+                        + " ".join(blocking),
+                        details={
+                            "schema_version": version,
+                            "target_schema_version": SCHEMA_VERSION,
+                            "blocking_reasons": blocking,
+                            "conflicts": conflicts,
+                        },
+                    )
+
+                if version == SCHEMA_VERSION and had_active_index and not conflicts:
+                    conn.execute("COMMIT")
+                    already_current = True
+                else:
+                    already_current = False
+                    helper._run_schema_migrations(
+                        conn, version=version, has_existing_tables=has_existing_tables
+                    )
+
+                    now = utc_now_iso()
+                    has_questions = helper._table_exists(conn, "questions")
+                    for conflict in conflicts:
+                        for w in conflict["workers"]:
+                            if w["planned_action"] == "keep":
+                                kept_workers.append(w)
+                                continue
+                            if w["planned_action"] != "retire":
+                                continue
+                            conn.execute(
+                                "UPDATE workers SET status = 'exited', "
+                                "ended_at = COALESCE(ended_at, ?), "
+                                "termination_reason = COALESCE(termination_reason, 'legacy_upgrade_retired') "
+                                "WHERE worker_id = ? AND status IN ('starting', 'running', 'stalled')",
+                                (now, w["worker_id"]),
+                            )
+                            disp_row = conn.execute(
+                                "SELECT dispatch_id, task_id, status FROM dispatches WHERE dispatch_id = ?",
+                                (w["dispatch_id"],),
+                            ).fetchone()
+                            if (
+                                disp_row is not None
+                                and disp_row["status"] not in TERMINAL_DISPATCH_STATUSES
+                            ):
+                                conn.execute(
+                                    "UPDATE dispatches SET status = 'failed', "
+                                    "ended_at = COALESCE(ended_at, ?), "
+                                    "last_failure = COALESCE(last_failure, ?) "
+                                    "WHERE dispatch_id = ?",
+                                    (
+                                        now,
+                                        f"Retired conflicting legacy worker {w['worker_id']} during schema upgrade ({w['liveness_reason']})",
+                                        w["dispatch_id"],
+                                    ),
+                                )
+                                if has_questions:
+                                    conn.execute(
+                                        "UPDATE questions SET status = 'closed', "
+                                        "closed_at = COALESCE(closed_at, ?) "
+                                        "WHERE dispatch_id = ? AND status = 'pending'",
+                                        (now, w["dispatch_id"]),
+                                    )
+                                conn.execute(
+                                    "UPDATE tasks SET status = 'failed', updated_at = ? "
+                                    "WHERE task_id = ? AND current_dispatch_id = ? "
+                                    "AND status IN ('dispatched', 'running')",
+                                    (now, w["task_id"], w["dispatch_id"]),
+                                )
+                            retired_workers.append(w)
+
+                    remaining_conflicts = _inspect_duplicate_active_workers_conn(
+                        conn, force=force
+                    )
+                    if remaining_conflicts:
+                        raise _build_upgrade_conflict_error(
+                            resolved_dir, version, remaining_conflicts
+                        )
+
+                    for stmt in _SCHEMA_STATEMENTS:
+                        conn.execute(stmt)
+
+                    fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if fk_issues:
+                        raise MaoError(
+                            f"Foreign key violation after schema migration ({len(fk_issues)} row(s))"
+                        )
+                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+        _harden_db_files(db_path)
+        return {
+            "state_dir": str(resolved_dir),
+            "db_path": str(db_path),
+            "dry_run": False,
+            "previous_schema_version": version,
+            "schema_version": SCHEMA_VERSION,
+            "target_schema_version": SCHEMA_VERSION,
+            "upgraded": not already_current,
+            "already_current": already_current,
+            "conflicts_resolved": len(conflicts),
+            "retired_workers": retired_workers,
+            "kept_workers": kept_workers,
+        }
+
     def _init_schema(self) -> None:
         # Fast path: avoid acquiring a SQLite write lock (BEGIN IMMEDIATE + DDL) on every
         # CLI invocation once the database is already at SCHEMA_VERSION in WAL mode.
@@ -733,6 +1292,12 @@ class MaoStore:
                     if jmode == "wal":
                         _harden_db_files(self.db_path)
                         return
+                elif _table_exists_conn(check_conn, "workers"):
+                    conflicts = _inspect_duplicate_active_workers_conn(check_conn)
+                    if conflicts:
+                        raise _build_upgrade_conflict_error(
+                            self.state_dir, version, conflicts
+                        )
             finally:
                 check_conn.close()
 
@@ -748,12 +1313,15 @@ class MaoStore:
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
                 has_existing_tables = self._table_exists(conn, "runs")
-                if has_existing_tables and version < 2:
-                    self._migrate_v0_to_v2(conn)
-                if has_existing_tables and version < 3:
-                    self._migrate_v2_to_v3(conn)
-                if has_existing_tables and version < 4:
-                    self._migrate_v3_to_v4(conn)
+                if self._table_exists(conn, "workers"):
+                    conflicts = _inspect_duplicate_active_workers_conn(conn)
+                    if conflicts:
+                        raise _build_upgrade_conflict_error(
+                            self.state_dir, version, conflicts
+                        )
+                self._run_schema_migrations(
+                    conn, version=version, has_existing_tables=has_existing_tables
+                )
                 for stmt in _SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 if version < SCHEMA_VERSION:

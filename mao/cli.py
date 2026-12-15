@@ -777,7 +777,109 @@ def _build_parser() -> argparse.ArgumentParser:
     p_req_list = req_sub.add_parser("list", parents=[common], help="List recent mutation receipts.")
     p_req_list.add_argument("--limit", type=int, default=50, help="Maximum receipts to list (default: 50).")
 
+    # ---- db ----
+    p_db = sub.add_parser(
+        "db",
+        parents=[common],
+        help="Inspect and recover mao SQLite database schema upgrades.",
+    )
+    db_sub = p_db.add_subparsers(dest="action", required=True)
+
+    p_db_recover = db_sub.add_parser(
+        "recover-upgrade",
+        parents=[common],
+        help=(
+            "Inspect legacy schema upgrade conflicts (duplicate active worker rows), "
+            "verify process liveness, retire dead/superseded rows, and complete upgrade."
+        ),
+    )
+    p_db_recover.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Inspect conflicting rows and planned actions without modifying the database.",
+    )
+    p_db_recover.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow retiring superseded/older unverifiable remote worker rows after verifying "
+            "remote exit (live local processes are never retired)."
+        ),
+    )
+
     return parser
+
+
+def _handle_db_command(args: argparse.Namespace, state_dir: Path, *, as_json: bool) -> int:
+    action = getattr(args, "action", None)
+    if action == "recover-upgrade":
+        res = MaoStore.recover_upgrade(
+            state_dir,
+            dry_run=bool(args.dry_run),
+            force=bool(args.force),
+        )
+        if res.get("dry_run"):
+            conflicts = res.get("conflicts") or []
+            lines = [
+                f"Database: {res['db_path']} (schema v{res['schema_version']} -> v{res['target_schema_version']})",
+                f"Conflicting tasks: {res['conflict_task_count']} ({res['conflict_worker_count']} active worker row(s))",
+                f"Recoverable: {'yes' if res['recoverable'] else 'no'}",
+            ]
+            if conflicts:
+                rows: list[list[Any]] = []
+                for c in conflicts:
+                    for w in c["workers"]:
+                        rows.append(
+                            [
+                                c["task_id"],
+                                w["worker_id"],
+                                w["status"],
+                                w["host"],
+                                w["pid"] if w["pid"] is not None else "-",
+                                w["liveness"],
+                                w["planned_action"],
+                            ]
+                        )
+                lines.append(
+                    _format_table(
+                        ["TASK_ID", "WORKER_ID", "STATUS", "HOST", "PID", "LIVENESS", "ACTION"],
+                        rows,
+                    )
+                )
+            if res.get("blocking_reasons"):
+                for reason in res["blocking_reasons"]:
+                    lines.append(f"Blocked: {reason}")
+            _print_output(res, as_json=as_json, human_text="\n".join(lines))
+            return 0
+
+        if res.get("already_current"):
+            human = (
+                f"Database {res['db_path']} is already at schema v{res['schema_version']} "
+                "with no upgrade conflicts."
+            )
+        else:
+            retired = res.get("retired_workers") or []
+            kept = res.get("kept_workers") or []
+            lines = [
+                f"Upgraded database {res['db_path']} (v{res['previous_schema_version']} -> v{res['schema_version']}).",
+                f"Resolved conflicts: {res['conflicts_resolved']} task(s) | Retired: {len(retired)} | Kept: {len(kept)}",
+            ]
+            for w in retired:
+                lines.append(
+                    f"  retired {w['worker_id']} (task={w['task_id']}, dispatch={w['dispatch_id']}, "
+                    f"liveness={w['liveness']}, reason={w['action_reason']})"
+                )
+            for w in kept:
+                lines.append(
+                    f"  kept    {w['worker_id']} (task={w['task_id']}, dispatch={w['dispatch_id']}, "
+                    f"liveness={w['liveness']})"
+                )
+            human = "\n".join(lines)
+        _print_output(res, as_json=as_json, human_text=human)
+        return 0
+    raise ValidationError(f"Unsupported db action: {action!r}")
 
 
 def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, as_json: bool) -> int:
@@ -1968,6 +2070,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
+        if args.group == "db":
+            return _handle_db_command(args, state_dir, as_json=as_json)
         store = MaoStore(state_dir)
         wm = WorkerManager(store)
         return _handle_command(args, store, wm, as_json=as_json)
