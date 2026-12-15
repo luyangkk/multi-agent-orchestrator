@@ -131,6 +131,68 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
             self.assertEqual(after["failure_count"], 0)
             prev_id = d["dispatch_id"]
 
+    def test_retry_of_enforces_current_head_breaker_and_post_reopen_reset(self) -> None:
+        task_dir, brief = self._brief("retry-head")
+        task = self.store.create_task(
+            self.run["run_id"], "retry-head", str(brief), task_dir=str(task_dir)
+        )
+
+        # d0 superseded before start -> failure_count=0
+        d0 = self.store.create_dispatch(task["task_id"])
+        # d1 supersedes d0 -> fails once (failure_count=1)
+        d1 = self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
+        self.store.claim_dispatch_terminal(
+            d1["dispatch_id"], "failed", last_failure="err 1", increment_failure=True
+        )
+
+        # Retrying superseded d0 (which has failure_count=0) must raise ConflictError
+        with self.assertRaises(ConflictError):
+            self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
+
+        # d2 retries current head d1 -> fails (failure_count=2)
+        d2 = self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
+        self.assertEqual(d2["failure_count"], 1)
+        self.store.claim_dispatch_terminal(
+            d2["dispatch_id"], "failed", last_failure="err 2", increment_failure=True
+        )
+
+        # Retrying superseded d1 while current head is d2 must raise ConflictError
+        with self.assertRaises(ConflictError):
+            self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
+
+        # d3 retries current head d2 -> trips circuit_broken (failure_count=3)
+        d3 = self.store.create_dispatch(task["task_id"], retry_of=d2["dispatch_id"])
+        self.assertEqual(d3["failure_count"], 2)
+        _, d3_after = self.store.claim_dispatch_terminal(
+            d3["dispatch_id"], "unverified", last_failure="err 3", increment_failure=True
+        )
+        self.assertEqual(d3_after["status"], "circuit_broken")
+        self.store.mark_task_failed_if_current(task["task_id"], d3["dispatch_id"])
+
+        # Passing an older non-broken ancestor while current head is circuit_broken MUST raise BlockedError
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(task["task_id"], retry_of=d2["dispatch_id"])
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
+
+        # Reopen clears current_dispatch_id so a fresh series starts at 0
+        self.store.reopen_task(task["task_id"], notes="Fresh retry series")
+        # Retrying the old circuit-broken dispatch still raises BlockedError
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(task["task_id"], retry_of=d3["dispatch_id"])
+        # Retrying any pre-reopen non-broken dispatch raises ConflictError (cannot inherit stale count)
+        with self.assertRaises(ConflictError):
+            self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
+        with self.assertRaises(ConflictError):
+            self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
+
+        # Fresh dispatch without retry_of succeeds at failure_count=0
+        d4 = self.store.create_dispatch(task["task_id"])
+        self.assertIsNone(d4["retry_of"])
+        self.assertEqual(d4["failure_count"], 0)
+
     # ------------------------------------------------------------------
     # 2. Worker abandon, 3-state liveness, and next_action
     # ------------------------------------------------------------------

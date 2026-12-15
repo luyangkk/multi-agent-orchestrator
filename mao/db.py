@@ -1800,6 +1800,15 @@ class MaoStore:
             ).fetchone()
             attempt = int(max_attempt_row["max_attempt"]) + 1
 
+            current_dispatch_id = task_row["current_dispatch_id"]
+            current_disp = None
+            if current_dispatch_id is not None:
+                current_disp = conn.execute(
+                    "SELECT dispatch_id, status, failure_count, last_failure FROM dispatches "
+                    "WHERE dispatch_id = ?",
+                    (current_dispatch_id,),
+                ).fetchone()
+
             resolved_retry_of: str | None
             inherited_failures = 0
             if retry_of is not None:
@@ -1826,32 +1835,58 @@ class MaoStore:
                             "last_failure": retry_row["last_failure"],
                         },
                     )
+                if current_disp is not None and current_disp["status"] == "circuit_broken":
+                    raise BlockedError(
+                        f"Task {task_id!r} is circuit-broken on dispatch {current_disp['dispatch_id']!r} "
+                        f"after {current_disp['failure_count']} consecutive failure(s) "
+                        f"(last error: {current_disp['last_failure'] or 'unknown'}); "
+                        f"reopen the task explicitly before retrying.",
+                        details={
+                            "task_id": task_id,
+                            "dispatch_id": current_disp["dispatch_id"],
+                            "retry_of": retry_clean,
+                            "failure_count": int(current_disp["failure_count"]),
+                            "last_failure": current_disp["last_failure"],
+                        },
+                    )
+                if current_dispatch_id is None:
+                    raise ConflictError(
+                        f"Cannot retry pre-reopen dispatch {retry_clean!r} on task {task_id!r}; "
+                        "omit retry_of to start a fresh series.",
+                        details={
+                            "task_id": task_id,
+                            "retry_of": retry_clean,
+                            "current_dispatch_id": None,
+                        },
+                    )
+                if retry_clean != current_dispatch_id:
+                    raise ConflictError(
+                        f"Cannot retry superseded dispatch {retry_clean!r} on task {task_id!r}; "
+                        f"current dispatch is {current_dispatch_id!r}.",
+                        details={
+                            "task_id": task_id,
+                            "retry_of": retry_clean,
+                            "current_dispatch_id": current_dispatch_id,
+                        },
+                    )
                 resolved_retry_of = retry_clean
                 inherited_failures = int(retry_row["failure_count"])
-            elif task_row["current_dispatch_id"] is not None:
-                prior = conn.execute(
-                    "SELECT dispatch_id, status, failure_count, last_failure FROM dispatches "
-                    "WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if prior is not None:
-                    if prior["status"] == "circuit_broken":
-                        raise BlockedError(
-                            f"Task {task_id!r} is circuit-broken on dispatch {prior['dispatch_id']!r} "
-                            f"after {prior['failure_count']} consecutive failure(s) "
-                            f"(last error: {prior['last_failure'] or 'unknown'}); "
-                            f"reopen the task explicitly before retrying.",
-                            details={
-                                "task_id": task_id,
-                                "dispatch_id": prior["dispatch_id"],
-                                "failure_count": int(prior["failure_count"]),
-                                "last_failure": prior["last_failure"],
-                            },
-                        )
-                    resolved_retry_of = prior["dispatch_id"]
-                    inherited_failures = int(prior["failure_count"])
-                else:
-                    resolved_retry_of = None
+            elif current_disp is not None:
+                if current_disp["status"] == "circuit_broken":
+                    raise BlockedError(
+                        f"Task {task_id!r} is circuit-broken on dispatch {current_disp['dispatch_id']!r} "
+                        f"after {current_disp['failure_count']} consecutive failure(s) "
+                        f"(last error: {current_disp['last_failure'] or 'unknown'}); "
+                        f"reopen the task explicitly before retrying.",
+                        details={
+                            "task_id": task_id,
+                            "dispatch_id": current_disp["dispatch_id"],
+                            "failure_count": int(current_disp["failure_count"]),
+                            "last_failure": current_disp["last_failure"],
+                        },
+                    )
+                resolved_retry_of = current_disp["dispatch_id"]
+                inherited_failures = int(current_disp["failure_count"])
             else:
                 # First dispatch on task OR fresh series after explicit reopen_task().
                 resolved_retry_of = None
