@@ -1,0 +1,7 @@
+include .gitignore README.md LICENSE bin/mao scripts/release-assets.sh
+recursive-include docs *.md
+recursive-include skills *.md *.yaml
+recursive-include probes *.json
+recursive-include profiles *.json
+recursive-include tests *.py
+global-exclude __pycache__ *.py[cod]

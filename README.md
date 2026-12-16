@@ -20,7 +20,7 @@ mao --version --json
 /path/to/multi-agent-orchestrator/bin/mao --version --json
 ```
 
-The `capabilities` array must include `one-v1`. If it does not, **stop** and use a matching source checkout/entry point that provides `one-v1`; do not auto-upgrade or install. `--version --json` does not open the state database.
+The `capabilities` array must include `one-v1`. If `mao` is missing, use a source `bin/mao` where available or the approval-gated bootstrap below. If an existing `mao` or source entry point responds but lacks `one-v1`, **stop** and use a matching source checkout/entry point that provides it; do not auto-upgrade or replace it. `--version --json` does not open the state database.
 
 ## One real dispatch, then independent finish
 
@@ -44,7 +44,7 @@ mao dispatch finish <dispatch_id> --notes "Read <result_file>; independently che
 
 ## Install or run from source
 
-**Current source path:** on macOS or Ubuntu with Python 3.9+, no installation is required. Run `./bin/mao` from the checkout, invoke its absolute path from anywhere, or use `python3 -m mao` from the checkout:
+**Run from source now — no package install required:** on macOS or Ubuntu with Python 3.9+, run `./bin/mao` from the checkout, invoke its absolute path from anywhere, or use `python3 -m mao` from the checkout:
 
 ```bash
 /path/to/multi-agent-orchestrator/bin/mao --version
@@ -59,16 +59,26 @@ python -m pip install -e .
 mao --version
 ```
 
-**Long-term package install — available only after publication; `mao-orchestrator` is not yet on PyPI:**
+**PyPI package — 0.1.1 pending first release:** `mao-orchestrator` 0.1.1 is not yet published. These package commands show the post-0.1.1 install form and will work only after publication; until then, use the source `bin/mao` path or virtual-environment setup above.
+
+After 0.1.1 is published:
 
 ```bash
-# Only after the first PyPI release:
 uv tool install mao-orchestrator
-# Or, after publication:
+# Or:
 pipx install mao-orchestrator
 ```
 
-The installed console command remains `mao`. Until publication, use the source `bin/mao` path or the virtual-environment setup above.
+Either installer provides the `mao` console command. To pin this release, use `mao-orchestrator==0.1.1`.
+
+**Coordinator skill — v0.1.1 pending publication:** with Node.js >=22.20, after the `v0.1.1` tag is available:
+
+```bash
+npx skills add luyangkk/multi-agent-orchestrator@v0.1.1 --skill dispatch-local-agents
+# Add -g for a global install; omit it for a project-local install.
+```
+
+`npx` installs only the skill, not the `mao` CLI. On first use, the agent checks `mao --version --json` for `one-v1`. If the CLI is missing, it must ask for explicit approval and then install the matching CLI version, for example `uv tool install mao-orchestrator==0.1.1`; it must never install silently. An existing CLI without `one-v1` should not be auto-upgraded; use a matching source entry point or a separately approved upgrade.
 
 ## Core Features
 

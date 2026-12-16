@@ -22,7 +22,7 @@ Use `mao` when it is installed, otherwise invoke the matching checkout's `/path/
 mao --version --json
 ```
 
-Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `one-v1` is missing, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, install, or fetch another version.
+Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.1.1, use `uv tool install mao-orchestrator==0.1.1` after its PyPI publication, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
 
 ### Run the offline demo
 
@@ -63,7 +63,7 @@ Never run `finish` from the dispatched worker or when `MAO_DISPATCH_ID`, `MAO_LA
 
 Inspect `status` and `next_command` even on exit 0. Without `--wait`, after a timeout, or when the response is unclear, follow `next_command` to `mao worker status` / `mao worker read` and inspect `result_file` and the logs. `timed_out`, `unverified`, or no receipt means not successful; do not run `finish` until all prerequisites are genuinely met. Preserve the same dispatch/request identity when replaying, then use the stall, receipt, and retry procedures below for root-cause recovery rather than launching duplicate workers blindly.
 
-For a project-ready version of these rules, see [`docs/agents-snippet.md`](../../docs/agents-snippet.md).
+For a project-ready version of these rules, see [`docs/agents-snippet.md`](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/agents-snippet.md).
 
 ## Prepare the task brief
 
@@ -118,7 +118,7 @@ The coordinator makes these routing decisions.
 
 ### Register the site and plan offline
 
-1. Prepare a credential-free site file using the [registry format](../../docs/general-routing.md#batch-3-注册表与离线选择).
+1. Prepare a credential-free site file using the [registry format](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/general-routing.md#batch-3-注册表与离线选择).
    Give each versioned capability profile its dimensions and sourced priors.
    Bind each unit to that profile, one shared pool and one runtime node.
    Reuse the principal ID across accounts and machines. Importing identical
@@ -498,7 +498,7 @@ If no replacement qualifies, wait or split off independently verifiable work.
 - Checks get a minimal environment, private temporary home, empty stdin,
   bounded combined output and a process-group timeout. They can still run
   arbitrary code with the invoking user's permissions. See the
-  [contract specification and trust boundary](../../docs/general-routing.md#batch-2-独立验收契约).
+  [contract specification and trust boundary](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/general-routing.md#batch-2-独立验收契约).
 
 ## mao v9 semantics (2026-12-15 routing Batch 3)
 
