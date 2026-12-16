@@ -153,9 +153,31 @@ def snapshot(store: MaoStore, wave_id: str, preflights: dict, inputs: dict) -> d
             }
             for row in conn.execute(store._POOL_QUERY)
         }
+        stale_rows = conn.execute(
+            "SELECT unit_id, effort, dimension, suite_version, stale_reason, stale_since "
+            "FROM probe_baselines WHERE stale = 1 "
+            "ORDER BY unit_id, effort, dimension, suite_version"
+        ).fetchall()
     index = validate_site(site)
     evidence = inputs.get("evidence", {})
     validate_evidence(index, evidence)
+    stale_evidence: dict[str, dict[str, dict[str, object]]] = {}
+    for srow in stale_rows:
+        uid = srow["unit_id"]
+        eff = srow["effort"]
+        if uid not in index["unit"]:
+            continue
+        if eff not in index["unit"][uid].get("effort_tiers", ["default"]):
+            continue
+        dim = srow["dimension"]
+        dim_map = stale_evidence.setdefault(uid, {}).setdefault(eff, {})
+        if dim not in dim_map:
+            dim_map[dim] = {
+                "stale": True,
+                "reason": srow["stale_reason"] or "probe_drift",
+                "stale_since": srow["stale_since"],
+                "suite_version": srow["suite_version"],
+            }
     reports = {}
     for key, node in index["node"].items():
         host = preflights.get(node["host"], {})
@@ -167,5 +189,5 @@ def snapshot(store: MaoStore, wave_id: str, preflights: dict, inputs: dict) -> d
     return {
         "site": site, "wave_id": wave_id, "as_of": as_of, "usage": usage, "reports": reports,
         "measurements": measurements, "effective_nodes": effective_nodes(index, reports, measurements),
-        "evidence": evidence,
+        "evidence": evidence, "stale_evidence": stale_evidence,
     }

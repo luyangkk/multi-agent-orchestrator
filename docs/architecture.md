@@ -199,17 +199,19 @@ In `--json` mode, CLI usage errors (`argparse`) also emit structured JSON on std
 
 ### 4.1 SQLite Configuration & Migrations
 
-State is stored in a single SQLite database at `<state_dir>/state.db` (schema version `PRAGMA user_version = 4`) with:
+State is stored in a single SQLite database at `<state_dir>/state.db` (schema version `PRAGMA user_version = 11`) with:
 - `PRAGMA journal_mode = WAL;` — concurrent reader/writer safety across CLI invocations and detached worker supervisors.
 - `PRAGMA synchronous = NORMAL;` and `PRAGMA temp_store = MEMORY;` — safe WAL durability without excessive fsync overhead.
 - `PRAGMA foreign_keys = ON;` — referential integrity across all tables.
 - `PRAGMA busy_timeout = 5000;` — 5-second lock wait to prevent transient `SQLITE_BUSY` failures during concurrent supervisor updates and `mao check` polls.
-- **Transactional migrations**: Legacy v0, v2, and v3 databases upgrade automatically to v4 inside `BEGIN IMMEDIATE` transactions (verified via `PRAGMA foreign_key_check`) while preserving all existing rows.
+- **Transactional migrations**: Normal legacy v0–v10 databases upgrade automatically to v11 inside `BEGIN IMMEDIATE` transactions (verified via table/column/constraint completeness, safety index definition validation, and `PRAGMA foreign_key_check`) while preserving existing rows. One exception: when duplicate active worker rows exist (possible in databases predating the active-worker unique index), migration is rejected before the index can be built. Inspect with `mao db recover-upgrade --dry-run`, then run `mao db recover-upgrade` to verify liveness and retire dead/superseded rows before upgrading; `--force` only allows retiring eligible older unverifiable remote rows after exit verification, and live local processes are never retired. Read-only previews (e.g. `mao probe plan` without `--reserve`) open existing state with SQLite `mode=ro` + `PRAGMA query_only = ON` without creating or migrating `state.db`.
 - **Filesystem & symlink hardening**: On POSIX, `state_dir` and `<state_dir>/specs/` are created/tightened to `0o700` (group/world-writable directories owned by another UID are rejected with `SafetyError`), while `state.db`/`-wal`/`-shm`, transient spec JSON files (`O_CREAT|O_EXCL|O_NOFOLLOW`), worker logs (`O_NOFOLLOW`), and CLI-written receipts (`O_NOFOLLOW`) are restricted to `0o600`. Spec, log, and receipt opens verify `S_ISREG` and refuse symlinks (`ELOOP`) rather than following targets outside the task/state directory. Existing `task_dir` permissions are left untouched.
 
 ### 4.2 Tables & Constraints
 
-All 10 tables in `<state_dir>/state.db` enforce the exact enums defined in `mao/models.py`:
+`<state_dir>/state.db` (v11) contains 29 application tables enforcing the exact enums in `mao/models.py`: 10 core orchestration tables (below) plus 19 additive v7–v11 routing, contract, evidence, probe, and worktree tables (`failure_ledger`, `quota_pools`, `pool_reservations`, `pool_policies`, `contracts`, `contract_evidence`, `capability_profiles`, `runtime_nodes`, `routing_units`, `routing_site`, `dispatch_evidence`, `shadow_comparisons`, `probe_suites`, `probe_runs`, `probe_results`, `probe_baselines`, `probe_drift_events`, `worktrees`, `worktree_claims` — see [docs/general-routing.md](general-routing.md) for their detailed semantics).
+
+Core orchestration tables (10):
 
 | Table | Primary Key & Foreign Keys | Core Columns & Constraints |
 | :--- | :--- | :--- |

@@ -153,6 +153,34 @@ The coordinator makes these routing decisions.
    Reserve optional shadow work separately with spare capacity. Never wait
    for it or count it as a signature. Enforce the returned isolation deadlines.
 
+### Sync a decision card before every dispatch
+
+Before every local-agent dispatch (`mao worker start`, including retries),
+present or send the user a compact decision card through the active
+user-facing channel, and record it with the task's launch notes. The card must
+cover:
+
+- **Needs**: task category/family, risk and sensitivity, and how the delivery
+  will be verified (contract, checks, independent review).
+- **Choice**: execution device/host × agent adapter × model/effort × role(s) ×
+  permission mode and tool grants.
+- **SKIP**: key reasons alternatives were rejected, including any `frozen`
+  status or required override.
+- **Quota**: pool, units, wave, current usage/cap, and reserve floor or
+  remaining capacity.
+- **Waivers**: `none`, or each gate/statistical override/review-debt exception
+  with its approver, reason and expiry.
+- **Fallback**: failure handling (stop, retry, re-review or rollback) and any
+  isolation deadline.
+
+Routine low-risk dispatches may proceed after the card is synced; do not wait
+for a reply. Explicit user approval **before launch** is required for large or
+above-budget scarce-quota use, high-risk work, named gate waivers or
+statistical overrides, and any skip-permissions or widened permission grant.
+Where a `mao gate` applies, create and resolve it first; otherwise record the
+per-case approver, reason and expiry with the plan evidence. The card itself
+is a sync, not an approval.
+
 ### Preflight and shared pools
 
 Run L0 on the execution node. Check `cached_at`, `from_cache`, binary path,
@@ -448,3 +476,103 @@ If no replacement qualifies, wait or split off independently verifiable work.
   Recording is purely observational (zero dispatch, pool, or plan side effects).
   Evidence and shadow write commands are coordinator-only (worker env markers
   fail closed with `SafetyError`).
+
+## mao v11 semantics (2026-12-15 routing Batch 5)
+
+- v11 additively adds 7 tables (`probe_suites`, `probe_runs`, `probe_results`,
+  `probe_baselines`, `probe_drift_events`, `worktrees`, `worktree_claims`) and
+  8 indexes (including partial unique `idx_worktree_claims_one_active`,
+  `idx_worktrees_active_path`, and unique `idx_probe_results_dispatch`). Existing
+  v6–v10 rows are preserved untouched; both `MaoStore` and
+  `mao db recover-upgrade` validate table/column/constraint completeness, exact
+  safety index definitions (table, ordered columns, uniqueness, partial
+  predicate), and foreign keys before bumping `user_version` to 11. `worker start`
+  omits unused `worktree_id` from request payload hashing so v10 `--request-id`
+  receipts continue to replay. Upgrade all clients sharing the DB.
+- **Cheap-pool drift probes (`mao probe`)**:
+  - `mao probe suite` verifies the canonical SHA-256 of the packaged v1 suite
+    (`mao/data/probe-suite-v1.json`, mirrored at `probes/probe-suite-v1.json`) or
+    a sealed `--suite-file` offline; tamper, hash mismatch, duplicate JSON key,
+    or secret text in suite values fails closed (`SafetyError`, exit 7; CLI usage
+    errors exit 2). Persisted `probe_suites.content_json` is rehashed and
+    validated on every use and baseline reset.
+  - `mao probe plan --unit <id>` opens existing state strictly read-only without
+    creating or migrating `state.db` (failing clearly if uninitialized or
+    requiring upgrade). `--as-of` is restricted to read-only previews; writes
+    (`--reserve`, `probe record`) always use trusted wall-clock time inside the
+    transaction (keeping `--verdict-at` separate for historical verdict time).
+    Only `scarcity=low` pools are eligible by default; `medium`/`high` pools
+    retain blind-test budget zero. A read-only preview still returns a payload
+    without valid approval, but with `eligible=false`, `due=false` and
+    `scarce_pool_requires_approval`/`approval_expired` in `reasons`; only
+    `--reserve` and `probe record` raise `BlockedError`. Approval is per-run or
+    per-case, never standing (`--approver`, `--approval-reason`,
+    `--approval-expiry`). The frequency cap defaults to >= 7 days and is enforced
+    by planning/new reservations; `probe record` rechecks scarce-pool approval
+    expiry but does not apply the interval cap. Automatic case slicing first
+    filters to unit-supported dimensions and optional `--dimension`, then takes
+    the first `max_cases` cases in suite order. Opt-in
+    `--reserve --plan-id <id>` uses `reserve_pool(..., adjudication=False)` to
+    protect the adjudication reserve
+    floor, requires a fresh or exact still-reserved probe run replay (never
+    reusing released or unrelated `plan_id`s), and never dispatches.
+  - `mao probe record` (coordinator-only) requires a distinct `dispatch_id` per
+    case, validates supported unit dimensions and real receipts for
+    `--verdict-source receipt`, enforces stored `probe_runs` unit/effort/pool/
+    suite hash/case membership whenever a run exists, uses the shared Phase A
+    60-day window-aware verdict resolver, and owns the exclusive `mode="probe"`
+    attribution path in `dispatch_evidence` (late `mao evidence verdict` calls on
+    probe dispatches reconcile through the same path). Retries and operational
+    failures (`INFRA`/`QUOTA`/`TRUNCATION`) are excluded from quality, and repeat
+    `(unit, effort, suite_version, case_id)` executions are audited with
+    `is_duplicate_case=1` without inflating quality sample `n`.
+  - Complete probe sets establish per-`(unit, effort, dimension, suite_version)`
+    baselines (`min_drift_n` default `3`, configurable minimum `2`). Only sets
+    meeting `min_drift_n` persist eval sequence, completion order and anchors;
+    a complete set with `n < min_drift_n` returns `insufficient_n` without
+    updating `evaluated_runs_json`, `eval_seq`, or anchors. Degraded qualifying
+    sets freeze evidence as `stale` without lowering the baseline.
+    Excluded/unverified attempts do not form complete sets; evaluated-run
+    replays, delayed older sets, and pre-reset runs cannot lift a freeze.
+    `mao registry snapshot` exposes `stale_evidence`; `mao plan` hard-skips
+    stale candidates (`evidence_stale`, not bypassable by `named`). Clear via a
+    later qualifying non-degraded complete set or explicit
+    `mao probe reset-baseline --reason "..."` (audited in
+    `probe_drift_events`).
+- **Opt-in local Git worktree isolation (`mao worktree`, `worker start --worktree`)**:
+  - Local non-bare Git repos only. Remote hosts and recognized remote URLs
+    (`scheme://` or `user@host:path`) are rejected without echoing the raw
+    value; currently a userless scp-like `host:path` falls through to local
+    path validation and a missing-path `repo_not_found` error can echo the
+    input, so never put credentials in `--repo`. Uses argv-only `git` (no
+    shell, timeout, minimal credential-free env; note repo-local Git hooks can
+    still run) and rejects `..` traversal, symlinks, non-empty targets,
+    overlapping/nested worktree roots, paths inside the source repo / `.git` /
+    state dir, and already-checked-out branches. Claim and launch revalidate
+    no-follow path, Git registration, common directory, and branch. Remove
+    revalidates path/registration/common dir but calls
+    `require_branch_match=False`: a mismatch with the registered expected
+    branch does not itself block removal (HEAD/registration disagreement still
+    fails), while dirty, retained, and active/stale-claim gates remain. Worker
+    launch pins `cwd` via an `O_DIRECTORY|O_NOFOLLOW` file descriptor
+    (`os.fchdir`) across launch.
+  - Enforces single-writer exclusivity atomically via `BEGIN IMMEDIATE` and
+    `idx_worktree_claims_one_active`. Same-owner claims are idempotent; competing
+    and stale claims reject (no silent stealing). Every bound release (matching
+    owner or `--stale`, including after `mark-stale`) enforces bound worker
+    liveness and exit confirmation, keeping live or unverifiable writers fenced.
+  - Opt-in `mao worker start --worktree <id>` (local-only, mutually exclusive
+    with a non-empty `--workdir`) atomically binds the single-writer claim with
+    dispatch+worker registration; confirmed no-child `spawn_failed` (parent or
+    supervisor) releases the claim in the same transaction, confirmed-exited
+    `worker release` releases it, and `abandon` or uncertain exits
+    (`supervisor_crashed`/`startup_timeout`/unverifiable release) mark it `stale`.
+  - `mao worktree create` and `remove` persist intent states (`creating`,
+    `removing`) before touching Git (blocking concurrent claims, launches, and
+    retains during removal). `remove <id> --confirm` refuses active/stale claims,
+    retained worktrees (`worktree retain`), and modified/untracked/ignored files
+    (`--ignored`), never passes `--force`, checks actual Git refs for
+    `branch_retained`, and exposes `reconcile_needed` + `mao worktree reconcile <id>`
+    to recover partial Git/SQLite operations without destroying dirty checkouts.
+    `mao contract create --root <worktree_path>` and `contract recheck` work
+    natively on worktrees (ignoring the worktree `.git` file).

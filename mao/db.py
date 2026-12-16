@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import heapq
@@ -12,8 +12,10 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
+import shutil
 import sqlite3
 import stat
+from tempfile import TemporaryDirectory
 import threading
 from typing import Any, Callable, Iterator
 
@@ -216,7 +218,8 @@ _WORKERS_TABLE_SQL = """
         created_at TEXT,
         termination_pending INTEGER NOT NULL DEFAULT 0 CHECK(termination_pending IN (0, 1)),
         exit_confirmed_at TEXT,
-        process_start_token TEXT
+        process_start_token TEXT,
+        worktree_claim_id INTEGER REFERENCES worktree_claims(claim_id)
     )
 """
 
@@ -250,6 +253,25 @@ _MUTATION_RECEIPTS_TABLE_SQL = """
         response_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+    )
+"""
+
+_WORKTREES_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS worktrees (
+        worktree_id TEXT PRIMARY KEY,
+        repo_root TEXT NOT NULL,
+        git_common_dir TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        base_ref TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        host TEXT NOT NULL DEFAULT 'local' CHECK(host = 'local'),
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('creating','active','stale','removing','removed','reconcile_needed')),
+        retained INTEGER NOT NULL DEFAULT 0 CHECK(retained IN (0, 1)),
+        retain_reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        removed_at TEXT
     )
 """
 
@@ -347,7 +369,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     _QUESTIONS_TABLE_SQL,
     _MUTATION_RECEIPTS_TABLE_SQL,
-    # v7 through v10 are additive. Both upgrade paths validate these statements
+    # v7 through v11 are additive. Both upgrade paths validate these statements
     # against the required objects below before stamping user_version.
     """
     CREATE TABLE IF NOT EXISTS failure_ledger (
@@ -451,6 +473,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         verdict_at TEXT,
         notes TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
+        legacy_probe_label INTEGER NOT NULL DEFAULT 0 CHECK(legacy_probe_label IN (0, 1)),
         UNIQUE(dispatch_id, dimension)
     )
     """,
@@ -479,6 +502,132 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         outcome_at TEXT
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS probe_suites (
+        suite_version TEXT PRIMARY KEY,
+        suite_sha256 TEXT NOT NULL CHECK(length(suite_sha256) = 64),
+        content_json TEXT NOT NULL,
+        sealed_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS probe_runs (
+        probe_run_id TEXT PRIMARY KEY,
+        unit_id TEXT NOT NULL,
+        effort TEXT NOT NULL DEFAULT 'default',
+        suite_version TEXT NOT NULL REFERENCES probe_suites(suite_version),
+        suite_sha256 TEXT NOT NULL CHECK(length(suite_sha256) = 64),
+        pool_id TEXT NOT NULL,
+        pool_scarcity TEXT NOT NULL CHECK(pool_scarcity IN ('low','medium','high')),
+        plan_id TEXT,
+        wave_id TEXT,
+        reserved INTEGER NOT NULL DEFAULT 0 CHECK(reserved IN (0, 1)),
+        planned_cases_json TEXT NOT NULL,
+        approval_scope TEXT CHECK(approval_scope IS NULL OR approval_scope IN ('per_run','per_case')),
+        approver TEXT,
+        approval_reason TEXT,
+        approval_expiry TEXT,
+        created_at TEXT NOT NULL,
+        started_after_drift_event_id INTEGER
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS probe_results (
+        probe_result_id INTEGER PRIMARY KEY,
+        probe_run_id TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL REFERENCES dispatches(dispatch_id),
+        attribution_id INTEGER REFERENCES dispatch_evidence(attribution_id),
+        unit_id TEXT NOT NULL,
+        effort TEXT NOT NULL DEFAULT 'default',
+        suite_version TEXT NOT NULL REFERENCES probe_suites(suite_version),
+        suite_sha256 TEXT NOT NULL CHECK(length(suite_sha256) = 64),
+        case_id TEXT NOT NULL,
+        dimension TEXT NOT NULL CHECK(dimension IN ('coupled_implementation','mechanical_execution','adversarial_review','adjudication','verifiable_research','long_context_multimodal','defect_recall','clean_pass')),
+        task_family TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('author','lead_reviewer','adjudicator','executor','research')),
+        verdict TEXT NOT NULL CHECK(verdict IN ('verified','refuted','unverified')),
+        quality_outcome TEXT CHECK(quality_outcome IS NULL OR quality_outcome IN ('verified','refuted')),
+        exclusion_reason TEXT,
+        is_duplicate_case INTEGER NOT NULL DEFAULT 0 CHECK(is_duplicate_case IN (0, 1)),
+        approval_scope TEXT CHECK(approval_scope IS NULL OR approval_scope IN ('per_run','per_case')),
+        approver TEXT,
+        approval_reason TEXT,
+        approval_expiry TEXT,
+        evaluated_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        drift_policy_json TEXT,
+        UNIQUE(dispatch_id, case_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS probe_baselines (
+        unit_id TEXT NOT NULL,
+        effort TEXT NOT NULL DEFAULT 'default',
+        dimension TEXT NOT NULL CHECK(dimension IN ('coupled_implementation','mechanical_execution','adversarial_review','adjudication','verifiable_research','long_context_multimodal','defect_recall','clean_pass')),
+        suite_version TEXT NOT NULL REFERENCES probe_suites(suite_version),
+        suite_sha256 TEXT NOT NULL CHECK(length(suite_sha256) = 64),
+        baseline_run_id TEXT NOT NULL,
+        baseline_n INTEGER NOT NULL CHECK(baseline_n >= 0),
+        baseline_s INTEGER NOT NULL CHECK(baseline_s >= 0 AND baseline_s <= baseline_n),
+        baseline_pass_rate REAL NOT NULL,
+        baseline_beta_l REAL NOT NULL,
+        baseline_established_at TEXT NOT NULL,
+        latest_run_id TEXT NOT NULL,
+        latest_n INTEGER NOT NULL CHECK(latest_n >= 0),
+        latest_s INTEGER NOT NULL CHECK(latest_s >= 0 AND latest_s <= latest_n),
+        latest_pass_rate REAL NOT NULL,
+        latest_beta_l REAL NOT NULL,
+        latest_evaluated_at TEXT NOT NULL,
+        stale INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0, 1)),
+        stale_reason TEXT,
+        stale_since TEXT,
+        eval_seq INTEGER NOT NULL DEFAULT 1 CHECK(eval_seq >= 1),
+        anchor_result_id INTEGER NOT NULL DEFAULT 0 CHECK(anchor_result_id >= 0),
+        stale_anchor_result_id INTEGER,
+        evaluated_runs_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (unit_id, effort, dimension, suite_version)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS probe_drift_events (
+        event_id INTEGER PRIMARY KEY,
+        unit_id TEXT NOT NULL,
+        effort TEXT NOT NULL DEFAULT 'default',
+        dimension TEXT NOT NULL CHECK(dimension IN ('coupled_implementation','mechanical_execution','adversarial_review','adjudication','verifiable_research','long_context_multimodal','defect_recall','clean_pass')),
+        suite_version TEXT NOT NULL REFERENCES probe_suites(suite_version),
+        event_type TEXT NOT NULL CHECK(event_type IN ('baseline_established','drift_frozen','drift_cleared_by_probe','baseline_reset')),
+        probe_run_id TEXT,
+        actor TEXT NOT NULL DEFAULT 'coordinator',
+        reason TEXT NOT NULL DEFAULT '',
+        details_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    )
+    """,
+    _WORKTREES_TABLE_SQL,
+    """
+    CREATE TABLE IF NOT EXISTS worktree_claims (
+        claim_id INTEGER PRIMARY KEY,
+        worktree_id TEXT NOT NULL REFERENCES worktrees(worktree_id),
+        owner_task_id TEXT REFERENCES tasks(task_id),
+        owner_dispatch_id TEXT REFERENCES dispatches(dispatch_id),
+        owner_principal_id TEXT,
+        owner_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','released','stale')),
+        claimed_at TEXT NOT NULL,
+        released_at TEXT,
+        release_reason TEXT NOT NULL DEFAULT '',
+        CHECK(owner_task_id IS NOT NULL OR owner_dispatch_id IS NOT NULL OR owner_principal_id IS NOT NULL)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_probe_runs_unit ON probe_runs(unit_id, effort, suite_version, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_probe_results_unit_case ON probe_results(unit_id, effort, suite_version, case_id)",
+    "CREATE INDEX IF NOT EXISTS idx_probe_results_run ON probe_results(probe_run_id, unit_id, effort, dimension)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_probe_results_dispatch ON probe_results(dispatch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_probe_drift_events_unit ON probe_drift_events(unit_id, effort, dimension, suite_version, event_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_worktrees_active_path ON worktrees(worktree_path) WHERE status != 'removed'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_worktree_claims_one_active ON worktree_claims(worktree_id) WHERE status = 'active'",
+    "CREATE INDEX IF NOT EXISTS idx_worktree_claims_dispatch ON worktree_claims(owner_dispatch_id)",
     "CREATE INDEX IF NOT EXISTS idx_dispatch_evidence_dispatch ON dispatch_evidence(dispatch_id)",
     "CREATE INDEX IF NOT EXISTS idx_dispatch_evidence_bucket ON dispatch_evidence(unit_id, effort, dimension, task_family, role)",
     "CREATE INDEX IF NOT EXISTS idx_shadow_comparisons_created ON shadow_comparisons(created_at)",
@@ -507,9 +656,134 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 10
+_DB_SCHEMA_VERSION = 11
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    "probe_suites": frozenset({"suite_version", "suite_sha256", "content_json", "sealed_at"}),
+    "probe_runs": frozenset(
+        {
+            "probe_run_id",
+            "unit_id",
+            "effort",
+            "suite_version",
+            "suite_sha256",
+            "pool_id",
+            "pool_scarcity",
+            "plan_id",
+            "wave_id",
+            "reserved",
+            "planned_cases_json",
+            "approval_scope",
+            "approver",
+            "approval_reason",
+            "approval_expiry",
+            "created_at",
+            "started_after_drift_event_id",
+        }
+    ),
+    "probe_results": frozenset(
+        {
+            "probe_result_id",
+            "probe_run_id",
+            "dispatch_id",
+            "attribution_id",
+            "unit_id",
+            "effort",
+            "suite_version",
+            "suite_sha256",
+            "case_id",
+            "dimension",
+            "task_family",
+            "role",
+            "verdict",
+            "quality_outcome",
+            "exclusion_reason",
+            "is_duplicate_case",
+            "approval_scope",
+            "approver",
+            "approval_reason",
+            "approval_expiry",
+            "evaluated_at",
+            "created_at",
+            "drift_policy_json",
+        }
+    ),
+    "probe_baselines": frozenset(
+        {
+            "unit_id",
+            "effort",
+            "dimension",
+            "suite_version",
+            "suite_sha256",
+            "baseline_run_id",
+            "baseline_n",
+            "baseline_s",
+            "baseline_pass_rate",
+            "baseline_beta_l",
+            "baseline_established_at",
+            "latest_run_id",
+            "latest_n",
+            "latest_s",
+            "latest_pass_rate",
+            "latest_beta_l",
+            "latest_evaluated_at",
+            "stale",
+            "stale_reason",
+            "stale_since",
+            "eval_seq",
+            "anchor_result_id",
+            "stale_anchor_result_id",
+            "evaluated_runs_json",
+            "updated_at",
+        }
+    ),
+    "probe_drift_events": frozenset(
+        {
+            "event_id",
+            "unit_id",
+            "effort",
+            "dimension",
+            "suite_version",
+            "event_type",
+            "probe_run_id",
+            "actor",
+            "reason",
+            "details_json",
+            "created_at",
+        }
+    ),
+    "worktrees": frozenset(
+        {
+            "worktree_id",
+            "repo_root",
+            "git_common_dir",
+            "worktree_path",
+            "branch",
+            "base_ref",
+            "base_commit",
+            "host",
+            "status",
+            "retained",
+            "retain_reason",
+            "created_at",
+            "updated_at",
+            "removed_at",
+        }
+    ),
+    "worktree_claims": frozenset(
+        {
+            "claim_id",
+            "worktree_id",
+            "owner_task_id",
+            "owner_dispatch_id",
+            "owner_principal_id",
+            "owner_key",
+            "status",
+            "claimed_at",
+            "released_at",
+            "release_reason",
+        }
+    ),
     "dispatch_evidence": frozenset(
         {
             "attribution_id",
@@ -529,6 +803,7 @@ _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
             "verdict_at",
             "notes",
             "created_at",
+            "legacy_probe_label",
         }
     ),
     "shadow_comparisons": frozenset(
@@ -666,6 +941,7 @@ _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
             "termination_pending",
             "exit_confirmed_at",
             "process_start_token",
+            "worktree_claim_id",
         }
     ),
     "messages": frozenset(
@@ -754,6 +1030,60 @@ _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
+    "probe_suites": (
+        "suite_version TEXT PRIMARY KEY",
+        "CHECK(length(suite_sha256) = 64)",
+    ),
+    "probe_runs": (
+        "probe_run_id TEXT PRIMARY KEY",
+        "REFERENCES probe_suites(suite_version)",
+        "CHECK(length(suite_sha256) = 64)",
+        "CHECK(pool_scarcity IN",
+        "CHECK(reserved IN (0, 1))",
+        "CHECK(approval_scope IS NULL OR approval_scope IN",
+    ),
+    "probe_results": (
+        "REFERENCES dispatches(dispatch_id)",
+        "REFERENCES dispatch_evidence(attribution_id)",
+        "REFERENCES probe_suites(suite_version)",
+        "CHECK(length(suite_sha256) = 64)",
+        "CHECK(dimension IN",
+        "CHECK(role IN",
+        "CHECK(verdict IN",
+        "CHECK(quality_outcome IS NULL OR quality_outcome IN",
+        "CHECK(is_duplicate_case IN (0, 1))",
+        "UNIQUE(dispatch_id, case_id)",
+    ),
+    "probe_baselines": (
+        "REFERENCES probe_suites(suite_version)",
+        "CHECK(length(suite_sha256) = 64)",
+        "CHECK(baseline_n >= 0)",
+        "CHECK(baseline_s >= 0 AND baseline_s <= baseline_n)",
+        "CHECK(latest_n >= 0)",
+        "CHECK(latest_s >= 0 AND latest_s <= latest_n)",
+        "CHECK(stale IN (0, 1))",
+        "PRIMARY KEY (unit_id, effort, dimension, suite_version)",
+    ),
+    "probe_drift_events": (
+        "REFERENCES probe_suites(suite_version)",
+        "CHECK(event_type IN",
+    ),
+    "worktrees": (
+        "worktree_id TEXT PRIMARY KEY",
+        "CHECK(host = 'local')",
+        "CHECK(status IN",
+        "'creating'",
+        "'removing'",
+        "'reconcile_needed'",
+        "CHECK(retained IN (0, 1))",
+    ),
+    "worktree_claims": (
+        "REFERENCES worktrees(worktree_id)",
+        "REFERENCES tasks(task_id)",
+        "REFERENCES dispatches(dispatch_id)",
+        "CHECK(status IN",
+        "CHECK(owner_task_id IS NOT NULL OR owner_dispatch_id IS NOT NULL OR owner_principal_id IS NOT NULL)",
+    ),
     "dispatch_evidence": (
         "REFERENCES dispatches(dispatch_id)",
         "CHECK(role IN",
@@ -810,6 +1140,14 @@ _REQUIRED_TABLE_DDL_TOKENS: dict[str, tuple[str, ...]] = {
 
 _REQUIRED_INDEXES: frozenset[str] = frozenset(
     {
+        "idx_probe_runs_unit",
+        "idx_probe_results_unit_case",
+        "idx_probe_results_run",
+        "idx_probe_results_dispatch",
+        "idx_probe_drift_events_unit",
+        "idx_worktrees_active_path",
+        "idx_worktree_claims_one_active",
+        "idx_worktree_claims_dispatch",
         "idx_dispatch_evidence_dispatch",
         "idx_dispatch_evidence_bucket",
         "idx_shadow_comparisons_created",
@@ -837,6 +1175,121 @@ _REQUIRED_INDEXES: frozenset[str] = frozenset(
         "idx_mutation_receipts_updated",
     }
 )
+
+_REQUIRED_INDEX_SPECS: dict[str, dict[str, Any]] = {
+    "idx_worktrees_active_path": {
+        "table": "worktrees",
+        "columns": ("worktree_path",),
+        "unique": True,
+        "partial": True,
+        "where_normalized": "status!='removed'",
+    },
+    "idx_worktree_claims_one_active": {
+        "table": "worktree_claims",
+        "columns": ("worktree_id",),
+        "unique": True,
+        "partial": True,
+        "where_normalized": "status='active'",
+    },
+    "idx_probe_results_dispatch": {
+        "table": "probe_results",
+        "columns": ("dispatch_id",),
+        "unique": True,
+        "partial": False,
+        "where_normalized": None,
+    },
+    "idx_workers_one_active_per_task": {
+        "table": "workers",
+        "columns": ("task_id",),
+        "unique": True,
+        "partial": True,
+        "where_normalized": "status in('starting','running','stalled')",
+    },
+}
+
+
+def _normalize_index_where(sql: str) -> str | None:
+    """Extract and canonicalize the WHERE predicate from a CREATE INDEX DDL string."""
+    if not sql:
+        return None
+    # Strip single-quoted string literals when searching for the WHERE clause boundary.
+    match = re.search(r"\bWHERE\b", sql, re.I)
+    if match is None:
+        return None
+    raw_where = sql[match.end() :].strip()
+    while raw_where.startswith("(") and raw_where.endswith(")"):
+        # Only strip balanced outer parentheses.
+        depth = 0
+        balanced_outer = True
+        in_str = False
+        for idx, ch in enumerate(raw_where):
+            if ch == "'":
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and idx < len(raw_where) - 1:
+                        balanced_outer = False
+                        break
+        if balanced_outer and depth == 0:
+            raw_where = raw_where[1:-1].strip()
+        else:
+            break
+
+    # Tokenize into single-quoted literals and SQL code chunks so literals keep exact case.
+    parts = re.split(r"('(?:''|[^'])*')", raw_where)
+    out: list[str] = []
+    for idx, chunk in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(chunk)
+        else:
+            norm = chunk.lower().replace("<>", "!=")
+            norm = re.sub(r"\s+", " ", norm)
+            norm = re.sub(r"\s*(!=|=|,|\(|\))\s*", r"\1", norm)
+            out.append(norm)
+    return "".join(out).strip()
+
+
+def _validate_index_definition_conn(
+    conn: sqlite3.Connection,
+    index_name: str,
+    actual_table: str,
+    actual_sql: str,
+    spec: dict[str, Any],
+) -> list[str]:
+    """Verify table, ordered columns, uniqueness, and partial predicate for a safety index."""
+    mismatches: list[str] = []
+    expected_table = spec["table"]
+    if actual_table != expected_table:
+        mismatches.append(f"table:{actual_table}!={expected_table}")
+        return mismatches
+
+    idx_list_rows = conn.execute(f'PRAGMA index_list("{expected_table}")').fetchall()
+    meta_row = next((r for r in idx_list_rows if str(r["name"]) == index_name), None)
+    if meta_row is None:
+        mismatches.append("missing_in_index_list")
+        return mismatches
+
+    actual_unique = bool(meta_row["unique"])
+    if actual_unique != bool(spec["unique"]):
+        mismatches.append(f"unique:{actual_unique}!={bool(spec['unique'])}")
+
+    actual_partial = bool(meta_row["partial"])
+    if actual_partial != bool(spec["partial"]):
+        mismatches.append(f"partial:{actual_partial}!={bool(spec['partial'])}")
+
+    info_rows = conn.execute(f'PRAGMA index_info("{index_name}")').fetchall()
+    actual_cols = tuple(str(r["name"]) for r in sorted(info_rows, key=lambda r: int(r["seqno"])))
+    if actual_cols != tuple(spec["columns"]):
+        mismatches.append(f"columns:{actual_cols}!={tuple(spec['columns'])}")
+
+    actual_where = _normalize_index_where(actual_sql)
+    expected_where = spec["where_normalized"]
+    if actual_where != expected_where:
+        mismatches.append(f"where:{actual_where!r}!={expected_where!r}")
+    return mismatches
 
 
 def _assert_schema_version_synced() -> None:
@@ -1099,20 +1552,34 @@ def _table_columns_conn(conn: sqlite3.Connection, table: str) -> set[str]:
 def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     """Read-only check of the required tables, columns, CHECK constraints, and indexes."""
     master_rows = conn.execute(
-        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
     ).fetchall()
     existing_tables: dict[str, str] = {}
-    existing_indexes: set[str] = set()
+    existing_indexes: dict[str, tuple[str, str]] = {}
     for r in master_rows:
         obj_type = str(r["type"])
         name = str(r["name"])
         if obj_type == "table":
             existing_tables[name] = str(r["sql"]) if r["sql"] is not None else ""
         elif obj_type == "index":
-            existing_indexes.add(name)
+            existing_indexes[name] = (
+                str(r["tbl_name"]) if r["tbl_name"] is not None else "",
+                str(r["sql"]) if r["sql"] is not None else "",
+            )
 
     missing_tables = sorted(t for t in _REQUIRED_TABLE_COLUMNS if t not in existing_tables)
     missing_indexes = sorted(idx for idx in _REQUIRED_INDEXES if idx not in existing_indexes)
+
+    invalid_indexes: dict[str, list[str]] = {}
+    for idx_name, spec in _REQUIRED_INDEX_SPECS.items():
+        if idx_name not in existing_indexes:
+            continue
+        actual_table, actual_sql = existing_indexes[idx_name]
+        mismatches = _validate_index_definition_conn(
+            conn, idx_name, actual_table, actual_sql, spec
+        )
+        if mismatches:
+            invalid_indexes[idx_name] = mismatches
 
     missing_columns: dict[str, list[str]] = {}
     for table, required_cols in _REQUIRED_TABLE_COLUMNS.items():
@@ -1133,13 +1600,18 @@ def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
             missing_constraints[table] = absent
 
     is_complete = not (
-        missing_tables or missing_columns or missing_indexes or missing_constraints
+        missing_tables
+        or missing_columns
+        or missing_indexes
+        or invalid_indexes
+        or missing_constraints
     )
     return {
         "is_complete": is_complete,
         "missing_tables": missing_tables,
         "missing_columns": missing_columns,
         "missing_indexes": missing_indexes,
+        "invalid_indexes": invalid_indexes,
         "missing_constraints": missing_constraints,
     }
 
@@ -1451,9 +1923,104 @@ class MaoStore:
         ensure_private_dir(self.state_dir)
         self.db_path = self.state_dir / "state.db"
         self._tx_local = threading.local()
+        self._readonly = False
         self._init_schema()
 
+    @classmethod
+    def open_readonly(cls, state_dir: str | Path) -> MaoStore:
+        """Open an existing current-version state database strictly read-only (no creation or migration)."""
+        _assert_schema_version_synced()
+        resolved_dir = Path(state_dir)
+        db_path = resolved_dir / "state.db"
+        if not db_path.is_file():
+            raise NotFoundError(
+                f"State database not found: {db_path}; initialize state before running read-only previews",
+                details={
+                    "reason": "state_not_initialized",
+                    "state_dir": str(resolved_dir),
+                    "db_path": str(db_path),
+                },
+            )
+        store = cls.__new__(cls)
+        store.state_dir = resolved_dir
+        store.db_path = db_path
+        store._tx_local = threading.local()
+        store._readonly = True
+        conn = store._open_connection(foreign_keys=True)
+        try:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > SCHEMA_VERSION:
+                raise MaoError(
+                    f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}",
+                    details={"reason": "schema_too_new", "schema_version": version},
+                )
+            gaps = _inspect_schema_gaps_conn(conn)
+            if version < SCHEMA_VERSION or not gaps["is_complete"]:
+                raise MaoError(
+                    f"State database at {db_path} is at schema v{version} (requires v{SCHEMA_VERSION}); "
+                    "upgrade the database before running read-only previews",
+                    details={
+                        "reason": "upgrade_required",
+                        "schema_version": version,
+                        "target_schema_version": SCHEMA_VERSION,
+                        **gaps,
+                    },
+                )
+        finally:
+            conn.close()
+        return store
+
+    def _open_readonly_snapshot(self) -> sqlite3.Connection:
+        """Copy a stable main file and journal, then let SQLite recover the private copy."""
+        main_path = self.db_path.resolve()
+        sources = [main_path.with_name(main_path.name + suffix) for suffix in ("", "-wal", "-journal")]
+
+        def file_versions() -> dict[Path, tuple[int, int, int, int, int]]:
+            versions = {}
+            for path in sources:
+                try:
+                    st = path.stat()
+                except FileNotFoundError:
+                    continue
+                versions[path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            return versions
+
+        # The normal read-only WAL open can create shared memory and journal files.
+        # Capture the main file and valid WAL frames without opening SQLite on the source.
+        for _ in range(5):
+            before = file_versions()
+            if main_path not in before:
+                break
+            with TemporaryDirectory(prefix="mao-preview-") as directory:
+                private_path = Path(directory) / main_path.name
+                try:
+                    for source in before:
+                        shutil.copyfile(source, private_path.with_name(source.name))
+                except FileNotFoundError:
+                    continue
+                if file_versions() != before:
+                    continue  # A writer committed, checkpointed, or replaced a journal during the copy.
+                snapshot = sqlite3.connect(":memory:", isolation_level=None)
+                try:
+                    with closing(sqlite3.connect(private_path, isolation_level=None)) as private:
+                        private.backup(snapshot)
+                except BaseException:
+                    snapshot.close()
+                    raise
+                return snapshot
+        raise ConflictError(
+            "State database changed while capturing a preview snapshot",
+            details={"reason": "preview_snapshot_changed"},
+        )
+
     def _open_connection(self, *, foreign_keys: bool = True) -> sqlite3.Connection:
+        if getattr(self, "_readonly", False):
+            conn = self._open_readonly_snapshot()
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute(f"PRAGMA foreign_keys = {'ON' if foreign_keys else 'OFF'}")
+            return conn
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 5000")
@@ -1630,6 +2197,227 @@ class MaoStore:
                     "AND exit_code IS NOT NULL AND exit_code >= 0 AND exit_code < 128 AND exit_code != 124"
                 )
 
+    def _migrate_v10_to_v11(self, conn: sqlite3.Connection, *, version: int) -> None:
+        """Repair pre-release Batch 5 draft v11 tables/indexes without data loss.
+
+        Pre-fix Batch 5 draft DBs stamped user_version = 11 may have:
+        - probe_baselines missing eval_seq, anchor_result_id, stale_anchor_result_id, evaluated_runs_json
+        - idx_probe_results_dispatch created as a non-unique index on probe_results(dispatch_id)
+        - worktrees CHECK constraint lacking 'creating', 'removing', 'reconcile_needed'
+        """
+        if (
+            self._table_exists(conn, "dispatch_evidence")
+            and "legacy_probe_label" not in self._table_columns(conn, "dispatch_evidence")
+        ):
+            conn.execute(
+                "ALTER TABLE dispatch_evidence ADD COLUMN legacy_probe_label "
+                "INTEGER NOT NULL DEFAULT 0 CHECK(legacy_probe_label IN (0, 1))"
+            )
+            if version == 10:
+                linked_result_guard = (
+                    "AND NOT EXISTS (SELECT 1 FROM probe_results p "
+                    "WHERE p.dispatch_id = dispatch_evidence.dispatch_id)"
+                    if self._table_exists(conn, "probe_results")
+                    else ""
+                )
+                conn.execute(
+                    "UPDATE dispatch_evidence SET legacy_probe_label = 1 "
+                    "WHERE (mode = 'probe' OR substr(acceptance_version, 1, 6) = 'probe-') "
+                    + linked_result_guard
+                )
+
+        for table, column, data_type in (
+            # Historical claims may already have been replaced. Preserve them for explicit release.
+            ("workers", "worktree_claim_id", "INTEGER REFERENCES worktree_claims(claim_id)"),
+            ("probe_runs", "started_after_drift_event_id", "INTEGER"),
+            ("probe_results", "drift_policy_json", "TEXT"),
+        ):
+            if self._table_exists(conn, table) and column not in self._table_columns(conn, table):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {data_type}")
+
+        if self._table_exists(conn, "probe_baselines"):
+            pb_cols = self._table_columns(conn, "probe_baselines")
+            added_cols: set[str] = set()
+            if "eval_seq" not in pb_cols:
+                conn.execute(
+                    "ALTER TABLE probe_baselines ADD COLUMN eval_seq "
+                    "INTEGER NOT NULL DEFAULT 1 CHECK(eval_seq >= 1)"
+                )
+                added_cols.add("eval_seq")
+            if "anchor_result_id" not in pb_cols:
+                conn.execute(
+                    "ALTER TABLE probe_baselines ADD COLUMN anchor_result_id "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(anchor_result_id >= 0)"
+                )
+                added_cols.add("anchor_result_id")
+            if "stale_anchor_result_id" not in pb_cols:
+                conn.execute(
+                    "ALTER TABLE probe_baselines ADD COLUMN stale_anchor_result_id INTEGER"
+                )
+                added_cols.add("stale_anchor_result_id")
+            if "evaluated_runs_json" not in pb_cols:
+                conn.execute(
+                    "ALTER TABLE probe_baselines ADD COLUMN evaluated_runs_json "
+                    "TEXT NOT NULL DEFAULT '[]'"
+                )
+                added_cols.add("evaluated_runs_json")
+
+            if added_cols:
+                has_probe_results = self._table_exists(conn, "probe_results")
+                has_drift_events = self._table_exists(conn, "probe_drift_events")
+                baseline_rows = conn.execute(
+                    "SELECT unit_id, effort, dimension, suite_version, "
+                    "baseline_run_id, latest_run_id, stale "
+                    "FROM probe_baselines"
+                ).fetchall()
+                for brow in baseline_rows:
+                    b_unit = str(brow["unit_id"])
+                    b_effort = str(brow["effort"])
+                    b_dim = str(brow["dimension"])
+                    b_sv = str(brow["suite_version"])
+                    b_base_run = str(brow["baseline_run_id"])
+                    b_latest_run = str(brow["latest_run_id"])
+                    b_stale = bool(brow["stale"])
+
+                    runs: list[str] = []
+                    if b_base_run:
+                        runs.append(b_base_run)
+                    if has_drift_events:
+                        last_reset = conn.execute(
+                            "SELECT MAX(event_id) AS max_id FROM probe_drift_events "
+                            "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
+                            "AND event_type = 'baseline_reset'",
+                            (b_unit, b_effort, b_dim, b_sv),
+                        ).fetchone()
+                        after_event_id = (
+                            int(last_reset["max_id"])
+                            if (last_reset is not None and last_reset["max_id"] is not None)
+                            else 0
+                        )
+                        ev_rows = conn.execute(
+                            "SELECT probe_run_id FROM probe_drift_events "
+                            "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
+                            "AND event_id > ? AND probe_run_id IS NOT NULL "
+                            "AND event_type IN ('baseline_established', 'drift_frozen', 'drift_cleared_by_probe') "
+                            "ORDER BY event_id ASC",
+                            (b_unit, b_effort, b_dim, b_sv, after_event_id),
+                        ).fetchall()
+                        for er in ev_rows:
+                            rid = str(er["probe_run_id"])
+                            if rid and rid not in runs:
+                                runs.append(rid)
+                    if b_latest_run and b_latest_run not in runs:
+                        runs.append(b_latest_run)
+
+                    eval_seq = max(1, len(runs))
+                    anchor_result_id = 0
+                    stale_anchor_result_id: int | None = None
+                    if has_probe_results:
+                        if runs:
+                            placeholders = ",".join("?" for _ in runs)
+                            max_res = conn.execute(
+                                f"SELECT MAX(probe_result_id) AS max_id FROM probe_results "
+                                f"WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
+                                f"AND probe_run_id IN ({placeholders})",
+                                (b_unit, b_effort, b_dim, b_sv, *runs),
+                            ).fetchone()
+                            if max_res is not None and max_res["max_id"] is not None:
+                                anchor_result_id = int(max_res["max_id"])
+                        if b_stale:
+                            stale_res = conn.execute(
+                                "SELECT MAX(probe_result_id) AS max_id FROM probe_results "
+                                "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
+                                "AND probe_run_id = ?",
+                                (b_unit, b_effort, b_dim, b_sv, b_latest_run),
+                            ).fetchone()
+                            if stale_res is not None and stale_res["max_id"] is not None:
+                                stale_anchor_result_id = int(stale_res["max_id"])
+                            else:
+                                stale_anchor_result_id = anchor_result_id
+
+                    evaluated_runs_json = json.dumps(runs, sort_keys=True, separators=(",", ":"))
+                    set_clauses: list[str] = []
+                    params: list[Any] = []
+                    if "eval_seq" in added_cols:
+                        set_clauses.append("eval_seq = ?")
+                        params.append(eval_seq)
+                    if "anchor_result_id" in added_cols:
+                        set_clauses.append("anchor_result_id = ?")
+                        params.append(anchor_result_id)
+                    if "stale_anchor_result_id" in added_cols:
+                        set_clauses.append("stale_anchor_result_id = ?")
+                        params.append(stale_anchor_result_id)
+                    if "evaluated_runs_json" in added_cols:
+                        set_clauses.append("evaluated_runs_json = ?")
+                        params.append(evaluated_runs_json)
+                    if set_clauses:
+                        params.extend([b_unit, b_effort, b_dim, b_sv])
+                        conn.execute(
+                            f"UPDATE probe_baselines SET {', '.join(set_clauses)} "
+                            "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ?",
+                            tuple(params),
+                        )
+
+        if self._table_exists(conn, "probe_results"):
+            idx_row = conn.execute(
+                "SELECT tbl_name, sql FROM sqlite_master "
+                "WHERE type = 'index' AND name = 'idx_probe_results_dispatch'"
+            ).fetchone()
+            if idx_row is not None:
+                mismatches = _validate_index_definition_conn(
+                    conn,
+                    "idx_probe_results_dispatch",
+                    str(idx_row["tbl_name"] or ""),
+                    str(idx_row["sql"] or ""),
+                    _REQUIRED_INDEX_SPECS["idx_probe_results_dispatch"],
+                )
+                # Only repair the exact pre-release Batch 5 draft shape (non-unique index on probe_results(dispatch_id)).
+                # Any wrong-table/wrong-column/partial mismatch stays untouched so post-migration validation fails closed.
+                if mismatches == ["unique:False!=True"]:
+                    dup_rows = conn.execute(
+                        "SELECT dispatch_id, COUNT(*) AS cnt FROM probe_results "
+                        "GROUP BY dispatch_id HAVING COUNT(*) > 1 "
+                        "ORDER BY dispatch_id ASC"
+                    ).fetchall()
+                    if dup_rows:
+                        dups = [
+                            {"dispatch_id": str(r["dispatch_id"]), "count": int(r["cnt"])}
+                            for r in dup_rows
+                        ]
+                        raise ConflictError(
+                            f"Cannot rebuild idx_probe_results_dispatch as UNIQUE: found {len(dups)} "
+                            "dispatch_id(s) with multiple probe_results rows",
+                            details={
+                                "reason": "duplicate_probe_result_dispatch_ids",
+                                "duplicates": dups,
+                            },
+                        )
+                    conn.execute("DROP INDEX idx_probe_results_dispatch")
+                    conn.execute(
+                        "CREATE UNIQUE INDEX idx_probe_results_dispatch ON probe_results(dispatch_id)"
+                    )
+
+        if self._table_exists(conn, "worktrees"):
+            wt_ddl = self._table_ddl(conn, "worktrees")
+            if any(tok not in wt_ddl for tok in ("'creating'", "'removing'", "'reconcile_needed'")):
+                wt_idx_row = conn.execute(
+                    "SELECT tbl_name, sql FROM sqlite_master "
+                    "WHERE type = 'index' AND name = 'idx_worktrees_active_path'"
+                ).fetchone()
+                wt_idx_invalid = False
+                if wt_idx_row is not None:
+                    wt_idx_invalid = bool(
+                        _validate_index_definition_conn(
+                            conn,
+                            "idx_worktrees_active_path",
+                            str(wt_idx_row["tbl_name"] or ""),
+                            str(wt_idx_row["sql"] or ""),
+                            _REQUIRED_INDEX_SPECS["idx_worktrees_active_path"],
+                        )
+                    )
+                if not wt_idx_invalid:
+                    self._rebuild_table_preserving_columns(conn, "worktrees", _WORKTREES_TABLE_SQL)
+
     def _run_schema_migrations(
         self,
         conn: sqlite3.Connection,
@@ -1668,6 +2456,8 @@ class MaoStore:
             self._migrate_v5_to_v6(
                 conn, backfill_confirmed_exits=need_exit_confirmed_backfill
             )
+        if repair_schema or version < 11:
+            self._migrate_v10_to_v11(conn, version=version)
 
     @classmethod
     def inspect_upgrade_conflicts(
@@ -1695,12 +2485,39 @@ class MaoStore:
             has_active_index = _has_index_conn(conn, "idx_workers_one_active_per_task")
             schema_gaps = _inspect_schema_gaps_conn(conn)
             conflicts = _inspect_duplicate_active_workers_conn(conn, force=force)
+            probe_dispatch_dups: list[dict[str, Any]] = []
+            if "dispatch_id" in _table_columns_conn(conn, "probe_results"):
+                dup_rows = conn.execute(
+                    "SELECT dispatch_id, COUNT(*) AS cnt FROM probe_results "
+                    "GROUP BY dispatch_id HAVING COUNT(*) > 1 ORDER BY dispatch_id ASC"
+                ).fetchall()
+                probe_dispatch_dups = [
+                    {"dispatch_id": str(r["dispatch_id"]), "count": int(r["cnt"])}
+                    for r in dup_rows
+                ]
+            fk_blocker = None
+            try:
+                fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_issues:
+                    fk_blocker = f"Foreign key violation in state database ({len(fk_issues)} row(s))."
+            except sqlite3.OperationalError as exc:
+                fk_blocker = f"Could not check foreign keys in state database: {exc}."
         finally:
             conn.close()
 
         schema_complete = bool(schema_gaps["is_complete"])
-        recoverable = all(c["recoverable"] for c in conflicts)
         blocking_reasons = [r for c in conflicts for r in c["blocking_reasons"]]
+        for name, mismatches in schema_gaps["invalid_indexes"].items():
+            if name == "idx_probe_results_dispatch" and mismatches == ["unique:False!=True"]:
+                continue  # The draft shape is repairable if dispatch IDs are distinct.
+            blocking_reasons.append(f"Unsupported definition for index {name}: {', '.join(mismatches)}.")
+        if probe_dispatch_dups:
+            blocking_reasons.append(
+                f"probe_results has {len(probe_dispatch_dups)} duplicate dispatch_id(s) "
+                "blocking UNIQUE idx_probe_results_dispatch rebuild."
+            )
+        if fk_blocker:
+            blocking_reasons.append(fk_blocker)
         planned_retirements = [
             w
             for c in conflicts
@@ -1723,6 +2540,7 @@ class MaoStore:
             "missing_tables": schema_gaps["missing_tables"],
             "missing_columns": schema_gaps["missing_columns"],
             "missing_indexes": schema_gaps["missing_indexes"],
+            "invalid_indexes": schema_gaps["invalid_indexes"],
             "missing_constraints": schema_gaps["missing_constraints"],
             "needs_upgrade": version < SCHEMA_VERSION or not has_active_index or not schema_complete,
             "already_current": (
@@ -1730,10 +2548,11 @@ class MaoStore:
                 and has_active_index
                 and schema_complete
                 and not conflicts
+                and not blocking_reasons
             ),
             "conflict_task_count": len(conflicts),
             "conflict_worker_count": sum(len(c["workers"]) for c in conflicts),
-            "recoverable": recoverable,
+            "recoverable": not blocking_reasons,
             "blocking_reasons": blocking_reasons,
             "planned_retirements": planned_retirements,
             "planned_keeps": planned_keeps,
@@ -1793,7 +2612,16 @@ class MaoStore:
                     )
                 has_existing_tables = any(
                     helper._table_exists(conn, t)
-                    for t in ("runs", "tasks", "dispatches", "workers", "messages")
+                    for t in (
+                        "runs",
+                        "tasks",
+                        "dispatches",
+                        "workers",
+                        "messages",
+                        "probe_baselines",
+                        "probe_results",
+                        "worktrees",
+                    )
                 )
                 had_active_index = _has_index_conn(conn, "idx_workers_one_active_per_task")
                 pre_gaps = _inspect_schema_gaps_conn(conn)
@@ -1974,7 +2802,16 @@ class MaoStore:
                     )
                 has_existing_tables = any(
                     self._table_exists(conn, t)
-                    for t in ("runs", "tasks", "dispatches", "workers", "messages")
+                    for t in (
+                        "runs",
+                        "tasks",
+                        "dispatches",
+                        "workers",
+                        "messages",
+                        "probe_baselines",
+                        "probe_results",
+                        "worktrees",
+                    )
                 )
                 pre_gaps = _inspect_schema_gaps_conn(conn)
                 needs_migration = (version < SCHEMA_VERSION) or (not pre_gaps["is_complete"])
@@ -2021,6 +2858,8 @@ class MaoStore:
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        if write and getattr(self, "_readonly", False):
+            raise MaoError("Cannot open a write transaction on a read-only store")
         active_conn = getattr(self._tx_local, "conn", None)
         if active_conn is not None:
             active_write = bool(getattr(self._tx_local, "write", False))
@@ -3314,12 +4153,7 @@ class MaoStore:
                 (status, notes, now, task_id),
             )
             if receipt_row is not None:
-                verified_at = now if status in ("verified", "internal-only") else None
-                conn.execute(
-                    "UPDATE receipts SET verification_status = ?, verification_notes = ?, "
-                    "verified_at = ? WHERE receipt_id = ?",
-                    (status, notes, verified_at, receipt_row["receipt_id"]),
-                )
+                self._update_receipt_verification_conn(conn, receipt_row, status, notes, now)
 
             return self._hydrate_task(conn, self._get_task_row(conn, task_id))
 
@@ -4358,9 +5192,10 @@ class MaoStore:
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
         override_prior_worker: bool = False,
+        on_before_commit: Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically create a dispatch and register its worker in one write transaction."""
-        with self._connect(write=True):
+        with self._connect(write=True) as conn:
             dispatch = self.create_dispatch(
                 task_id=task_id,
                 retry_of=retry_of,
@@ -4371,6 +5206,8 @@ class MaoStore:
             )
             worker_kwargs = build_worker_kwargs(dispatch)
             worker = self.register_worker(dispatch["dispatch_id"], **worker_kwargs)
+            if on_before_commit is not None:
+                on_before_commit(conn, dispatch, worker)
             return dispatch, worker
 
     def get_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
@@ -4723,6 +5560,8 @@ class MaoStore:
         skip_dispatch_if_receipt: bool = False,
         termination_pending: bool | None = None,
         exit_confirmed_at: str | None = None,
+        release_worktree_reason: str | None = None,
+        mark_worktree_stale_reason: str | None = None,
         message_builder: Callable[
             [dict[str, Any], dict[str, Any], bool], dict[str, Any] | None
         ]
@@ -4777,6 +5616,15 @@ class MaoStore:
             else:
                 dispatch = self.get_dispatch(dispatch_id)
 
+            if release_worktree_reason is not None:
+                self._update_worker_worktree_claim_conn(
+                    conn, worker["worker_id"], dispatch_id, reason=release_worktree_reason, released_at=now,
+                )
+            elif mark_worktree_stale_reason is not None:
+                self._update_worker_worktree_claim_conn(
+                    conn, worker["worker_id"], dispatch_id, reason=mark_worktree_stale_reason,
+                )
+
             message: dict[str, Any] | None = None
             if message_builder is not None:
                 msg_kwargs = message_builder(worker, dispatch, has_rcpt)
@@ -4823,8 +5671,28 @@ class MaoStore:
                 )
             return _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
 
+    @staticmethod
+    def _update_worker_worktree_claim_conn(
+        conn: sqlite3.Connection,
+        worker_id: str,
+        dispatch_id: str,
+        *,
+        reason: str,
+        released_at: str | None = None,
+    ) -> None:
+        conn.execute(
+            "UPDATE worktree_claims SET status = ?, released_at = ?, release_reason = ? "
+            "WHERE claim_id = (SELECT worktree_claim_id FROM workers WHERE worker_id = ?) "
+            "AND owner_dispatch_id = ? AND status = 'active'",
+            ("released" if released_at is not None else "stale", released_at, reason, worker_id, dispatch_id),
+        )
+
     def release_worker(
-        self, worker_or_dispatch_id: str, *, mark_exit_confirmed: bool = False
+        self,
+        worker_or_dispatch_id: str,
+        *,
+        mark_exit_confirmed: bool = False,
+        update_worktree_claim: bool = False,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
@@ -4851,6 +5719,14 @@ class MaoStore:
                     "UPDATE workers SET status = 'released', released_at = COALESCE(released_at, ?), "
                     "ended_at = COALESCE(ended_at, ?) WHERE worker_id = ?",
                     (now, now, row["worker_id"]),
+                )
+            if update_worktree_claim and row["status"] != "released":
+                self._update_worker_worktree_claim_conn(
+                    conn,
+                    row["worker_id"],
+                    row["dispatch_id"],
+                    reason="worker_released" if mark_exit_confirmed else "worker_released_unverifiable",
+                    released_at=now if mark_exit_confirmed else None,
                 )
             return _deserialize_worker(self._get_worker_row(conn, row["worker_id"]))
 
@@ -5789,6 +6665,19 @@ class MaoStore:
             ).fetchall()
             return [_deserialize_receipt(r) for r in rows]
 
+    def _update_receipt_verification_conn(
+        self, conn: sqlite3.Connection, receipt_row: sqlite3.Row, status: str, notes: str, now: str,
+    ) -> None:
+        from mao.probes import reconcile_probe_receipt_conn
+
+        verified_at = now if status in ("verified", "internal-only") else None
+        conn.execute(
+            "UPDATE receipts SET verification_status = ?, verification_notes = ?, "
+            "verified_at = ? WHERE receipt_id = ?",
+            (status, notes, verified_at, receipt_row["receipt_id"]),
+        )
+        reconcile_probe_receipt_conn(self, conn, receipt_row["dispatch_id"])
+
     def verify_receipt(
         self, dispatch_id: str, status: str = "verified", notes: str = ""
     ) -> dict[str, Any]:
@@ -5797,14 +6686,9 @@ class MaoStore:
             raise ValidationError("notes must be a string")
 
         now = utc_now_iso()
-        verified_at = now if status in ("verified", "internal-only") else None
         with self._connect(write=True) as conn:
             receipt_row = self._get_receipt_row(conn, dispatch_id)
-            conn.execute(
-                "UPDATE receipts SET verification_status = ?, verification_notes = ?, "
-                "verified_at = ? WHERE receipt_id = ?",
-                (status, notes, verified_at, receipt_row["receipt_id"]),
-            )
+            self._update_receipt_verification_conn(conn, receipt_row, status, notes, now)
             conn.execute(
                 "UPDATE tasks SET verification_status = ?, verification_notes = ?, "
                 "updated_at = ? WHERE task_id = ? AND current_dispatch_id = ?",
@@ -5922,17 +6806,29 @@ class MaoStore:
         return "reclaimed", None
 
     def begin_mutation_receipt(
-        self, request_id: str, method: str, payload: dict[str, Any]
+        self,
+        request_id: str,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        legacy_payloads: list[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
         """Claim a mutation idempotency slot.
 
         Returns ('started', None) if newly claimed, or ('completed', cached_response) if
         replaying an identical completed (or crash-recovered) request. Raises ConflictError
         on payload mismatch or live concurrent duplicate.
+
+        `legacy_payloads` lists historical encodings of the SAME logical request (e.g. a
+        pre-release draft that hashed an explicit null field). They are accepted only when
+        matching an existing receipt; new receipts always store the canonical `payload` hash.
         """
         req_clean = _require_non_empty_str(request_id, "request_id")
         method_clean = _require_non_empty_str(method, "method")
         payload_hash = self._hash_mutation_payload(payload)
+        accepted_hashes = {payload_hash}
+        for legacy in legacy_payloads or ():
+            accepted_hashes.add(self._hash_mutation_payload(legacy))
         now = utc_now_iso()
         pending_meta = json.dumps({"_owner_pid": os.getpid()}, sort_keys=True)
 
@@ -5941,7 +6837,7 @@ class MaoStore:
                 "SELECT * FROM mutation_receipts WHERE request_id = ?", (req_clean,)
             ).fetchone()
             if existing is not None:
-                if existing["method"] != method_clean or existing["payload_hash"] != payload_hash:
+                if existing["method"] != method_clean or existing["payload_hash"] not in accepted_hashes:
                     raise ConflictError(
                         f"Mutation request {req_clean!r} was already used with different method or input.",
                         details={

@@ -1243,6 +1243,7 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
                     if "termination_pending" not in ln
                     and "exit_confirmed_at" not in ln
                     and "process_start_token" not in ln
+                    and "worktree_claim_id" not in ln
                 ]
                 sql = _re.sub(r",\s*\n(\s*\))", r"\n\1", "\n".join(lines))
             elif obj_type == "table" and name == "dispatches":
@@ -1494,6 +1495,7 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
                     if "termination_pending" not in ln
                     and "exit_confirmed_at" not in ln
                     and "process_start_token" not in ln
+                    and "worktree_claim_id" not in ln
                 ]
                 sql = _re.sub(r",\s*\n(\s*\))", r"\n\1", "\n".join(lines))
             elif obj_type == "table" and name == "dispatches":
@@ -1675,7 +1677,7 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         self.assertFalse(pre_dry["already_current"])
         self.assertEqual(
             pre_dry["missing_columns"]["workers"],
-            ["exit_confirmed_at", "process_start_token", "termination_pending"],
+            ["exit_confirmed_at", "process_start_token", "termination_pending", "worktree_claim_id"],
         )
         self.assertEqual(
             pre_dry["missing_columns"]["dispatches"],
@@ -1710,6 +1712,9 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         self.assertEqual(chk.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertEqual(chk.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertTrue(_inspect_schema_gaps_conn(chk)["is_complete"])
+        self.assertEqual(chk.execute(
+            "SELECT COUNT(*) FROM workers WHERE worktree_claim_id IS NOT NULL"
+        ).fetchone()[0], 0)
         with self.assertRaises(sqlite3.IntegrityError):
             chk.execute("UPDATE workers SET termination_pending = 2 WHERE worker_id = 'wrk-sf'")
         with self.assertRaises(sqlite3.IntegrityError):

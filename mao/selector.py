@@ -116,9 +116,26 @@ def validate_evidence(index: dict, evidence: Any) -> None:
                 _counts(stat)
 
 
+def validate_stale_evidence(index: dict, stale: Any) -> None:
+    """Validate optional drift-frozen stale_evidence markers in a snapshot."""
+    _reject_secrets(stale)
+    fields(stale, (), tuple(index["unit"]))
+    for key, tiers in stale.items():
+        fields(tiers, (), tuple(index["unit"][key].get("effort_tiers", ["default"])))
+        for dims in tiers.values():
+            fields(dims, (), DIMS + REVIEW)
+            for entry in dims.values():
+                fields(entry, ("stale", "reason", "stale_since"), ("suite_version",))
+                require(type(entry["stale"]) is bool, "stale must be boolean")
+                require(isinstance(entry["reason"], str) and entry["reason"].strip(), "stale reason required")
+                timestamp(entry["stale_since"])
+                if entry.get("suite_version") is not None:
+                    identifier(entry["suite_version"], "suite_version")
+
+
 def _snapshot(data: dict) -> tuple[dict, dict]:
     fields(data, ("site", "as_of", "wave_id", "usage", "reports", "measurements", "evidence"),
-           ("effective_nodes",))
+           ("effective_nodes", "stale_evidence"))
     index = validate_site(data["site"])
     identifier(data["wave_id"], "wave_id")
     timestamp(data["as_of"])
@@ -133,6 +150,7 @@ def _snapshot(data: dict) -> tuple[dict, dict]:
     if "effective_nodes" in data:
         require(data["effective_nodes"] == effective, "Inconsistent effective permission snapshot")
     validate_evidence(index, data["evidence"])
+    validate_stale_evidence(index, data.get("stale_evidence", {}))
     return index, effective
 
 
@@ -240,6 +258,16 @@ def _candidates(req: dict, path: str, index: dict, effective: dict, data: dict,
                 record = tiers.get(effort, {})
                 p90 = record.get("p90_seconds")
                 reasons = hard.copy()
+                stale_dims = data.get("stale_evidence", {}).get(key, {}).get(effort, {})
+                for dim in sorted(spec["dims"]):
+                    check_metrics = (dim, *REVIEW) if dim == "adversarial_review" else (dim,)
+                    for metric in check_metrics:
+                        if stale_dims.get(metric, {}).get("stale") is True:
+                            if "evidence_stale" not in reasons:
+                                reasons.append("evidence_stale")
+                            tag = f"evidence_stale:{metric}"
+                            if tag not in reasons:
+                                reasons.append(tag)
                 if p90 is not None and p90 > req.get("deadline_seconds", math.inf):
                     reasons.append("deadline_p90")
                 gates = _gates(spec, role, record, delivery, BASE_GATES[req["risk"]], cache)

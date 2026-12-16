@@ -53,6 +53,22 @@ from mao.models import (
     read_bounded_utf8_fd,
 )
 from mao.preflight import DEFAULT_TTL, preflight
+from mao.probes import (
+    DEFAULT_BETA_L_DROP_THRESHOLD,
+    DEFAULT_MAX_CASES,
+    DEFAULT_MIN_DRIFT_N,
+    DEFAULT_MIN_INTERVAL_DAYS,
+    DEFAULT_PASS_RATE_DROP_THRESHOLD,
+    DEFAULT_SUITE_VERSION,
+    _strip_hidden_acceptance,
+    get_probe_status,
+    list_drift_events,
+    list_probe_results,
+    load_suite,
+    plan_probe,
+    record_probe_result,
+    reset_probe_baseline,
+)
 from mao.routing_data import COLLECTION, identifier, validate_site
 from mao.selector import plan
 from mao.shadow import (
@@ -72,6 +88,18 @@ from mao.worker import (
     _inspect_worker_for_status,
     compute_worker_liveness,
     compute_worker_next_action,
+)
+from mao.worktrees import (
+    WORKTREE_STATUSES,
+    claim_worktree,
+    create_worktree,
+    get_worktree,
+    list_worktrees,
+    mark_worktree_stale,
+    reconcile_worktree,
+    release_worktree,
+    remove_worktree,
+    retain_worktree,
 )
 
 
@@ -473,6 +501,155 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sh_rep.add_argument("--window-days", type=int, default=None)
     p_sh_rep.add_argument("--as-of", default=None)
 
+    # ---- probe ----
+    p_probe = sub.add_parser("probe", parents=[common], help="Cheap-pool drift probe planning, recording, and status.")
+    probe_sub = p_probe.add_subparsers(dest="action", required=True)
+
+    p_pr_suite = probe_sub.add_parser("suite", parents=[common], allow_abbrev=False,
+                                      help="Verify and inspect a versioned probe suite without opening the DB.")
+    p_pr_suite.add_argument("--suite-version", default=DEFAULT_SUITE_VERSION)
+    p_pr_suite.add_argument("--suite-file", default=None)
+    p_pr_suite.add_argument("--expected-sha256", default=None)
+    p_pr_suite.add_argument("--include-acceptance", action="store_true", default=False)
+
+    p_pr_plan = probe_sub.add_parser("plan", parents=[common], allow_abbrev=False,
+                                     help="Check drift probe eligibility and due cases (read-only unless --reserve).")
+    p_pr_plan.add_argument("--unit", dest="unit_id", required=True)
+    p_pr_plan.add_argument("--effort", default=None)
+    p_pr_plan.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, default=None)
+    p_pr_plan.add_argument("--suite-version", default=DEFAULT_SUITE_VERSION)
+    p_pr_plan.add_argument("--suite-file", default=None)
+    p_pr_plan.add_argument("--expected-sha256", default=None)
+    p_pr_plan.add_argument("--min-interval-days", type=float, default=DEFAULT_MIN_INTERVAL_DAYS)
+    p_pr_plan.add_argument("--max-cases", type=int, default=DEFAULT_MAX_CASES)
+    p_pr_plan.add_argument("--case", dest="case_ids", action="append", default=None)
+    p_pr_plan.add_argument("--as-of", default=None)
+    p_pr_plan.add_argument("--approver", default=None)
+    p_pr_plan.add_argument("--approval-reason", default=None)
+    p_pr_plan.add_argument("--approval-expiry", default=None)
+    p_pr_plan.add_argument("--reserve", action="store_true", default=False,
+                           help="Opt-in: reserve 1 pool unit via existing pool transaction (never dispatches).")
+    p_pr_plan.add_argument("--plan-id", default=None)
+    p_pr_plan.add_argument("--wave-id", default="default")
+    p_pr_plan.add_argument("--probe-run-id", default=None)
+    p_pr_plan.add_argument("--include-acceptance", action="store_true", default=False)
+
+    p_pr_rec = probe_sub.add_parser("record", parents=[common], allow_abbrev=False,
+                                    help="Record a probe case result tied to a dispatch and evaluate drift.")
+    p_pr_rec.add_argument("--dispatch", dest="dispatch_id", required=True)
+    p_pr_rec.add_argument("--unit", dest="unit_id", required=True)
+    p_pr_rec.add_argument("--case", dest="case_id", required=True)
+    p_pr_rec.add_argument("--probe-run", dest="probe_run_id", required=True)
+    p_pr_rec.add_argument("--effort", default=None)
+    p_pr_rec.add_argument("--suite-version", default=DEFAULT_SUITE_VERSION)
+    p_pr_rec.add_argument("--suite-file", default=None)
+    p_pr_rec.add_argument("--expected-sha256", default=None)
+    p_pr_rec.add_argument("--verdict", choices=VERDICTS, default=None)
+    p_pr_rec.add_argument("--verdict-source", choices=VERDICT_SOURCES, default=None)
+    p_pr_rec.add_argument("--verdict-at", default=None)
+    p_pr_rec.add_argument("--approver", default=None)
+    p_pr_rec.add_argument("--approval-reason", default=None)
+    p_pr_rec.add_argument("--approval-expiry", default=None)
+    p_pr_rec.add_argument("--notes", default="")
+    p_pr_rec.add_argument("--min-drift-n", type=int, default=DEFAULT_MIN_DRIFT_N)
+    p_pr_rec.add_argument("--pass-rate-drop", type=float, default=DEFAULT_PASS_RATE_DROP_THRESHOLD)
+    p_pr_rec.add_argument("--beta-l-drop", type=float, default=DEFAULT_BETA_L_DROP_THRESHOLD)
+
+    p_pr_st = probe_sub.add_parser("status", parents=[common], allow_abbrev=False,
+                                   help="Show probe baselines and stale freeze status.")
+    p_pr_st.add_argument("--unit", dest="unit_id", default=None)
+    p_pr_st.add_argument("--effort", default=None)
+    p_pr_st.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, default=None)
+    p_pr_st.add_argument("--suite-version", default=None)
+    p_pr_st.add_argument("--stale-only", action="store_true", default=False)
+
+    p_pr_ls = probe_sub.add_parser("list", parents=[common], allow_abbrev=False,
+                                   help="List recorded probe results.")
+    p_pr_ls.add_argument("--unit", dest="unit_id", default=None)
+    p_pr_ls.add_argument("--probe-run", dest="probe_run_id", default=None)
+    p_pr_ls.add_argument("--suite-version", default=None)
+    p_pr_ls.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, default=None)
+    p_pr_ls.add_argument("--limit", type=int, default=50)
+
+    p_pr_rst = probe_sub.add_parser("reset-baseline", parents=[common], allow_abbrev=False,
+                                    help="Explicitly reset a probe baseline and clear stale freeze with audit trail.")
+    p_pr_rst.add_argument("--unit", dest="unit_id", required=True)
+    p_pr_rst.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, required=True)
+    p_pr_rst.add_argument("--reason", required=True)
+    p_pr_rst.add_argument("--effort", default="default")
+    p_pr_rst.add_argument("--suite-version", default=DEFAULT_SUITE_VERSION)
+    p_pr_rst.add_argument("--actor", default="coordinator")
+    p_pr_rst.add_argument("--from-run", dest="from_run_id", default=None)
+    p_pr_rst.add_argument("--clear-baseline", action="store_true", default=False)
+
+    p_pr_ev = probe_sub.add_parser("events", parents=[common], allow_abbrev=False,
+                                   help="List drift freeze, recovery, and baseline reset audit events.")
+    p_pr_ev.add_argument("--unit", dest="unit_id", default=None)
+    p_pr_ev.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, default=None)
+    p_pr_ev.add_argument("--suite-version", default=None)
+    p_pr_ev.add_argument("--limit", type=int, default=50)
+
+    # ---- worktree ----
+    p_wt = sub.add_parser("worktree", parents=[common], help="Manage opt-in local Git worktree write isolation.")
+    wt_sub = p_wt.add_subparsers(dest="action", required=True)
+
+    p_wt_cr = wt_sub.add_parser("create", parents=[common], allow_abbrev=False,
+                                help="Create an isolated local git worktree at an explicit path and branch.")
+    p_wt_cr.add_argument("--repo", dest="repo_path", required=True, help="Local git repository path.")
+    p_wt_cr.add_argument("--path", dest="dest_path", required=True, help="Destination worktree path outside repo.")
+    p_wt_cr.add_argument("--branch", required=True, help="Git branch name for this worktree.")
+    p_wt_cr.add_argument("--base", dest="base_ref", default="HEAD", help="Base ref/commit (default: HEAD).")
+    p_wt_cr.add_argument("--existing-branch", action="store_true", default=False,
+                         help="Check out an existing local branch instead of creating a new one.")
+    p_wt_cr.add_argument("--id", dest="worktree_id", default=None, help="Explicit worktree ID.")
+    p_wt_cr.add_argument("--host", default="local", help="Host (local only).")
+
+    p_wt_ls = wt_sub.add_parser("list", parents=[common], allow_abbrev=False,
+                                help="List registered worktrees.")
+    p_wt_ls.add_argument("--status", choices=WORKTREE_STATUSES, default=None)
+    p_wt_ls.add_argument("--repo", dest="repo_path", default=None)
+
+    p_wt_sh = wt_sub.add_parser("show", parents=[common], allow_abbrev=False,
+                                help="Show details and active/stale writer claims for a worktree.")
+    p_wt_sh.add_argument("worktree_id")
+
+    p_wt_cl = wt_sub.add_parser("claim", parents=[common], allow_abbrev=False,
+                                help="Atomically claim single-writer ownership of a worktree.")
+    p_wt_cl.add_argument("worktree_id")
+    p_wt_cl.add_argument("--task", dest="task_id", default=None)
+    p_wt_cl.add_argument("--dispatch", dest="dispatch_id", default=None)
+    p_wt_cl.add_argument("--principal", dest="principal_id", default=None)
+
+    p_wt_rl = wt_sub.add_parser("release", parents=[common], allow_abbrev=False,
+                                help="Release a worktree writer claim (matching owner or explicit --stale).")
+    p_wt_rl.add_argument("worktree_id")
+    p_wt_rl.add_argument("--task", dest="task_id", default=None)
+    p_wt_rl.add_argument("--dispatch", dest="dispatch_id", default=None)
+    p_wt_rl.add_argument("--principal", dest="principal_id", default=None)
+    p_wt_rl.add_argument("--stale", dest="release_stale", action="store_true", default=False)
+    p_wt_rl.add_argument("--reason", default="")
+
+    p_wt_st = wt_sub.add_parser("mark-stale", parents=[common], allow_abbrev=False,
+                                help="Explicitly mark a worktree and any active claim stale.")
+    p_wt_st.add_argument("worktree_id")
+    p_wt_st.add_argument("--reason", required=True)
+
+    p_wt_ret = wt_sub.add_parser("retain", parents=[common], allow_abbrev=False,
+                                 help="Protect a worktree from removal (or clear retention with --clear).")
+    p_wt_ret.add_argument("worktree_id")
+    p_wt_ret.add_argument("--reason", default="")
+    p_wt_ret.add_argument("--clear", action="store_true", default=False)
+
+    p_wt_rm = wt_sub.add_parser("remove", parents=[common], allow_abbrev=False,
+                                help="Remove a clean, unclaimed local worktree (retains branch; requires --confirm).")
+    p_wt_rm.add_argument("worktree_id")
+    p_wt_rm.add_argument("--confirm", action="store_true", default=False,
+                         help="Required explicit confirmation to remove the worktree directory.")
+
+    p_wt_rec = wt_sub.add_parser("reconcile", parents=[common], allow_abbrev=False,
+                                 help="Inspect Git and disk state to recover partial create/remove worktree states.")
+    p_wt_rec.add_argument("worktree_id")
+
     p_preflight = sub.add_parser("preflight", parents=[common], help="Probe local agent CLIs.")
     p_preflight.add_argument("--refresh", action="store_true", help="Bypass the cached probes.")
     p_preflight.add_argument(
@@ -695,6 +872,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--agent", choices=ADAPTER_NAMES, required=True, help="Agent adapter.")
     p_wrk_start.add_argument("--host", default="local", help="Execution host: 'local' or SSH host alias.")
     p_wrk_start.add_argument("--workdir", default=None, help="Working directory (defaults to task_dir).")
+    p_wrk_start.add_argument(
+        "--worktree",
+        dest="worktree_id",
+        default=None,
+        help="Opt-in local-only registered worktree ID (sets workdir and claims single-writer lock before launch).",
+    )
     p_wrk_start.add_argument("--model", default=None, help="Model override for adapter.")
     p_wrk_start.add_argument("--effort", default=None, help="Reasoning effort level for adapter.")
     p_wrk_start.add_argument("--permission-mode", default=None, help="Adapter permission/execution mode.")
@@ -1102,6 +1285,12 @@ def _handle_db_command(args: argparse.Namespace, state_dir: Path, *, as_json: bo
                     gap_parts.append(f"constraints={con_desc}")
                 if res.get("missing_indexes"):
                     gap_parts.append(f"indexes={','.join(res['missing_indexes'])}")
+                if res.get("invalid_indexes"):
+                    inv_desc = ", ".join(
+                        f"{idx}({','.join(reasons)})"
+                        for idx, reasons in sorted(res["invalid_indexes"].items())
+                    )
+                    gap_parts.append(f"invalid_indexes={inv_desc}")
                 if gap_parts:
                     lines.append(f"Schema gaps: {'; '.join(gap_parts)}")
             if conflicts:
@@ -1506,9 +1695,299 @@ def _handle_shadow(args: argparse.Namespace, store: MaoStore, as_json: bool) -> 
     raise ValidationError(f"Unsupported shadow action: {action!r}")
 
 
+def _handle_probe_suite(args: argparse.Namespace, *, as_json: bool) -> int:
+    suite = load_suite(
+        suite_version=args.suite_version,
+        suite_file=args.suite_file,
+        expected_sha256=args.expected_sha256,
+    )
+    out = dict(suite)
+    out["cases"] = [
+        _strip_hidden_acceptance(c, include_acceptance=bool(args.include_acceptance))
+        for c in suite["cases"]
+    ]
+    table = _format_table(
+        ["CASE_ID", "DIMENSION", "TASK_FAMILY", "ROLE", "DIFFICULTY"],
+        [[c["case_id"], c["dimension"], c["task_family"], c["role"], c["difficulty"]] for c in out["cases"]],
+    )
+    header = f"Probe suite {out['suite_version']} sha256={out['suite_sha256']} ({len(out['cases'])} cases)"
+    _print_output(out, as_json=as_json, human_text=f"{header}\n{table}")
+    return 0
+
+
+def _handle_probe(args: argparse.Namespace, store: MaoStore, as_json: bool) -> int:
+    action = args.action
+    if action == "plan":
+        data = plan_probe(
+            store,
+            unit_id=args.unit_id,
+            effort=args.effort,
+            dimension=args.dimension,
+            suite_version=args.suite_version,
+            suite_file=args.suite_file,
+            expected_sha256=args.expected_sha256,
+            min_interval_days=args.min_interval_days,
+            max_cases=args.max_cases,
+            case_ids=args.case_ids,
+            as_of=args.as_of,
+            approver=args.approver,
+            approval_reason=args.approval_reason,
+            approval_expiry=args.approval_expiry,
+            reserve=bool(args.reserve),
+            plan_id=args.plan_id,
+            wave_id=args.wave_id,
+            probe_run_id=args.probe_run_id,
+            include_acceptance=bool(args.include_acceptance),
+        )
+        summary = (
+            f"Probe plan unit={data['unit_id']} ({data['effort']}) eligible={data['eligible']} "
+            f"due={data['due']} cases={len(data['cases'])} reserved={data['reserved']}"
+        )
+        if data["reasons"]:
+            summary += f" reasons={','.join(data['reasons'])}"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "record":
+        data = record_probe_result(
+            store,
+            dispatch_id=args.dispatch_id,
+            unit_id=args.unit_id,
+            case_id=args.case_id,
+            probe_run_id=args.probe_run_id,
+            effort=args.effort,
+            suite_version=args.suite_version,
+            suite_file=args.suite_file,
+            expected_sha256=args.expected_sha256,
+            verdict=args.verdict,
+            verdict_source=args.verdict_source,
+            verdict_at=args.verdict_at,
+            approver=args.approver,
+            approval_reason=args.approval_reason,
+            approval_expiry=args.approval_expiry,
+            notes=args.notes,
+            min_drift_n=args.min_drift_n,
+            pass_rate_drop_threshold=args.pass_rate_drop,
+            beta_l_drop_threshold=args.beta_l_drop,
+        )
+        pr = data["probe_result"]
+        verb = "Replayed" if data["replayed"] else "Recorded"
+        summary = (
+            f"{verb} probe result {pr['probe_result_id']} (run={pr['probe_run_id']}, "
+            f"case={pr['case_id']}, verdict={pr['verdict']}, dup={pr['is_duplicate_case']})"
+        )
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "status":
+        rows = get_probe_status(
+            store,
+            unit_id=args.unit_id,
+            effort=args.effort,
+            dimension=args.dimension,
+            suite_version=args.suite_version,
+            stale_only=bool(args.stale_only),
+        )
+        table = _format_table(
+            ["UNIT", "EFFORT", "DIMENSION", "SUITE", "BASE", "LATEST", "STALE", "REASON"],
+            [
+                [
+                    r["unit_id"],
+                    r["effort"],
+                    r["dimension"],
+                    r["suite_version"],
+                    f"{r['baseline']['s']}/{r['baseline']['n']}",
+                    f"{r['latest']['s']}/{r['latest']['n']}",
+                    "YES" if r["stale"] else "no",
+                    r["stale_reason"] or "-",
+                ]
+                for r in rows
+            ],
+        )
+        _print_output({"baselines": rows}, as_json=as_json, human_text=table)
+        return 0
+    if action == "list":
+        rows = list_probe_results(
+            store,
+            unit_id=args.unit_id,
+            probe_run_id=args.probe_run_id,
+            suite_version=args.suite_version,
+            dimension=args.dimension,
+            limit=args.limit,
+        )
+        table = _format_table(
+            ["ID", "RUN", "DISPATCH", "UNIT", "CASE", "VERDICT", "DUP", "EXCLUDED"],
+            [
+                [
+                    str(r["probe_result_id"]),
+                    r["probe_run_id"],
+                    r["dispatch_id"],
+                    r["unit_id"],
+                    r["case_id"],
+                    r["verdict"],
+                    "yes" if r["is_duplicate_case"] else "no",
+                    r["exclusion_reason"] or "-",
+                ]
+                for r in rows
+            ],
+        )
+        _print_output({"results": rows}, as_json=as_json, human_text=table)
+        return 0
+    if action == "reset-baseline":
+        data = reset_probe_baseline(
+            store,
+            unit_id=args.unit_id,
+            dimension=args.dimension,
+            reason=args.reason,
+            effort=args.effort,
+            suite_version=args.suite_version,
+            actor=args.actor,
+            from_run_id=args.from_run_id,
+            clear_baseline=bool(args.clear_baseline),
+        )
+        summary = (
+            f"Reset probe baseline for {args.unit_id} ({args.effort}) {args.dimension} "
+            f"[cleared={data['cleared']}]"
+        )
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "events":
+        rows = list_drift_events(
+            store,
+            unit_id=args.unit_id,
+            dimension=args.dimension,
+            suite_version=args.suite_version,
+            limit=args.limit,
+        )
+        table = _format_table(
+            ["ID", "TYPE", "UNIT", "DIMENSION", "RUN", "ACTOR", "REASON"],
+            [
+                [
+                    str(r["event_id"]),
+                    r["event_type"],
+                    r["unit_id"],
+                    r["dimension"],
+                    r["probe_run_id"] or "-",
+                    r["actor"],
+                    r["reason"][:50],
+                ]
+                for r in rows
+            ],
+        )
+        _print_output({"events": rows}, as_json=as_json, human_text=table)
+        return 0
+    raise ValidationError(f"Unsupported probe action: {action!r}")
+
+
+def _handle_worktree(args: argparse.Namespace, store: MaoStore, as_json: bool) -> int:
+    action = args.action
+    if action == "create":
+        data = create_worktree(
+            store,
+            repo_path=args.repo_path,
+            dest_path=args.dest_path,
+            branch=args.branch,
+            base_ref=args.base_ref,
+            existing_branch=bool(args.existing_branch),
+            worktree_id=args.worktree_id,
+            host=args.host,
+        )
+        summary = f"Created worktree {data['worktree_id']} at {data['worktree_path']} (branch={data['branch']})"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "list":
+        rows = list_worktrees(store, status=args.status, repo_path=args.repo_path)
+        table = _format_table(
+            ["WORKTREE_ID", "STATUS", "BRANCH", "RETAINED", "CLAIM", "PATH"],
+            [
+                [
+                    r["worktree_id"],
+                    r["status"],
+                    r["branch"],
+                    "yes" if r["retained"] else "no",
+                    (
+                        f"active:{r['active_claim']['claim_id']}"
+                        if r["active_claim"]
+                        else (f"stale:{r['stale_claim']['claim_id']}" if r["stale_claim"] else "-")
+                    ),
+                    r["worktree_path"],
+                ]
+                for r in rows
+            ],
+        )
+        _print_output({"worktrees": rows}, as_json=as_json, human_text=table)
+        return 0
+    if action == "show":
+        data = get_worktree(store, args.worktree_id)
+        _print_output(data, as_json=as_json)
+        return 0
+    if action == "claim":
+        data = claim_worktree(
+            store,
+            args.worktree_id,
+            task_id=args.task_id,
+            dispatch_id=args.dispatch_id,
+            principal_id=args.principal_id,
+        )
+        verb = "Replayed" if data["replayed"] else "Claimed"
+        summary = f"{verb} worktree {data['worktree_id']} (claim_id={data['claim_id']})"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "release":
+        data = release_worktree(
+            store,
+            args.worktree_id,
+            task_id=args.task_id,
+            dispatch_id=args.dispatch_id,
+            principal_id=args.principal_id,
+            release_stale=bool(args.release_stale),
+            reason=args.reason,
+        )
+        verb = "Replayed release on" if data["replayed"] else "Released"
+        summary = f"{verb} worktree {data['worktree_id']} (claim_id={data['claim_id']})"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "mark-stale":
+        data = mark_worktree_stale(store, args.worktree_id, reason=args.reason)
+        summary = f"Marked worktree {data['worktree_id']} stale"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "retain":
+        data = retain_worktree(
+            store, args.worktree_id, reason=args.reason, clear=bool(args.clear)
+        )
+        verb = "Cleared retention on" if args.clear else "Retained"
+        summary = f"{verb} worktree {data['worktree_id']}"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "remove":
+        data = remove_worktree(store, args.worktree_id, confirm=bool(args.confirm))
+        branch_note = (
+            f"branch {data['branch']} retained"
+            if data.get("branch_retained")
+            else f"registered branch {data['branch']} not present"
+        )
+        summary = f"Removed worktree {data['worktree_id']} ({branch_note})"
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    if action == "reconcile":
+        data = reconcile_worktree(store, args.worktree_id)
+        summary = (
+            f"Reconciled worktree {data['worktree_id']}: status={data['status']} "
+            f"action={data['reconcile_action']}"
+        )
+        _print_output(data, as_json=as_json, human_text=summary)
+        return 0
+    raise ValidationError(f"Unsupported worktree action: {action!r}")
+
+
 def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, as_json: bool) -> int:
     group = args.group
     action = getattr(args, "action", None)
+
+    if group == "probe":
+        return _handle_probe(args, store, as_json)
+
+    if group == "worktree":
+        return _handle_worktree(args, store, as_json)
 
     if group == "evidence":
         return _handle_evidence(args, store, as_json)
@@ -1904,7 +2383,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 cmd_tokens.extend(extras)
             allowed = _parse_csv_list(args.allowed_tools) if args.allowed_tools is not None else None
             disallowed = _parse_csv_list(args.disallowed_tools) if args.disallowed_tools is not None else None
-            req_payload = {
+            req_payload: dict[str, Any] = {
                 "task_id": args.task_id,
                 "adapter": args.agent,
                 "host": args.host,
@@ -1929,12 +2408,21 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "prompt_prefix": args.prompt_prefix,
                 "override_prior_worker": args.override_prior_worker,
             }
+            # M2: Omit worktree_id when unused so existing v10 worker request receipts replay cleanly.
+            worker_legacy_payloads: list[dict[str, Any]] = []
+            if args.worktree_id is not None:
+                req_payload["worktree_id"] = args.worktree_id
+            else:
+                # M2: The pre-release draft v11 hashed an explicit null worktree_id. Accept that
+                # historical encoding ONLY for unbound requests; bound requests need the exact ID.
+                worker_legacy_payloads.append(dict(req_payload, worktree_id=None))
             if args.dry_run:
                 res = wm.start_worker(
                     task_id=args.task_id,
                     adapter=args.agent,
                     host=args.host,
                     workdir=args.workdir,
+                    worktree_id=args.worktree_id,
                     model=args.model,
                     effort=args.effort,
                     permission_mode=args.permission_mode,
@@ -1964,6 +2452,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     adapter=args.agent,
                     host=args.host,
                     workdir=args.workdir,
+                    worktree_id=args.worktree_id,
                     model=args.model,
                     effort=args.effort,
                     permission_mode=args.permission_mode,
@@ -1989,7 +2478,8 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 replayed = False
             else:
                 req_state, cached_res = store.begin_mutation_receipt(
-                    args.request_id, "worker.start", req_payload
+                    args.request_id, "worker.start", req_payload,
+                    legacy_payloads=worker_legacy_payloads,
                 )
                 if req_state == "completed":
                     assert cached_res is not None
@@ -2032,6 +2522,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                             adapter=args.agent,
                             host=args.host,
                             workdir=args.workdir,
+                            worktree_id=args.worktree_id,
                             model=args.model,
                             effort=args.effort,
                             permission_mode=args.permission_mode,
@@ -2093,21 +2584,28 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 )
             else:
                 out_res = dict(res, replayed=True) if replayed else res
-                w = res["worker"]
-                d = res["dispatch"]
+                w = res.get("worker") if isinstance(res.get("worker"), dict) else {}
+                d = res.get("dispatch") if isinstance(res.get("dispatch"), dict) else {}
+                w_id = w.get("worker_id", "-")
+                w_status = w.get("status", "unknown")
+                w_adapter = w.get("adapter", "-")
+                w_host = w.get("host", "-")
+                w_pid = w.get("pid")
+                d_id = d.get("dispatch_id", "-")
+                d_status = d.get("status", "unknown")
                 wait_timed_out = bool(args.wait and res.get("wait_timed_out"))
                 if wait_timed_out:
                     human_text = (
-                        f"{'Replayed' if replayed else 'Started'} worker {w['worker_id']} [{w['status']}] "
-                        f"(dispatch={d['dispatch_id']}, dispatch_status={d['status']}, "
-                        f"adapter={w['adapter']}, host={w['host']}, pid={w['pid']})\n"
+                        f"{'Replayed' if replayed else 'Started'} worker {w_id} [{w_status}] "
+                        f"(dispatch={d_id}, dispatch_status={d_status}, "
+                        f"adapter={w_adapter}, host={w_host}, pid={w_pid})\n"
                         f"Warning: --wait deadline exceeded before worker/dispatch settled "
-                        f"(worker={w['status']}, dispatch={d['status']})."
+                        f"(worker={w_status}, dispatch={d_status})."
                     )
                 else:
                     human_text = (
-                        f"{'Replayed' if replayed else 'Started'} worker {w['worker_id']} [{w['status']}] "
-                        f"(dispatch={d['dispatch_id']}, adapter={w['adapter']}, host={w['host']}, pid={w['pid']})"
+                        f"{'Replayed' if replayed else 'Started'} worker {w_id} [{w_status}] "
+                        f"(dispatch={d_id}, adapter={w_adapter}, host={w_host}, pid={w_pid})"
                     )
                 _print_output(
                     out_res,
@@ -2809,7 +3307,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = plan(_routing_file(args.requirement), args.strategy_version, _routing_file(args.snapshot))
             print(json.dumps(result, sort_keys=True, allow_nan=False, indent=2))
             return 0
+        if args.group == "probe" and getattr(args, "action", None) == "suite":
+            return _handle_probe_suite(args, as_json=as_json)
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
+        if (
+            args.group == "probe"
+            and getattr(args, "action", None) == "plan"
+            and not bool(getattr(args, "reserve", False))
+        ):
+            ro_store = MaoStore.open_readonly(state_dir)
+            return _handle_probe(args, ro_store, as_json=as_json)
         if args.group == "registry":
             _print_output(_registry_command(args, state_dir), as_json=as_json)
             return 0

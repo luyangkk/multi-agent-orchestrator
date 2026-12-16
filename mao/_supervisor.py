@@ -52,9 +52,12 @@ _EXEC_ACK_HELPER = (
     "import os, sys\n"
     "ack_fd = int(sys.argv[1])\n"
     "err_fd = int(sys.argv[2])\n"
-    "cmd = sys.argv[3:]\n"
+    "cwd_fd = int(sys.argv[3])\n"
+    "cmd = sys.argv[4:]\n"
     "try:\n"
     "    os.set_inheritable(err_fd, False)\n"
+    "    if cwd_fd >= 0:\n"
+    "        os.set_inheritable(cwd_fd, False)\n"
     "    data = b''\n"
     "    while not data:\n"
     "        try:\n"
@@ -70,6 +73,12 @@ _EXEC_ACK_HELPER = (
     "        pass\n"
     "    if data != b'G' or not cmd:\n"
     "        os._exit(0)\n"
+    "    if cwd_fd >= 0:\n"
+    "        os.fchdir(cwd_fd)\n"
+    "        try:\n"
+    "            os.close(cwd_fd)\n"
+    "        except OSError:\n"
+    "            pass\n"
     "    os.execvp(cmd[0], cmd)\n"
     "except OSError as exc:\n"
     "    try:\n"
@@ -966,6 +975,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     result_file = raw_spec.get("result_file")
     receipt_file = raw_spec.get("receipt_file")
     timeout_sec = int(raw_spec["timeout_sec"])
+    worktree_spec = raw_spec.get("worktree") if isinstance(raw_spec.get("worktree"), dict) else None
 
     log_path = Path(log_file)
 
@@ -1060,6 +1070,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             last_result_size=_local_result_size(),
             last_failure=f"Refused unsafe or unopenable log file {log_file}: {exc}",
             increment_failure=True,
+            release_worktree_reason="worker_spawn_failed",
             message_builder=_log_open_fail_msg,
         )
         return 1
@@ -1117,6 +1128,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 last_result_size=_local_result_size(),
                 last_failure=f"Refused pre-existing receipt file {receipt_file}",
                 increment_failure=True,
+                release_worktree_reason="worker_spawn_failed",
                 message_builder=_preexisting_rcpt_msg,
             )
             return 1
@@ -1170,6 +1182,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 last_result_size=_local_result_size(),
                 last_failure=f"Worker failed to spawn: {err_text}",
                 increment_failure=True,
+                release_worktree_reason="worker_spawn_failed",
                 message_builder=_spawn_fail_msg,
             )
 
@@ -1177,7 +1190,35 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         ack_w: int | None = None
         err_r: int | None = None
         err_w: int | None = None
+        cwd_fd: int | None = None
         try:
+            # W3: For worktree-bound local workers, revalidate checkout identity and pin the verified directory FD across launch.
+            if host == "local" and worktree_spec is not None:
+                from mao.worktrees import verify_worktree_identity
+
+                ident = verify_worktree_identity(worktree_spec, require_branch_match=True)
+                open_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                cwd_fd = os.open(workdir, open_flags)
+                st_fd = os.fstat(cwd_fd)
+                expected_dev = worktree_spec.get("dev")
+                expected_ino = worktree_spec.get("ino")
+                if not stat.S_ISDIR(st_fd.st_mode) or (
+                    int(st_fd.st_dev),
+                    int(st_fd.st_ino),
+                ) != (int(ident["dev"]), int(ident["ino"])) or (
+                    expected_dev is not None
+                    and expected_ino is not None
+                    and (int(st_fd.st_dev), int(st_fd.st_ino))
+                    != (int(expected_dev), int(expected_ino))
+                ):
+                    raise SafetyError(
+                        f"Worktree directory identity changed before worker launch: {workdir}",
+                        details={"reason": "worktree_identity_changed", "workdir": workdir},
+                    )
             _preflight_exec_target(
                 exec_command, cwd=workdir if host == "local" else None, env=merged_env
             )
@@ -1190,29 +1231,35 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 _EXEC_ACK_HELPER,
                 str(ack_r),
                 str(err_w),
+                str(cwd_fd if cwd_fd is not None else -1),
                 *exec_command,
             ]
+            pass_fds: tuple[int, ...] = (
+                (ack_r, err_w, cwd_fd) if cwd_fd is not None else (ack_r, err_w)
+            )
             proc = subprocess.Popen(
                 helper_cmd,
-                cwd=workdir if host == "local" else None,
+                cwd=None if cwd_fd is not None else (workdir if host == "local" else None),
                 env=merged_env,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                pass_fds=(ack_r, err_w),
+                pass_fds=pass_fds,
             )
-        except OSError as exc:
+        except (OSError, MaoError) as exc:
             _close_fd(ack_r)
             _close_fd(ack_w)
             _close_fd(err_r)
             _close_fd(err_w)
+            _close_fd(cwd_fd)
             rc_sf = 127 if isinstance(exc, FileNotFoundError) else 126
             _settle_spawn_failure(str(exc), rc_sf, allowed_from=("starting",))
             return 1
         finally:
             _close_fd(ack_r)
             _close_fd(err_w)
+            _close_fd(cwd_fd)
 
         child_pid = proc.pid
         child_pgid = _safe_getpgid(child_pid)

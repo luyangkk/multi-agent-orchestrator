@@ -1,6 +1,6 @@
 # mao 通用多 Agent 能力判断与派发方案
 
-> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1–4 已实现 backlog 1–4（含后验证据汇总与影子推荐对照）。按需探针与 worktree 隔离仍在计划中。
+> 2026-12-15 定稿。Lu 已确认第 11 节的三项默认值。Batch 1–5 已全部实现（含后验证据汇总、影子推荐对照、廉价池漂移探针与本地 worktree 写隔离）。
 > 来源为 Codex 与 agy 的互盲方案、交叉答辩、Codex 裁决（`2026-12-15-general-routing-codex-adjudication-02`）和 Muse 整合。
 > 下文描述目标设计。第 9 节列出已实现的 CLI 操作。编排者负责核实证据、预留资源、审批和派发。
 
@@ -85,13 +85,13 @@
 2. **Batch 2 已实现** · 独立验收契约与三态判定。检查测试篡改、空断言和验后改树，保留证据包作为质量标签的真值来源。
 3. **Batch 3 已实现** · 三实体注册表、只读快照、纯函数选择器、回放与并发不变量测试。同步修正 Batch 2 的执行器、归责窗口、台账原子性及漂移证据，见下文。
 4. **Batch 4 已实现** · 后验证据汇总与影子推荐对照（按单元×维度×任务族×角色与近 60 天窗口计算 `(n,s)` 与 Beta 下界 `L`，直接导出 Batch 3 选择器输入；记录计划推荐与实际选择对照，无派发副作用）。
-5. **计划中** · 按需探针（廉价池漂移复测）+ worktree 写隔离。
+5. **Batch 5 已实现** · 廉价池漂移探针（版本化封存题集、配额安全规划、去重证据归因与漂移冻结）+ 本地 Git worktree 写隔离（单写者不变量、可选 worker 绑定与安全清理）。
 
 能力维度上限为 6，模板上限为 5。范围排除插件市场、在线 RL、黑盒 bandit 和自动抓榜单。编排者保留覆盖权。[agy+Muse]
 
 ### Batch 1 操作说明
 
-所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7–v10 表和索引、核对完整性及外键，再更新版本号。健康 v6–v9 的原表和记录保持不变。升级前同步更新所有节点，旧程序会拒绝打开更高版本的库。
+所有命令均支持 `--json` 与 `--state-dir <目录>`。多个编排端要共享同一份状态才能互斥。常规数据库命令及 `db recover-upgrade` 在同一事务中补齐 v7–v11 表和索引、核对完整性及外键，再更新版本号。健康 v6–v10 的原表和记录保持不变。升级前同步更新所有节点，旧程序会拒绝打开更高版本的库。
 
 #### L0 本地预检
 
@@ -267,7 +267,7 @@ mao plan --requirement requirement.json --strategy-version routing-v1 \
 
 #### 阅读计划并预留
 
-1. 必需 author 和 lead_reviewer，列出 adjudicator 时也必须满足。所有角色至少 read，files 默认 enforced，可显式要求 advisory。直写作者须 write。补丁作者可只读，保留其主体和历史作者；额外的 executor 默认需 mechanical_execution，必须 write，files、shell、isolation 必须 enforced。roles.executor 可指定维度和附加要求，仅适用于补丁路径。这里的隔离能力须由外部提供和核实，mao 不创建 worktree。
+1. 必需 author 和 lead_reviewer，列出 adjudicator 时也必须满足。所有角色至少 read，files 默认 enforced，可显式要求 advisory。直写作者须 write。补丁作者可只读，保留其主体和历史作者；额外的 executor 默认需 mechanical_execution，必须 write，files、shell、isolation 必须 enforced。roles.executor 可指定维度和附加要求，仅适用于补丁路径。这里的 `isolation=enforced` 只采用站点声明并经快照核实的隔离能力，选择器本身不创建沙箱或 worktree；需要 Git 写隔离时可另行使用 Batch 5 的可选 `mao worktree create/claim` 与 `worker start --worktree`，但 worktree 不等于通用进程/网络沙箱。
 2. 主体两两不同，历史作者不得担任其他角色。different_family=true 还要求模型族分离，有历史作者时须填 author_families。按剩余候选数从少到多选角，每步前瞻并回溯，避免占用唯一主审。每单位提供的 p90_seconds 按串行路径相加，与可选 deadline_seconds 比较；缺测只检查已知小计，总时长为 null，协调者另行核实。
 3. `status=planned` 时 PICK 给出路径、各角色的单元与档位、主体、门槛计算、作者集合和 reservations。高风险先最大化最小余量，再最小化高稀缺池单位数；low/normal 反序。再比总耗时（未知排后）、稳定路径名、按角色排序的单元和档位 ID。feasible_count 含首选，NEXT 最多列前三个备选。SKIP 按路径、角色、单元和档位记录原因，带 when_assigned 的条目只在所示部分组合下冲突，每类保留一个见证。
 4. `status=frozen` 时 PICK 为空，即使命令退出码为 0 也必须停派。检查 reasons 和 SKIP，补齐合格人选或可信测量后重排。选择器不批准记债。点名如 `"named":{"author":"writer"}` 限定候选；仅当完整组合除被点名者统计门外可行，overrides 才列 override_requires_approval，approver、reason、expiry 留空待外部逐单审批。无授权输入开关，不能据此派发或自审。
@@ -343,6 +343,75 @@ mao shadow report --task-family mechanical --json
 
 - 支持 `--actual-file <json>`、内联 `--actual-path`/`--actual-role` 或 `--actual-frozen`；`report` 统计总次数、`exact_match` 命中率、`unit_match` 命中率、按 `planned/frozen` 和 `agreed/disagreed` 的结果分布、按角色一致率及完整分歧列表。
 - **安全与升级**：v10 仅追加 `dispatch_evidence`、`shadow_comparisons` 两表及 4 个索引，兼容保留全部 v9 数据并经完整性与外键核查。`evidence record/verdict` 与 `shadow record/outcome` 仅允许协调者调用（检测到 worker 环境变量时拒绝写入）。证据 notes、shadow `override_reason` 和 outcome notes 在持久化前拒绝明显的凭据赋值、Bearer token 与私钥标记；正常讨论 token 使用或 authorization 流程的非敏感文字不受影响。
+
+### Batch 5 廉价池漂移探针与 Worktree 写隔离
+
+#### 廉价池漂移探针（`mao probe`）
+
+```bash
+# 离线校验随仓发布的固定题集（不打开数据库，篡改即 fail-closed）
+mao probe suite --json
+
+# 协调者规划探针（纯只读、零副作用；默认仅低稀缺池 eligible，频率上限默认 >= 7 天）
+mao probe plan --unit bounded-worker --min-interval-days 7 --max-cases 3 --json
+
+# 可选显式预留池额度（复用现有 pool 事务，永不使用 --adjudication，永不自动派发）
+mao probe plan --unit bounded-worker --reserve --plan-id probe-01 --wave-id w1 --probe-run-id prun-01 --json
+
+# 将探针结果绑定到真实派发与独立判定（同步归因至 Batch 4 evidence 并计算漂移）
+mao probe record --dispatch "$DISPATCH_ID" --unit bounded-worker \
+  --case mech-csv-normalize-01 --probe-run prun-01 --json
+
+# 查询基线、冻结状态、历史与显式基线重置
+mao probe status --stale-only --json
+mao probe list --unit bounded-worker --json
+mao probe reset-baseline --unit bounded-worker --dimension mechanical_execution \
+  --reason "investigated model update and accepted new baseline" --json
+mao probe events --unit bounded-worker --json
+```
+
+常用补充参数：`plan --case` 可重复指定且总数不得超过 `--max-cases`；`--suite-file`/`--expected-sha256` 可用于 `suite`、`plan`、`record`；`list`/`events --limit` 默认 50；`reset-baseline --from-run` 与 `--clear-baseline` 互斥。其余过滤器、阈值与默认值以各子命令 `--help` 为准。
+
+- **版本化题集、打包与哈希封存**：v1 固定题集作为包内资源随包发布（`mao/data/probe-suite-v1.json`，仓库根镜像 `probes/probe-suite-v1.json`，覆盖机械编码 `mechanical_execution`、已知缺陷审查 `defect_recall`、无错放行 `clean_pass`、可核验研究提取 `verifiable_research`，每维 3 题，共 12 题）。读取与入库前校验规范 SHA-256、仓内封存基准、重复 JSON 键以及自由文本中的凭据/URL 凭据（保留正常安全词汇例外），落库后的 `probe_suites.content_json` 在读取和 `reset-baseline` 时也会重新哈希核验；完整性/篡改/重复键/凭据校验均以 `SafetyError`（退出码 7）失败关闭（CLI 参数校验错误返回退出码 2）。
+- **配额安全与盲测预算**：无 `--reserve` 的 `probe plan` 以严格只读、不建库、不迁移的方式打开已有状态库（未初始化或待升级时明确报错）；仅只读预览允许 `--as-of` 模拟时钟。`probe plan --reserve` 在写事务内使用可信当前时间校验审批到期日与频率上限；`probe record` 同样以可信当前时间复核稀缺池审批是否有效，但不执行最小间隔/频率检查——频率上限只约束规划与新预留，不阻止补录结果或迟到 verdict（`--verdict-at` 仅作为历史判定时间写入 `dispatch_evidence`）。默认仅 `scarcity=low` 池可到期执行；`medium`/`high` 稀缺池盲测预算默认为零。只读预览在缺少有效审批时仍正常返回载荷，但 `eligible=false`、`due=false`，`reasons` 含 `scarce_pool_requires_approval` 或 `approval_expired`；只有 `--reserve` 与 `probe record` 会以 `BlockedError` 拒绝。审批必须逐次/逐题提供 `--approver`、`--approval-reason`、`--approval-expiry`，严禁常驻，过期即拒。文档要求的“1 缺陷 + 1 洁净”盲测对由协调者通过显式 `--case` 组合实施；自动切片先按单元 profile 支持的维度及可选 `--dimension` 过滤，再按题集顺序取前 `max_cases` 题。默认最小间隔 7 天，过早规划在预览中返回 `due=false`、`reasons` 含 `frequency_cap` 与 `next_eligible_at`，新预留因此被 `BlockedError` 拒绝；已绑定同一运行的完全一致重放可豁免该频率阻断。显式 `--reserve` 复用 `reserve_pool(..., adjudication=False)` 保护裁决保底，严格绑定全新或完全一致且未释放的同一探针运行（拒绝复用已释放或非探针 `plan_id`）；存在 `probe_runs` 记录时，`probe record` 强制核验 `unit_id`、`effort`、`pool_id`、`suite_sha256` 与计划病例清单（未预留运行仍可正常记录）。
+- **去重与后验证据集成**：`probe record` 仅允许协调者调用，强制每题绑定独立 `dispatch_id`（`idx_probe_results_dispatch` 唯一索引）、核验单元支持的维度以及 `--verdict-source receipt` 对应的真实已核验回执；共享 Phase A 60 天窗口感知判定解析器，防止过期历史失败制造误漂移或阻塞恢复。`mode="probe"` 与 `probe-*` 归因仅保留给 `probe record` 事务路径，禁止手工 `mao evidence record` 预置或修改探针归因；迟到的 `mao evidence verdict` 也会通过同一探针调和路径同步去重与漂移状态。同一 `(unit_id, effort, suite_version, case_id)` 的重复复测完整落库审计并用于漂移比较，但标记 `is_duplicate_case=1` 且绝不增加质量样本 `n`（在 `excluded.duplicate_probe` 中可查）。仅首答计入质量，`INFRA`/`QUOTA`/`TRUNCATION` 与 `CONTRACT_VIOLATION` 绝不扣减质量。
+- **完整探针集与漂移冻结**：同一 `(unit, effort, dimension, suite_version, probe_run_id)` 下该维度全部用例均获得首答独立质量判定（`verified` 或 `refuted`）时构成完整探针集。满足最小样本护栏（默认 `min_drift_n = 3`，可配置下限 `2`）的首次完整集建立基线；后续完整集相对基线通过率下降 `>= 0.20` 或 Beta 下界 `L` 下降 `>= 0.15` 时，标记 `stale=1`（记录原因与时间）并**绝不自动下调基线**。只有达到 `min_drift_n` 的完整集才会持久化评估序号、完成顺序与锚点：`n < min_drift_n` 的完整集返回 `status=insufficient_n`，不更新 `evaluated_runs_json`、`eval_seq` 或锚点。被排除/未核验结果不构成完整集；已评估运行重放以及早于冻结或基线重置的延迟旧集均不可自动解除冻结；仅在冻结之后生成的合格完整探针集或协调者显式 `mao probe reset-baseline` 可解除冻结并写入 `probe_drift_events` 审计日志。`mao registry snapshot` 在同一一致性只读事务中导出 `stale_evidence`；`mao plan` 对过期单元硬过滤（`SKIP` 记 `evidence_stale` 及 `evidence_stale:<dim>`），点名覆盖不可绕过。
+
+旧版 v11 草稿运行的首条结果如果没有保存漂移阈值，追加用例或补录可计入质量的 verdict 会返回 `probe_drift_policy_unknown`。保留旧结果供审计，并用新运行 ID 和明确的阈值重新采集完整探针集。
+
+#### 本地 Git Worktree 写隔离（`mao worktree`）
+
+```bash
+# 为本地仓库在仓库外显式路径创建独立 worktree（仅支持本地仓库，argv-only git）
+mao worktree create --id wt-feat-1 --repo "$REPO" \
+  --path "$WORKTREE_PARENT/wt-feat-1" --branch feat/isolated-1 --base HEAD --json
+mao worktree list --json
+mao worktree show wt-feat-1 --json
+
+# 单写者原子认领与释放（同一 worktree 至多一个活跃写者）
+mao worktree claim wt-feat-1 --task "$TASK_ID" --principal alice --json
+mao worktree release wt-feat-1 --task "$TASK_ID" --principal alice --json
+
+# 可选与本地 worker 集成（非强制；禁止与 --host != local 或非空 --workdir 混用）
+mao worker start --task "$TASK_ID" --agent claude --worktree wt-feat-1 --json
+# 确认执行者退出并验收后释放 worker（自动释放启动时绑定的认领）
+mao worker release "$WORKER_ID" --json
+
+# 保留审查、安全清理或部分失败调和（清理必须显式 --confirm；默认保留分支）
+mao worktree retain wt-feat-1 --reason "keep for review" --json
+mao worktree retain wt-feat-1 --clear --json
+mao worktree remove wt-feat-1 --confirm --json
+mao worktree reconcile wt-feat-1 --json
+```
+
+常用补充参数：`create --existing-branch` 可登记已有本地分支；`claim`/`release` 可用 `--dispatch` 代替 task/principal 属主参数；`mark-stale --reason` 必填，`release --stale` 也必须提供 `--reason`；`list` 支持 `--status`/`--repo`。
+
+旧版 v11 草稿里的 worker 缺少启动时的认领 ID。核实写者退出后，使用原属主参数显式运行 `mao worktree release` 清理这类认领。
+
+- **路径与信任边界**：仅支持本地非裸 Git 仓库；远程主机以及识别为 `scheme://` 或 `user@host:path` 的远程 URL 会明确报错且不回显原始 URL。当前不带 `user@` 的 scp 风格 `host:path` 不会被该规则识别，而会落入本地路径校验；路径不存在时 `repo_not_found` 详情会回显所给字符串，因此不要在 `--repo` 中放入凭据或敏感主机信息。所有 `git` 调用采用 argv 数组、无 shell、最小化无凭据环境及超时限制；需注意本地仓库信任边界——精简环境仍允许执行仓库本地 Git hooks。创建前校验目标路径无 `..` 穿越、无符号链接逃逸、非空目录、不位于源仓库/`.git`/状态目录内、不与已有或已登记 worktree 目录嵌套重叠、分支名合法且未被其他 worktree 检出。认领与 worker 启动会重新校验 no-follow 路径、Git worktree 注册、common dir 与分支身份；删除同样复核 no-follow 路径、注册与 common dir，但以 `require_branch_match=False` 不要求当前分支仍等于台账登记的预期分支（HEAD 与 Git 注册不一致仍会拒绝），因此分支不匹配本身不阻断清理，脏文件、保留态及活跃/过期认领等门禁仍然生效。worker 启动阶段另以 `O_DIRECTORY|O_NOFOLLOW` 文件描述符及 `os.fchdir` 固定工作目录。
+- **单写者不变量与过期处理**：通过 `BEGIN IMMEDIATE` 事务与部分唯一索引 `idx_worktree_claims_one_active` 保证同一 worktree 至多一名活跃写者；同属主重放幂等，竞争认领报错拒绝；释放须精确匹配属主。所有绑定了 worker 的释放路径（含同属主释放及 `mark-stale` 后的 `--stale` 释放）均校验绑定 worker 的进程/进程组活性与退出确认状态，存疑或仍存活的写者保持围栏拒绝释放。确认未拉起子进程的 `spawn_failed`（含 supervisor 内部子进程启动失败）在同一事务中释放认领；`mark-stale`、`worker abandon` 与未确认退出的 `supervisor_crashed`/`startup_timeout` 显式标记 `stale`，禁止新写者静默抢占。
+- **安全清理、部分操作恢复与验收契约协同**：`create` 与 `remove` 在调用 Git 前先在 `BEGIN IMMEDIATE` 中持久化意图状态（`creating`/`removing`），在清理期间阻断并发认领、worker 启动与 `retain`。`remove` 必须传 `--confirm`，拒绝保留态、活跃/过期认领及任何修改、未跟踪或被 Git 忽略的文件（`git status --porcelain --untracked-files=all --ignored`），永不静默 `--force`，移除后实际核验 Git 引用再回报 `branch_retained`。若 Git hook 失败、超时或 SQLite 尾写失败导致部分状态，台账会保留 `creating`/`removing`/`reconcile_needed` 且绝不删除脏工作树，运维人员可通过 `mao worktree show <id>` 检查并以 `mao worktree reconcile <id>` 安全对齐。验收契约 `mao contract create --root <worktree_path>` 可直接指向 worktree 根目录；`contract_runner` 快照已统一忽略 worktree 的 `.git` 文件，`mao contract recheck` 对 worktree 内验后改动正常触发 Tree Drift 降级。
+- **v11 升级**：v11 仅追加 7 张探针/worktree 表及 8 个索引，保留全部 v6–v10 数据。升级前校验完整表列约束、外键及安全唯一索引的实际表/列序/唯一性/部分谓词定义，并仅在显式绑定 worktree 时向 worker 请求哈希写入 `worktree_id`，保持已有 v10 `--request-id` 请求可重放。
 
 ## 10. 分歧裁决表
 

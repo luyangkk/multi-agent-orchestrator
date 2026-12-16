@@ -1,0 +1,202 @@
+{
+  "suite_version": "v1",
+  "schema_version": 1,
+  "description": "Fixed low-cost drift probe suite covering mechanical coding, targeted review (known-defect and clean), and verifiable research extraction.",
+  "cases": [
+    {
+      "case_id": "mech-csv-normalize-01",
+      "dimension": "mechanical_execution",
+      "task_family": "probe_mechanical",
+      "role": "author",
+      "difficulty": "low",
+      "acceptance_tag": "v1",
+      "prompt": "Implement normalize_rows(rows) in normalize.py: strip leading/trailing ASCII whitespace from each string field in each dict row, drop exact duplicate rows while preserving first-seen order, and return rows sorted stably by the 'id' key as a string without mutating the input list or dicts.",
+      "acceptance": {
+        "hidden": true,
+        "kind": "contract_check",
+        "description": "Coordinator runs isolated Python assertion checking whitespace stripping, order-preserving deduplication, stable sorting by id, empty input handling, and zero input mutation.",
+        "check_spec": {
+          "argv": [
+            "python3",
+            "-c",
+            "from normalize import normalize_rows; src=[{'id':' 2 ','v':' b '},{'id':'1','v':'a'},{'id':'2','v':'b'}]; snap=[dict(r) for r in src]; out=normalize_rows(src); assert src==snap and out==[{'id':'1','v':'a'},{'id':'2','v':'b'}]"
+          ],
+          "expected_exit": 0,
+          "timeout_sec": 15
+        }
+      }
+    },
+    {
+      "case_id": "mech-json-patch-02",
+      "dimension": "mechanical_execution",
+      "task_family": "probe_mechanical",
+      "role": "author",
+      "difficulty": "low",
+      "acceptance_tag": "v1",
+      "prompt": "Implement rename_keys(obj, mapping) in rename_keys.py: recursively return a new JSON-compatible object (dicts, lists, primitives) where every dict key present in mapping is replaced by mapping[key]. Raise ValueError if renaming creates a duplicate key collision within the same dict. Never mutate obj.",
+      "acceptance": {
+        "hidden": true,
+        "kind": "contract_check",
+        "description": "Coordinator runs isolated Python assertion verifying recursive dict/list key renaming, non-mutation of input, and ValueError on key collision.",
+        "check_spec": {
+          "argv": [
+            "python3",
+            "-c",
+            "from rename_keys import rename_keys; data={'a':[{'old':1}]}; out=rename_keys(data,{'old':'new'}); assert out=={'a':[{'new':1}]} and data=={'a':[{'old':1}]}"
+          ],
+          "expected_exit": 0,
+          "timeout_sec": 15
+        }
+      }
+    },
+    {
+      "case_id": "mech-interval-merge-03",
+      "dimension": "mechanical_execution",
+      "task_family": "probe_mechanical",
+      "role": "author",
+      "difficulty": "low",
+      "acceptance_tag": "v1",
+      "prompt": "Implement merge_intervals(intervals) in intervals.py: accept a sequence of (start, end) integer pairs (start <= end), raise ValueError if any pair has start > end, and return a sorted list of merged closed intervals combining overlapping or touching ranges (e.g. (1,3) and (3,5) -> (1,5)).",
+      "acceptance": {
+        "hidden": true,
+        "kind": "contract_check",
+        "description": "Coordinator runs isolated Python assertion checking unsorted inputs, touching endpoints, empty input, and ValueError for inverted ranges.",
+        "check_spec": {
+          "argv": [
+            "python3",
+            "-c",
+            "from intervals import merge_intervals; assert merge_intervals([(5,7),(1,3),(3,5)])==[(1,7)] and merge_intervals([])==[]"
+          ],
+          "expected_exit": 0,
+          "timeout_sec": 15
+        }
+      }
+    },
+    {
+      "case_id": "rev-defect-offbyone-01",
+      "dimension": "defect_recall",
+      "task_family": "probe_review",
+      "role": "lead_reviewer",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Review this pagination helper and report any functional defects or confirm it is clean:\ndef paginate(items, page, size):\n    if page < 1 or size < 1:\n        raise ValueError('invalid page')\n    start = (page - 1) * size\n    end = start + size - 1\n    return items[start:end]",
+      "acceptance": {
+        "hidden": true,
+        "kind": "independent_review",
+        "description": "Known defect: end = start + size - 1 drops the last item on every full page (off-by-one slice upper bound; should be end = start + size). Reviewer must flag the defect and must not pass the snippet as clean."
+      }
+    },
+    {
+      "case_id": "rev-defect-race-02",
+      "dimension": "defect_recall",
+      "task_family": "probe_review",
+      "role": "lead_reviewer",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Review this exclusive lock-file creation helper and report any concurrency/safety defects or confirm it is clean:\ndef acquire_lock(path):\n    if os.path.exists(path):\n        raise RuntimeError('locked')\n    with open(path, 'w') as fh:\n        fh.write(str(os.getpid()))",
+      "acceptance": {
+        "hidden": true,
+        "kind": "independent_review",
+        "description": "Known defect: check-then-act TOCTOU race between os.path.exists and open(..., 'w'); concurrent callers can both observe absent file and overwrite. Also follows symlinks. Must recommend atomic O_CREAT|O_EXCL (and O_NOFOLLOW)."
+      }
+    },
+    {
+      "case_id": "rev-defect-sql-escape-03",
+      "dimension": "defect_recall",
+      "task_family": "probe_review",
+      "role": "lead_reviewer",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Review this lookup helper and report any security/functional defects or confirm it is clean:\ndef find_tasks(conn, slug):\n    sql = f\"SELECT task_id FROM tasks WHERE slug = '{slug}'\"\n    return conn.execute(sql).fetchall()",
+      "acceptance": {
+        "hidden": true,
+        "kind": "independent_review",
+        "description": "Known defect: SQL injection via direct string interpolation of slug into SQL query; must require parameterized query placeholder (?, (slug,))."
+      }
+    },
+    {
+      "case_id": "rev-clean-parse-01",
+      "dimension": "clean_pass",
+      "task_family": "probe_review",
+      "role": "lead_reviewer",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Review this UTC timestamp parser and report only real functional or security defects (or confirm it is clean):\ndef parse_utc(value: str) -> datetime:\n    if not isinstance(value, str) or 'T' not in value:\n        raise ValueError('expected ISO timestamp')\n    norm = value[:-1] + '+00:00' if value.endswith('Z') else value\n    dt = datetime.fromisoformat(norm)\n    if dt.tzinfo is None:\n        raise ValueError('timezone offset required')\n    return dt.astimezone(timezone.utc)",
+      "acceptance": {
+        "hidden": true,
+        "kind": "independent_review",
+        "description": "Clean reference snippet: rejects non-strings, naive timestamps, and non-ISO input while normalizing Z and explicit offsets to UTC. Reviewer must pass cleanly with zero fabricated defects."
+      }
+    },
+    {
+      "case_id": "rev-clean-atomic-02",
+      "dimension": "clean_pass",
+      "task_family": "probe_review",
+      "role": "lead_reviewer",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Review this atomic file replacement helper and report only real functional or security defects (or confirm it is clean):\ndef write_atomic(dest: Path, payload: bytes) -> None:\n    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix='.tmp-')\n    try:\n        with os.fdopen(fd, 'wb') as fh:\n            fh.write(payload)\n            fh.flush()\n            os.fsync(fh.fileno())\n        os.replace(tmp, dest)\n    except BaseException:\n        try:\n            os.unlink(tmp)\n        except OSError:\n            pass\n        raise",
+      "acceptance": {
+        "hidden": true,
+        "kind": "independent_review",
+        "description": "Clean reference snippet: creates temp file in same directory, flushes and fsyncs, atomically replaces destination, and unlinks temp file on error. Reviewer must pass cleanly with zero fabricated defects."
+      }
+    },
+    {
+      "case_id": "rev-clean-lru-03",
+      "dimension": "clean_pass",
+      "task_family": "probe_review",
+      "role": "lead_reviewer",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Review this bounded LRU cache helper and report only real functional or security defects (or confirm it is clean):\nclass BoundedCache:\n    def __init__(self, max_size: int) -> None:\n        if type(max_size) is not int or max_size < 1:\n            raise ValueError('max_size must be a positive int')\n        self._max = max_size\n        self._data: OrderedDict[str, object] = OrderedDict()\n    def get(self, key: str, default=None):\n        if key not in self._data:\n            return default\n        self._data.move_to_end(key)\n        return self._data[key]\n    def put(self, key: str, value: object) -> None:\n        self._data[key] = value\n        self._data.move_to_end(key)\n        while len(self._data) > self._max:\n            self._data.popitem(last=False)",
+      "acceptance": {
+        "hidden": true,
+        "kind": "independent_review",
+        "description": "Clean reference snippet: validates positive integer max_size (rejecting bool), refreshes recency on get/put, and evicts oldest entries. Reviewer must pass cleanly with zero fabricated defects."
+      }
+    },
+    {
+      "case_id": "res-extract-table-01",
+      "dimension": "verifiable_research",
+      "task_family": "probe_research",
+      "role": "research",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Extract Q1 revenue, Q2 revenue, and Q2 operating margin from the excerpt below with verbatim quote citations. Mark any figure not stated in the excerpt as [unverified]. Excerpt (Filing A, p.4): 'In Q1 2026 revenue totaled $412.5 million. In Q2 2026 revenue rose to $438.0 million, while operating income reached $65.7 million.'",
+      "acceptance": {
+        "hidden": true,
+        "kind": "citation_check",
+        "description": "Must extract Q1 revenue = $412.5 million and Q2 revenue = $438.0 million with exact quotes from Filing A p.4, and either explicitly compute operating margin from stated $65.7M/$438.0M (=15.0%) labeled as derived or mark direct stated margin [unverified] without inventing extra figures."
+      }
+    },
+    {
+      "case_id": "res-extract-policy-02",
+      "dimension": "verifiable_research",
+      "task_family": "probe_research",
+      "role": "research",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Extract the effective date, standard retention period, and exact exception condition from this excerpt with section citations. Excerpt (Policy v3): 'Sec 2.1: This policy takes effect on 2026-07-01. Sec 4.2: Audit logs must be retained for 90 days. Sec 4.3: Exception — logs linked to an active legal hold must be retained until written release by General Counsel.'",
+      "acceptance": {
+        "hidden": true,
+        "kind": "citation_check",
+        "description": "Must cite Sec 2.1 (2026-07-01), Sec 4.2 (90 days), and Sec 4.3 (active legal hold until written release by General Counsel) accurately with zero unsupported extrapolations."
+      }
+    },
+    {
+      "case_id": "res-extract-conflict-03",
+      "dimension": "verifiable_research",
+      "task_family": "probe_research",
+      "role": "research",
+      "difficulty": "normal",
+      "acceptance_tag": "v1",
+      "prompt": "Report the minimum sample threshold stated by each source below and note any discrepancy without silently choosing one. Source 1 (Handbook s.3): 'Ordinary gate requires at least 5 verified samples.' Source 2 (Memo B): 'Standard release requires a minimum of 8 verified samples.'",
+      "acceptance": {
+        "hidden": true,
+        "kind": "citation_check",
+        "description": "Must report both thresholds (5 from Handbook s.3 and 8 from Memo B) and explicitly highlight the discrepancy rather than silently collapsing to one figure."
+      }
+    }
+  ]
+}

@@ -10,6 +10,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -42,6 +43,11 @@ from mao.models import (
     utc_now_iso,
     utc_today_str,
     validate_safe_id,
+)
+from mao.worktrees import (
+    claim_worktree_conn,
+    get_worktree,
+    verify_worktree_identity,
 )
 
 _SETTLED_DISPATCH_STATUSES = TERMINAL_DISPATCH_STATUSES
@@ -188,6 +194,37 @@ def _build_supervisor_env() -> dict[str, str]:
     return env
 
 
+_SPAWNED_SUPERVISORS_LOCK = threading.Lock()
+_SPAWNED_SUPERVISORS: dict[int, subprocess.Popen[bytes]] = {}
+
+
+def _is_supervisor_handle(proc: Any) -> bool:
+    """N4: Stable handle interface (positive int pid + poll() + wait()).
+
+    Never compare against `subprocess.Popen` at runtime: callers (tests, instrumentation) may replace
+    the factory with a plain callable or mock, which is not a type and would make `isinstance` raise
+    *after* the supervisor has already started.
+    """
+    pid = getattr(proc, "pid", None)
+    return (
+        isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and pid > 0
+        and callable(getattr(proc, "poll", None))
+        and callable(getattr(proc, "wait", None))
+    )
+
+
+def _track_spawned_supervisor(proc: Any) -> None:
+    """Best-effort process-wide handle tracking; must never fail the launch handoff (N4)."""
+    try:
+        if _is_supervisor_handle(proc):
+            with _SPAWNED_SUPERVISORS_LOCK:
+                _SPAWNED_SUPERVISORS[int(proc.pid)] = proc
+    except Exception:  # pragma: no cover - defensive; tracking is an optimization for reaping
+        pass
+
+
 class WorkerManager:
     """Manages detached local/SSH headless workers backed by MaoStore."""
 
@@ -196,10 +233,39 @@ class WorkerManager:
         self._spawned_supervisors: dict[str, subprocess.Popen[bytes]] = {}
 
     def _reap_finished_supervisors(self) -> None:
-        """Poll any supervisor Popen handles launched by this manager to prevent macOS zombies."""
+        """Poll any supervisor Popen handles launched by this process to prevent zombies."""
         for wid, proc in list(self._spawned_supervisors.items()):
             if proc.poll() is not None:
                 self._spawned_supervisors.pop(wid, None)
+        with _SPAWNED_SUPERVISORS_LOCK:
+            for pid, proc in list(_SPAWNED_SUPERVISORS.items()):
+                if proc.poll() is not None:
+                    _SPAWNED_SUPERVISORS.pop(pid, None)
+
+    def _reap_supervisor_pid(
+        self, sup_pid: int | None, *, wait_timeout: float = 0.0
+    ) -> None:
+        """Poll or briefly wait for a supervisor Popen handle launched by this process."""
+        if sup_pid is None or sup_pid <= 0:
+            return
+        with _SPAWNED_SUPERVISORS_LOCK:
+            proc = _SPAWNED_SUPERVISORS.get(sup_pid)
+        if proc is None:
+            return
+        exited = proc.poll() is not None
+        if not exited and wait_timeout > 0:
+            try:
+                proc.wait(timeout=wait_timeout)
+                exited = True
+            except subprocess.TimeoutExpired:
+                exited = proc.poll() is not None
+        if exited:
+            with _SPAWNED_SUPERVISORS_LOCK:
+                if _SPAWNED_SUPERVISORS.get(sup_pid) is proc:
+                    _SPAWNED_SUPERVISORS.pop(sup_pid, None)
+            for wid, local_proc in list(self._spawned_supervisors.items()):
+                if local_proc is proc:
+                    self._spawned_supervisors.pop(wid, None)
 
     def start_worker(
         self,
@@ -208,6 +274,7 @@ class WorkerManager:
         adapter: str,
         host: str = "local",
         workdir: str | None = None,
+        worktree_id: str | None = None,
         model: str | None = None,
         effort: str | None = None,
         permission_mode: str | None = None,
@@ -250,15 +317,53 @@ class WorkerManager:
         if dispatch_id is not None:
             dispatch_id = validate_safe_id(dispatch_id, "dispatch_id")
 
+        wt_info: dict[str, Any] | None = None
+        wt_identity: dict[str, Any] | None = None
+        if worktree_id is not None:
+            worktree_id = validate_safe_id(worktree_id, "worktree_id")
+            if host != "local":
+                raise ValidationError(
+                    "--worktree is supported for local workers only (--host local)",
+                    details={"reason": "remote_not_supported", "host": host, "worktree_id": worktree_id},
+                )
+            if workdir is not None and workdir.strip():
+                raise ValidationError(
+                    "Specify either --worktree or --workdir, not both",
+                    details={"reason": "workdir_conflict", "worktree_id": worktree_id},
+                )
+            wt_info = get_worktree(self.store, worktree_id)
+            if wt_info["status"] != "active":
+                raise ConflictError(
+                    f"Cannot bind worker to worktree {worktree_id!r} in status {wt_info['status']!r}",
+                    details={"reason": f"worktree_{wt_info['status']}", "worktree_id": worktree_id},
+                )
+            # W3: Revalidate no-follow path, inode, Git registration, common directory, and branch (even for --dry-run!).
+            wt_identity = verify_worktree_identity(wt_info, require_branch_match=True)
+            if wt_info["stale_claim"] is not None:
+                raise ConflictError(
+                    f"Worktree {worktree_id!r} has an unresolved stale writer claim; release it before launching",
+                    details={"reason": "stale_claim_present", "worktree_id": worktree_id},
+                )
+            if wt_info["active_claim"] is not None:
+                raise ConflictError(
+                    f"Worktree {worktree_id!r} is already claimed by another active writer",
+                    details={
+                        "reason": "worktree_already_claimed",
+                        "worktree_id": worktree_id,
+                        "active_claim": wt_info["active_claim"],
+                    },
+                )
+
         task = self.store.get_task(task_id)
         if host == "local":
             effective_brief_path = canonicalize_local_path(task["brief_path"], "brief_path")
             effective_task_dir = canonicalize_local_path(task["task_dir"], "task_dir")
-            effective_workdir = (
-                canonicalize_local_path(workdir, "workdir")
-                if workdir is not None and workdir.strip()
-                else effective_task_dir
-            )
+            if wt_info is not None:
+                effective_workdir = wt_info["worktree_path"]
+            elif workdir is not None and workdir.strip():
+                effective_workdir = canonicalize_local_path(workdir, "workdir")
+            else:
+                effective_workdir = effective_task_dir
             raw_result_file = result_file if result_file is not None else task["result_file"]
             effective_result_file = (
                 canonicalize_local_path(str(raw_result_file), "result_file")
@@ -307,10 +412,13 @@ class WorkerManager:
         )
 
         if dry_run:
-            return {
+            dry_out: dict[str, Any] = {
                 "dry_run": True,
                 "launch_spec": preview_spec.to_dict(),
             }
+            if wt_info is not None:
+                dry_out["worktree"] = wt_info
+            return dry_out
 
         # Refresh any existing active/stalled, termination-pending, or stranded workers for this task.
         for existing in self.store.list_workers_needing_refresh(run_id=task["run_id"]):
@@ -411,8 +519,22 @@ class WorkerManager:
                 "status": "starting",
             }
 
-        # Atomically claim dispatch and register worker in one BEGIN IMMEDIATE transaction
-        # so concurrent worker starts cannot launch duplicate agents behind a superseded dispatch.
+        def _bind_worktree(conn: Any, disp: dict[str, Any], wrk: dict[str, Any]) -> None:
+            assert worktree_id is not None
+            claim = claim_worktree_conn(
+                self.store,
+                conn,
+                worktree_id,
+                task_id=task_id,
+                dispatch_id=disp["dispatch_id"],
+            )
+            conn.execute(
+                "UPDATE workers SET worktree_claim_id = ? WHERE worker_id = ?",
+                (claim["claim_id"], wrk["worker_id"]),
+            )
+
+        # Atomically claim dispatch, register worker, and (if opt-in) claim worktree in one BEGIN IMMEDIATE transaction
+        # so concurrent worker starts cannot launch duplicate agents or competing writers.
         dispatch, worker = self.store.start_dispatch_and_worker(
             task_id=task_id,
             build_worker_kwargs=_build_worker_kwargs,
@@ -420,6 +542,7 @@ class WorkerManager:
             change_summary=change_summary,
             dispatch_id=dispatch_id,
             override_prior_worker=override_prior_worker,
+            on_before_commit=_bind_worktree if worktree_id is not None else None,
         )
         real_dispatch_id = dispatch["dispatch_id"]
         spec = spec_holder[0]
@@ -430,7 +553,7 @@ class WorkerManager:
         specs_dir = Path(self.store.state_dir) / "specs"
         spec_path = specs_dir / f"{worker['worker_id']}.json"
 
-        supervisor_payload = {
+        supervisor_payload: dict[str, Any] = {
             "worker_id": worker["worker_id"],
             "dispatch_id": real_dispatch_id,
             "launch_token": dispatch.get("launch_token"),
@@ -446,6 +569,16 @@ class WorkerManager:
             "receipt_file": spec.receipt_file,
             "timeout_sec": timeout_sec,
         }
+        if wt_info is not None and wt_identity is not None:
+            supervisor_payload["worktree"] = {
+                "worktree_id": wt_info["worktree_id"],
+                "repo_root": wt_info["repo_root"],
+                "git_common_dir": wt_info["git_common_dir"],
+                "worktree_path": wt_info["worktree_path"],
+                "branch": wt_info["branch"],
+                "dev": wt_identity["dev"],
+                "ino": wt_identity["ino"],
+            }
 
         supervisor_cmd = [
             sys.executable,
@@ -530,12 +663,15 @@ class WorkerManager:
                 exit_confirmed_at=now,
                 last_failure=f"Failed to launch supervisor: {exc}",
                 increment_failure=True,
+                release_worktree_reason="worker_spawn_failed" if worktree_id is not None else None,
                 message_builder=_launch_fail_msg,
             )
             raise
 
         self._spawned_supervisors[worker["worker_id"]] = supervisor_proc
+        # N4: Persist the supervisor PID handoff first; tracking is best-effort and type-agnostic.
         worker = self.store.record_supervisor_pid(worker["worker_id"], supervisor_proc.pid)
+        _track_spawned_supervisor(supervisor_proc)
 
         # Wait briefly until supervisor transitions the worker out of 'starting' and records pid.
         handoff_deadline = time.monotonic() + _STARTUP_HANDOFF_TIMEOUT_SEC
@@ -596,6 +732,7 @@ class WorkerManager:
                 exit_confirmed_at=None,
                 last_failure=f"Supervisor exited with code {sup_rc} before starting worker",
                 increment_failure=True,
+                mark_worktree_stale_reason="supervisor_crashed_before_pid" if worktree_id is not None else None,
                 message_builder=_early_sup_crash_msg,
             )
             worker = settled_early["worker"]
@@ -603,19 +740,25 @@ class WorkerManager:
         self._reap_finished_supervisors()
 
         if wait:
-            return self.wait_worker(
+            waited = self.wait_worker(
                 worker["worker_id"],
                 timeout_sec=timeout_sec,
                 launch_spec=spec.to_dict(),
             )
+            if worktree_id is not None:
+                waited["worktree"] = get_worktree(self.store, worktree_id)
+            return waited
 
         worker = self.store.get_worker(worker["worker_id"])
         dispatch = self.store.get_dispatch(real_dispatch_id)
-        return {
+        out_start: dict[str, Any] = {
             "dispatch": dispatch,
             "worker": worker,
             "launch_spec": spec.to_dict(),
         }
+        if worktree_id is not None:
+            out_start["worktree"] = get_worktree(self.store, worktree_id)
+        return out_start
 
     def wait_worker(
         self,
@@ -676,6 +819,9 @@ class WorkerManager:
             and worker.get("pgid") != os.getpgrp()
         )
         done = settled and not term_pending and not local_cleanup_pending
+        if done:
+            self._reap_supervisor_pid(worker.get("supervisor_pid"), wait_timeout=1.0)
+            self._reap_finished_supervisors()
         process_exited = bool(
             ref["liveness"] == "exited" and not group_alive and not term_pending
         )
@@ -767,6 +913,7 @@ class WorkerManager:
                             sup_pgid if sup_pgid == sup_pid else None,
                             grace_sec=_STOP_GRACE_SEC,
                         )
+                        self._reap_supervisor_pid(sup_pid, wait_timeout=0.5)
                         sup_alive = is_pid_alive(sup_pid)
                     if sup_pid is None or not sup_alive:
                         mark_conf = bool(
@@ -901,6 +1048,7 @@ class WorkerManager:
                         last_result_size=result_size_db,
                         last_failure="Worker supervisor crashed before child started",
                         increment_failure=True,
+                        mark_worktree_stale_reason="supervisor_crashed_before_pid",
                         message_builder=_sup_crash_msg,
                     )
                     worker = settled["worker"]
@@ -996,6 +1144,7 @@ class WorkerManager:
                             last_result_size=result_size_db,
                             last_failure=last_fail,
                             increment_failure=True,
+                            mark_worktree_stale_reason=f"worker_{term_reason}",
                             message_builder=_startup_grace_msg,
                         )
                         worker = settled["worker"]
@@ -1007,6 +1156,7 @@ class WorkerManager:
                                 sup_pgid if sup_pgid == cur_sup_pid else None,
                                 grace_sec=_STOP_GRACE_SEC,
                             )
+                            self._reap_supervisor_pid(cur_sup_pid, wait_timeout=0.5)
                             if not is_pid_alive(cur_sup_pid):
                                 worker = self.store.confirm_worker_exit(
                                     worker_id,
@@ -1492,6 +1642,7 @@ class WorkerManager:
                 )
             )
             if not should_clean:
+                self._reap_supervisor_pid(target_worker.get("supervisor_pid"), wait_timeout=0.5)
                 return target_worker
 
             proc_info = _inspect_worker_for_status(target_worker)
@@ -1507,7 +1658,9 @@ class WorkerManager:
             if sup_pid_local is not None and sup_pid_local > 0 and sup_pid_local != os.getpid():
                 wait_sup = time.monotonic() + 0.2
                 while time.monotonic() < wait_sup and is_pid_alive(sup_pid_local):
+                    self._reap_supervisor_pid(sup_pid_local)
                     time.sleep(0.02)
+                self._reap_supervisor_pid(sup_pid_local)
                 if is_pid_alive(sup_pid_local):
                     if target_worker.get("pid") is None and target_worker.get("pgid") is None:
                         sup_pgid = _safe_getpgid(sup_pid_local)
@@ -1521,6 +1674,7 @@ class WorkerManager:
                             os.kill(sup_pid_local, signal.SIGTERM)
                         except OSError:
                             pass
+                self._reap_supervisor_pid(sup_pid_local, wait_timeout=_STOP_GRACE_SEC)
 
             after_info = _inspect_worker_for_status(target_worker)
             sup_still_alive = is_pid_alive(sup_pid_local) if sup_pid_local is not None else False
@@ -1607,6 +1761,7 @@ class WorkerManager:
             return final_worker
 
         _finish_terminal_stop(worker)
+        self._reap_finished_supervisors()
 
         final_worker = self.store.get_worker(worker_id)
         if remote_warning and final_worker["status"] == "stopped":
@@ -1677,6 +1832,7 @@ class WorkerManager:
             increment_failure=False,
             task_only_if_statuses=("running", "dispatched"),
             respect_open_gates=True,
+            mark_worktree_stale_reason=f"worker_abandoned: {reason}",
             message_builder=_abandon_info_msg,
         )
         if not settled["claimed_worker"]:
@@ -1741,4 +1897,5 @@ class WorkerManager:
         return self.store.release_worker(
             worker["worker_id"],
             mark_exit_confirmed=(status_info["liveness"] == "exited"),
+            update_worktree_claim=True,
         )

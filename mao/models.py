@@ -14,7 +14,7 @@ from typing import Any
 
 from mao.errors import SafetyError, ValidationError
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCARCITY = ("low", "medium", "high")
 

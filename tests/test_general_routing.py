@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -31,6 +32,22 @@ class RoutingTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.state = self.root / "state"
+
+    def rebuild_draft_table(self, store, table, omitted_column):
+        """Create a draft schema fixture on SQLite versions without ALTER TABLE DROP COLUMN."""
+        create_prefix = f"CREATE TABLE IF NOT EXISTS {table} ("
+        ddl = next(sql for sql in _SCHEMA_STATEMENTS if sql.strip().startswith(create_prefix))
+        ddl = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith(f"{omitted_column} "))
+        ddl = re.sub(r",(\s*\))\s*$", r"\1", ddl)
+        with closing(store._open_connection(foreign_keys=False)) as conn, conn:
+            conn.execute("BEGIN")
+            indexes = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+                (table,),
+            ).fetchall()
+            store._rebuild_table_preserving_columns(conn, table, ddl)
+            for index in indexes:
+                conn.execute(index["sql"])
 
     def cli(self, *args, code=0):
         stdout, stderr = io.StringIO(), io.StringIO()

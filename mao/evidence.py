@@ -133,6 +133,7 @@ def record_evidence(
     verdict_source: str | None = None,
     verdict_at: str | None = None,
     notes: str = "",
+    _allow_probe_mode: bool = False,
 ) -> dict[str, Any]:
     """Bind routing attribution (and optional independent non-contract verdict) to a dispatch."""
     _coordinator_only()
@@ -142,6 +143,14 @@ def record_evidence(
     require(role in EVIDENCE_ROLES, f"role must be one of {', '.join(EVIDENCE_ROLES)}")
     require(dimension in EVIDENCE_DIMENSIONS, f"dimension must be one of {', '.join(EVIDENCE_DIMENSIONS)}")
     identifier(mode, "mode")
+    if not _allow_probe_mode and (
+        mode == "probe"
+        or (isinstance(acceptance_version, str) and acceptance_version.startswith("probe-"))
+    ):
+        raise ConflictError(
+            "Probe evidence attribution is reserved for the transactional 'mao probe record' path",
+            details={"reason": "probe_mode_reserved", "dispatch_id": dispatch_id},
+        )
     deadline = _validate_deadline(deadline_seconds)
     for field_name, val in (
         ("acceptance_version", acceptance_version),
@@ -226,6 +235,22 @@ def record_evidence(
                 f"effort {resolved_effort!r} is not declared on unit {unit_id!r} (allowed: {', '.join(allowed_tiers)})",
             )
 
+        probe_row = conn.execute(
+            "SELECT unit_id, effort, task_family, role, dimension, suite_version, suite_sha256, case_id "
+            "FROM probe_results WHERE dispatch_id = ? LIMIT 1",
+            (dispatch_id,),
+        ).fetchone()
+        if probe_row is not None and not _allow_probe_mode:
+            raise ConflictError(
+                f"Dispatch {dispatch_id!r} is a recorded probe execution; manual evidence attribution "
+                "cannot modify or add attributions on probe dispatches",
+                details={
+                    "reason": "probe_attribution_mismatch",
+                    "dispatch_id": dispatch_id,
+                    "case_id": probe_row["case_id"],
+                },
+            )
+
         existing = conn.execute(
             "SELECT * FROM dispatch_evidence WHERE dispatch_id = ? AND dimension = ?",
             (dispatch_id, dimension),
@@ -286,6 +311,13 @@ def record_evidence(
         return dict(_deserialize_attribution(row), replayed=False)
 
 
+def _has_probe_attribution_label(row: sqlite3.Row) -> bool:
+    acceptance = row["acceptance_version"]
+    return not row["legacy_probe_label"] and (
+        row["mode"] == "probe" or (isinstance(acceptance, str) and acceptance.startswith("probe-"))
+    )
+
+
 def record_verdict(
     store: MaoStore,
     *,
@@ -336,6 +368,25 @@ def record_verdict(
 
         final_at = verdict_at or utc_now_iso()
         final_notes = row["notes"] if notes is None else notes
+
+        probe_row = conn.execute(
+            "SELECT * FROM probe_results WHERE dispatch_id = ? LIMIT 1",
+            (dispatch_id,),
+        ).fetchone()
+        if _has_probe_attribution_label(row) or probe_row is not None:
+            from mao.probes import reconcile_probe_verdict_conn
+
+            return reconcile_probe_verdict_conn(
+                store,
+                conn,
+                attribution_row=row,
+                probe_row=probe_row,
+                verdict=verdict,
+                verdict_source=resolved_source,
+                verdict_at=final_at,
+                notes=final_notes,
+            )
+
         conn.execute(
             "UPDATE dispatch_evidence SET verdict = ?, verdict_source = ?, verdict_at = ?, notes = ? "
             "WHERE attribution_id = ?",
@@ -485,6 +536,287 @@ def _validate_filters(
     return clauses, params, active
 
 
+def resolve_dispatch_quality_outcome(
+    *,
+    attempt: int,
+    retry_of: str | None,
+    ledger_entries: list[dict[str, Any]],
+    contract_info: dict[str, Any] | None,
+    explicit_verdict: str | None,
+    explicit_verdict_at: str | None,
+    attribution_created_at: str | None,
+    receipt_outcome: str | None,
+    receipt_verification_status: str | None,
+    receipt_verified_at: str | None,
+    receipt_created_at: str | None,
+    dispatch_ended_at: str | None,
+    dispatch_created_at: str | None,
+    since_dt: datetime,
+    as_of_dt: datetime,
+) -> dict[str, Any]:
+    """Shared Phase A window-aware quality outcome resolver used by evidence stats and probes."""
+    if int(attempt) != 1 or retry_of is not None:
+        return {
+            "category": "retry",
+            "quality_outcome": None,
+            "exclusion_reason": "retry",
+            "verdict": "unverified",
+            "source": "none",
+            "in_window_qual": False,
+        }
+
+    # Only in-window ledger events take precedence over a current independent sample.
+    all_cv_entries = [e for e in ledger_entries if e["failure_class"] == "CONTRACT_VIOLATION"]
+    all_op_entries = [
+        e for e in ledger_entries if e["failure_class"] in ("INFRA", "QUOTA", "TRUNCATION")
+    ]
+    all_qual_entries = [
+        e for e in ledger_entries
+        if e["failure_class"] == "QUALITY" and e["source"] == "manual"
+    ]
+    cv_entries = [
+        e for e in all_cv_entries
+        if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
+    ]
+    op_entries = [
+        e for e in all_op_entries
+        if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
+    ]
+    qual_entries = [
+        e for e in all_qual_entries
+        if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
+    ]
+    has_outside_ledger_precedence = bool(
+        all_cv_entries or all_op_entries or all_qual_entries
+    )
+    in_window_qual = bool(qual_entries)
+
+    # 1a. CONTRACT_VIOLATION -> separate compliance_rate, never deducts quality.
+    if cv_entries or (contract_info and contract_info["kind"] == "contract_violation"):
+        ev_ts = _parse_ts(
+            contract_info["verified_at"]
+            if (contract_info and contract_info["kind"] == "contract_violation")
+            else cv_entries[-1]["created_at"]
+        )
+        if not _in_range(ev_ts, since_dt, as_of_dt):
+            return {
+                "category": "outside_window",
+                "quality_outcome": None,
+                "exclusion_reason": "outside_window",
+                "verdict": "unverified",
+                "source": "none",
+                "in_window_qual": in_window_qual,
+            }
+        return {
+            "category": "contract_violation",
+            "quality_outcome": None,
+            "exclusion_reason": "contract_violation",
+            "verdict": "refuted",
+            "source": "contract" if (contract_info and contract_info["kind"] == "contract_violation") else "ledger",
+            "in_window_qual": in_window_qual,
+        }
+
+    # 1b. Operational failures (INFRA / QUOTA / TRUNCATION) NEVER deduct quality.
+    if op_entries:
+        ev_ts = _parse_ts(op_entries[-1]["created_at"])
+        if not _in_range(ev_ts, since_dt, as_of_dt):
+            return {
+                "category": "outside_window",
+                "quality_outcome": None,
+                "exclusion_reason": "outside_window",
+                "verdict": "unverified",
+                "source": "none",
+                "in_window_qual": in_window_qual,
+            }
+        classes = {e["failure_class"] for e in op_entries}
+        op_key = "infra" if "INFRA" in classes else ("quota" if "QUOTA" in classes else "truncation")
+        return {
+            "category": op_key,
+            "quality_outcome": None,
+            "exclusion_reason": op_key,
+            "verdict": "unverified",
+            "source": "ledger",
+            "in_window_qual": in_window_qual,
+        }
+
+    # 1c. Sealed contract verdict takes precedence when present (in-window manual QUALITY refutation fails closed).
+    if contract_info is not None:
+        if contract_info["kind"] == "verified" and qual_entries:
+            ev_ts = _parse_ts(qual_entries[-1]["created_at"])
+            if not _in_range(ev_ts, since_dt, as_of_dt):
+                return {
+                    "category": "outside_window",
+                    "quality_outcome": None,
+                    "exclusion_reason": "outside_window",
+                    "verdict": "unverified",
+                    "source": "none",
+                    "in_window_qual": in_window_qual,
+                }
+            return {
+                "category": "refuted",
+                "quality_outcome": "refuted",
+                "exclusion_reason": None,
+                "verdict": "refuted",
+                "source": "manual_quality_ledger",
+                "in_window_qual": in_window_qual,
+            }
+        ev_ts = _parse_ts(contract_info["verified_at"])
+        if not _in_range(ev_ts, since_dt, as_of_dt):
+            return {
+                "category": "outside_window",
+                "quality_outcome": None,
+                "exclusion_reason": "outside_window",
+                "verdict": "unverified",
+                "source": "none",
+                "in_window_qual": in_window_qual,
+            }
+        if contract_info["kind"] == "verified":
+            return {
+                "category": "verified",
+                "quality_outcome": "verified",
+                "exclusion_reason": None,
+                "verdict": "verified",
+                "source": "contract",
+                "in_window_qual": in_window_qual,
+            }
+        if contract_info["kind"] == "quality_refuted":
+            return {
+                "category": "refuted",
+                "quality_outcome": "refuted",
+                "exclusion_reason": None,
+                "verdict": "refuted",
+                "source": "contract",
+                "in_window_qual": in_window_qual,
+            }
+        return {
+            "category": "unverified",
+            "quality_outcome": None,
+            "exclusion_reason": "unverified",
+            "verdict": "unverified",
+            "source": "contract",
+            "in_window_qual": in_window_qual,
+        }
+
+    # 1d. Manual QUALITY failure ledger entry (e.g. independent review refutation).
+    if qual_entries:
+        ev_ts = _parse_ts(qual_entries[-1]["created_at"])
+        if not _in_range(ev_ts, since_dt, as_of_dt):
+            return {
+                "category": "outside_window",
+                "quality_outcome": None,
+                "exclusion_reason": "outside_window",
+                "verdict": "unverified",
+                "source": "none",
+                "in_window_qual": in_window_qual,
+            }
+        return {
+            "category": "refuted",
+            "quality_outcome": "refuted",
+            "exclusion_reason": None,
+            "verdict": "refuted",
+            "source": "manual_quality_ledger",
+            "in_window_qual": in_window_qual,
+        }
+
+    # 1e. Explicit independent non-contract verdict (review/adjudication/research).
+    if explicit_verdict is not None:
+        ev_ts = _parse_ts(explicit_verdict_at or attribution_created_at)
+        if not _in_range(ev_ts, since_dt, as_of_dt):
+            return {
+                "category": "outside_window",
+                "quality_outcome": None,
+                "exclusion_reason": "outside_window",
+                "verdict": "unverified",
+                "source": "none",
+                "in_window_qual": in_window_qual,
+            }
+        if explicit_verdict == "verified":
+            return {
+                "category": "verified",
+                "quality_outcome": "verified",
+                "exclusion_reason": None,
+                "verdict": "verified",
+                "source": "explicit",
+                "in_window_qual": in_window_qual,
+            }
+        if explicit_verdict == "refuted":
+            return {
+                "category": "refuted",
+                "quality_outcome": "refuted",
+                "exclusion_reason": None,
+                "verdict": "refuted",
+                "source": "explicit",
+                "in_window_qual": in_window_qual,
+            }
+        return {
+            "category": "unverified",
+            "quality_outcome": None,
+            "exclusion_reason": "unverified",
+            "verdict": "unverified",
+            "source": "explicit",
+            "in_window_qual": in_window_qual,
+        }
+
+    # 1f. Verified completion receipt (independent verification only; internal-only excluded).
+    if receipt_outcome is not None:
+        ev_ts = _parse_ts(receipt_verified_at or receipt_created_at)
+        if not _in_range(ev_ts, since_dt, as_of_dt):
+            return {
+                "category": "outside_window",
+                "quality_outcome": None,
+                "exclusion_reason": "outside_window",
+                "verdict": "unverified",
+                "source": "none",
+                "in_window_qual": in_window_qual,
+            }
+        if receipt_outcome == "succeeded" and receipt_verification_status == "verified":
+            return {
+                "category": "verified",
+                "quality_outcome": "verified",
+                "exclusion_reason": None,
+                "verdict": "verified",
+                "source": "receipt",
+                "in_window_qual": in_window_qual,
+            }
+        return {
+            "category": "unverified",
+            "quality_outcome": None,
+            "exclusion_reason": "unverified",
+            "verdict": "unverified",
+            "source": "receipt",
+            "in_window_qual": in_window_qual,
+        }
+
+    if has_outside_ledger_precedence:
+        return {
+            "category": "outside_window",
+            "quality_outcome": None,
+            "exclusion_reason": "outside_window",
+            "verdict": "unverified",
+            "source": "none",
+            "in_window_qual": in_window_qual,
+        }
+
+    ev_ts = _parse_ts(dispatch_ended_at or dispatch_created_at)
+    if not _in_range(ev_ts, since_dt, as_of_dt):
+        return {
+            "category": "outside_window",
+            "quality_outcome": None,
+            "exclusion_reason": "outside_window",
+            "verdict": "unverified",
+            "source": "none",
+            "in_window_qual": in_window_qual,
+        }
+    return {
+        "category": "unverified",
+        "quality_outcome": None,
+        "exclusion_reason": "unverified",
+        "verdict": "unverified",
+        "source": "none",
+        "in_window_qual": in_window_qual,
+    }
+
+
 def _aggregate_internal(
     conn: sqlite3.Connection,
     *,
@@ -572,6 +904,7 @@ def _aggregate_internal(
     contract_by_dispatch = _load_contract_verdicts_by_dispatch(conn, task_ids)
 
     ledger_by_dispatch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    probe_by_dispatch: dict[str, dict[str, Any]] = {}
     if dispatch_ids:
         ordered_disps = sorted(dispatch_ids)
         placeholders = ",".join("?" for _ in ordered_disps)
@@ -580,10 +913,70 @@ def _aggregate_internal(
             tuple(ordered_disps),
         ):
             ledger_by_dispatch[lrow["dispatch_id"]].append(dict(lrow))
+        for prow in conn.execute(
+            f"SELECT dispatch_id, unit_id, effort, suite_version, suite_sha256, case_id, dimension, "
+            f"task_family, role, attribution_id, quality_outcome, exclusion_reason, is_duplicate_case "
+            f"FROM probe_results WHERE dispatch_id IN ({placeholders}) ORDER BY probe_result_id ASC",
+            tuple(ordered_disps),
+        ):
+            did_key = str(prow["dispatch_id"])
+            if did_key in probe_by_dispatch:
+                raise ConflictError(
+                    f"Corrupt probe state: multiple probe_results rows bound to dispatch {did_key!r}",
+                    details={"reason": "multiple_probe_cases_per_dispatch", "dispatch_id": did_key},
+                )
+            probe_by_dispatch[did_key] = dict(prow)
 
     # --- 1. Quality aggregation (first attempts only, independently verified/refuted) ---
     quality_buckets: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     quality_strata: dict[tuple[str, str, str], set[tuple[str, str | None, str | None, str | None]]] = defaultdict(set)
+    seen_probe_cases: set[tuple[str, str, str, str, str]] = set()
+
+    def _linked_probe(row: sqlite3.Row) -> dict[str, Any] | None:
+        probe_info = probe_by_dispatch.get(row["dispatch_id"])
+        if _has_probe_attribution_label(row) and probe_info is None:
+            raise ConflictError(
+                f"Probe evidence attribution {row['attribution_id']} on dispatch {row['dispatch_id']!r} "
+                "has no matching probe_results record",
+                details={"reason": "orphan_probe_attribution", "dispatch_id": row["dispatch_id"]},
+            )
+        if probe_info is not None:
+            if (
+                probe_info["unit_id"] != row["unit_id"]
+                or probe_info["effort"] != row["effort"]
+                or probe_info["dimension"] != row["dimension"]
+                or probe_info["task_family"] != row["task_family"]
+                or probe_info["role"] != row["role"]
+                or probe_info["attribution_id"] != row["attribution_id"]
+                or row["legacy_probe_label"]
+            ):
+                raise ConflictError(
+                    f"Probe evidence attribution on dispatch {row['dispatch_id']!r} disagrees with probe_results identity",
+                    details={"reason": "probe_attribution_mismatch", "dispatch_id": row["dispatch_id"]},
+                )
+        return probe_info
+
+    def _record_quality_sample(
+        bucket: dict[str, Any], row: sqlite3.Row, probe_info: dict[str, Any] | None, *, success: bool,
+    ) -> None:
+        if probe_info is not None:
+            pkey = (
+                probe_info["unit_id"],
+                probe_info["effort"],
+                probe_info["suite_version"],
+                probe_info["case_id"],
+                probe_info["dimension"],
+            )
+            if int(probe_info["is_duplicate_case"]) == 1 or pkey in seen_probe_cases:
+                bucket["excluded"]["duplicate_probe"] = bucket["excluded"].get("duplicate_probe", 0) + 1
+                return
+            seen_probe_cases.add(pkey)
+        bucket["n"] += 1
+        if success:
+            bucket["s"] += 1
+        quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
+            (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
+        )
 
     def _qbucket(key: tuple[str, str, str, str, str]) -> dict[str, Any]:
         if key not in quality_buckets:
@@ -607,155 +1000,34 @@ def _aggregate_internal(
         bucket = _qbucket(qkey)
         disp_id = row["dispatch_id"]
 
-        if int(row["d_attempt"]) != 1 or row["d_retry_of"] is not None:
-            bucket["excluded"]["retries"] += 1
-            continue
-
-        ledger_entries = ledger_by_dispatch.get(disp_id, [])
-        contract_info = contract_by_dispatch.get(disp_id)
-        # Only in-window ledger events take precedence over a current independent sample.
-        # Older rows remain available to compliance/delivery/resource aggregation below.
-        all_cv_entries = [e for e in ledger_entries if e["failure_class"] == "CONTRACT_VIOLATION"]
-        all_op_entries = [
-            e for e in ledger_entries if e["failure_class"] in ("INFRA", "QUOTA", "TRUNCATION")
-        ]
-        all_qual_entries = [
-            e for e in ledger_entries
-            if e["failure_class"] == "QUALITY" and e["source"] == "manual"
-        ]
-        cv_entries = [
-            e for e in all_cv_entries
-            if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
-        ]
-        op_entries = [
-            e for e in all_op_entries
-            if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
-        ]
-        qual_entries = [
-            e for e in all_qual_entries
-            if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
-        ]
-        has_outside_ledger_precedence = bool(
-            all_cv_entries or all_op_entries or all_qual_entries
+        resolved = resolve_dispatch_quality_outcome(
+            attempt=int(row["d_attempt"]),
+            retry_of=row["d_retry_of"],
+            ledger_entries=ledger_by_dispatch.get(disp_id, []),
+            contract_info=contract_by_dispatch.get(disp_id),
+            explicit_verdict=row["verdict"],
+            explicit_verdict_at=row["verdict_at"],
+            attribution_created_at=row["created_at"],
+            receipt_outcome=row["r_outcome"],
+            receipt_verification_status=row["r_verification_status"],
+            receipt_verified_at=row["r_verified_at"],
+            receipt_created_at=row["r_created_at"],
+            dispatch_ended_at=row["d_ended_at"],
+            dispatch_created_at=row["d_created_at"],
+            since_dt=since_dt,
+            as_of_dt=as_of_dt,
         )
-
-        # 1a. CONTRACT_VIOLATION -> separate compliance_rate, never deducts quality.
-        if cv_entries or (contract_info and contract_info["kind"] == "contract_violation"):
-            ev_ts = _parse_ts(
-                contract_info["verified_at"]
-                if (contract_info and contract_info["kind"] == "contract_violation")
-                else cv_entries[-1]["created_at"]
-            )
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                bucket["excluded"]["outside_window"] += 1
-            else:
-                bucket["excluded"]["contract_violation"] += 1
-            continue
-
-        # 1b. Operational failures (INFRA / QUOTA / TRUNCATION) NEVER deduct quality.
-        if op_entries:
-            ev_ts = _parse_ts(op_entries[-1]["created_at"])
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                bucket["excluded"]["outside_window"] += 1
-            else:
-                classes = {e["failure_class"] for e in op_entries}
-                if "INFRA" in classes:
-                    bucket["excluded"]["infra"] += 1
-                elif "QUOTA" in classes:
-                    bucket["excluded"]["quota"] += 1
-                else:
-                    bucket["excluded"]["truncation"] += 1
-            continue
-
-        # 1c. Sealed contract verdict takes precedence when present (manual QUALITY refutation still fails closed).
-        if contract_info is not None:
-            if contract_info["kind"] == "verified" and qual_entries:
-                ev_ts = _parse_ts(qual_entries[-1]["created_at"])
-                if not _in_range(ev_ts, since_dt, as_of_dt):
-                    bucket["excluded"]["outside_window"] += 1
-                    continue
-                bucket["n"] += 1
-                quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
-                    (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
-                )
-                continue
-            ev_ts = _parse_ts(contract_info["verified_at"])
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                bucket["excluded"]["outside_window"] += 1
-                continue
-            if contract_info["kind"] == "verified":
-                bucket["n"] += 1
-                bucket["s"] += 1
-                quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
-                    (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
-                )
-            elif contract_info["kind"] == "quality_refuted":
-                bucket["n"] += 1
-                quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
-                    (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
-                )
-            else:
-                bucket["excluded"]["unverified"] += 1
-            continue
-
-        # 1d. Manual QUALITY failure ledger entry (e.g. independent review refutation).
-        if qual_entries:
-            ev_ts = _parse_ts(qual_entries[-1]["created_at"])
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                bucket["excluded"]["outside_window"] += 1
-                continue
-            bucket["n"] += 1
-            quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
-                (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
-            )
-            continue
-
-        # 1e. Explicit independent non-contract verdict (review/adjudication/research).
-        if row["verdict"] is not None:
-            ev_ts = _parse_ts(row["verdict_at"] or row["created_at"])
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                bucket["excluded"]["outside_window"] += 1
-                continue
-            if row["verdict"] == "verified":
-                bucket["n"] += 1
-                bucket["s"] += 1
-                quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
-                    (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
-                )
-            elif row["verdict"] == "refuted":
-                bucket["n"] += 1
-                quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
-                    (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
-                )
-            else:
-                bucket["excluded"]["unverified"] += 1
-            continue
-
-        # 1f. Verified completion receipt (independent verification only; internal-only excluded).
-        if row["r_outcome"] is not None:
-            ev_ts = _parse_ts(row["r_verified_at"] or row["r_created_at"])
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                bucket["excluded"]["outside_window"] += 1
-                continue
-            if row["r_outcome"] == "succeeded" and row["r_verification_status"] == "verified":
-                bucket["n"] += 1
-                bucket["s"] += 1
-                quality_strata[(row["unit_id"], row["effort"], row["dimension"])].add(
-                    (row["role"], row["acceptance_version"], row["difficulty"], row["cli_version"])
-                )
-            else:
-                bucket["excluded"]["unverified"] += 1
-            continue
-
-        if has_outside_ledger_precedence:
-            bucket["excluded"]["outside_window"] += 1
-            continue
-
-        ev_ts = _parse_ts(row["d_ended_at"] or row["d_created_at"])
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            bucket["excluded"]["outside_window"] += 1
+        probe_info = _linked_probe(row)
+        cat = resolved["category"]
+        if probe_info is not None and cat in ("verified", "refuted"):
+            # Only a transactionally admitted probe result can contribute to quality.
+            cat = probe_info["quality_outcome"] or probe_info["exclusion_reason"] or "unverified"
+        if cat == "retry":
+            bucket["excluded"]["retries"] += 1
+        elif cat in ("verified", "refuted"):
+            _record_quality_sample(bucket, row, probe_info, success=(cat == "verified"))
         else:
-            bucket["excluded"]["unverified"] += 1
+            bucket["excluded"][cat] += 1
 
     # --- 2. Compliance aggregation (deduplicated per dispatch within stratum) ---
     comp_seen: dict[tuple[str, str, str, str, str], sqlite3.Row] = {}

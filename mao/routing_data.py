@@ -28,12 +28,26 @@ _SECRET = re.compile(
     r"secret|password|passwd|token|credential|api[_-]?key|private[_-]?key|cookie|authorization|bearer",
     re.I,
 )
+_SECRET_ASSIGNMENT_KEY = (
+    r"(?:[a-z0-9]+[_-])*"
+    r"(?:secret(?:[_-]?key)?|password|passwd|token|credential|api[_-]?key|private[_-]?key|cookie|authorization)"
+)
+_SECRET_FLAG = re.compile(rf"--{_SECRET_ASSIGNMENT_KEY}", re.I)
 _SECRET_TEXT_ASSIGNMENT = re.compile(
-    r"\b(?:secret|password|passwd|token|credential|api[_-]?key|private[_-]?key|cookie|authorization)\b"
+    rf"\b{_SECRET_ASSIGNMENT_KEY}\b['\"]?"
     r"\s*[:=]\s*['\"]?"
     r"(?!(?:none|null|redacted|removed|placeholder|allowed|denied|granted|required|optional|"
     r"verified|valid|invalid|ok|okay)(?![^\s,;'\"]))"
     r"[^\s,;'\"]+",
+    re.I,
+)
+# A bare space can also introduce prose. Require a literal with credential-like structure
+# in these contexts, where there is no assignment separator or parsed argv boundary.
+_SECRET_TEXT_LITERAL = re.compile(
+    rf"(?:(?<![\w-])--{_SECRET_ASSIGNMENT_KEY}\b|\b(?:password|passwd)[ \t]+is\b)"
+    r"[ \t]+['\"\x60]?"
+    r"(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])"
+    r"[A-Za-z0-9]{6,}(?:[._~+/=-][A-Za-z0-9]+)*=*(?![\w-])",
     re.I,
 )
 _BEARER_TOKEN = re.compile(
@@ -44,6 +58,9 @@ _BEARER_TOKEN = re.compile(
     re.I,
 )
 _PRIVATE_KEY_MARKER = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", re.I)
+_URL_USERINFO_SECRET = re.compile(
+    r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/@:]*:[^\s/@]+@"
+)
 _VERSION = re.compile(
     r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}"
     r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
@@ -126,10 +143,31 @@ def _reject_secret_text(value: str, field_name: str) -> None:
     """Reject obvious credential material in free-form text without banning security vocabulary."""
     require(
         _SECRET_TEXT_ASSIGNMENT.search(value) is None
+        and _SECRET_TEXT_LITERAL.search(value) is None
         and _BEARER_TOKEN.search(value) is None
-        and _PRIVATE_KEY_MARKER.search(value) is None,
-        f"{field_name} must not contain credential assignments, bearer tokens, or private-key markers",
+        and _PRIVATE_KEY_MARKER.search(value) is None
+        and _URL_USERINFO_SECRET.search(value) is None,
+        f"{field_name} must not contain credential assignments, bearer tokens, embedded URL credentials, or private-key markers",
     )
+
+
+def _reject_secret_argv(argv: list[str]) -> None:
+    for flag, value in zip(argv, argv[1:]):
+        if _SECRET_FLAG.fullmatch(flag):
+            _reject_secret_text(f"{flag}={value}", "check_spec.argv")
+
+
+def _reject_secret_values(value: Any, field_name: str = "value") -> None:
+    """Recursively reject secret-like keys and credential-like free-text values."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            require(isinstance(key, str) and not _SECRET.search(key), "Secret-like fields are forbidden")
+            _reject_secret_values(item, f"{field_name}.{key}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _reject_secret_values(item, f"{field_name}[{idx}]")
+    elif isinstance(value, str):
+        _reject_secret_text(value, field_name)
 
 
 def validate_entity(kind: str, item: dict) -> None:

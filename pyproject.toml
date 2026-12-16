@@ -15,3 +15,6 @@ mao = "mao.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mao*"]
+
+[tool.setuptools.package-data]
+"mao.data" = ["*.json"]
