@@ -59,9 +59,7 @@ python -m pip install -e .
 mao --version
 ```
 
-**PyPI package — 0.1.1 pending first release:** `mao-orchestrator` 0.1.1 is not yet published. These package commands show the post-0.1.1 install form and will work only after publication; until then, use the source `bin/mao` path or virtual-environment setup above.
-
-After 0.1.1 is published:
+**PyPI package:** install the published `mao-orchestrator` release (0.1.1) with an isolated tool installer:
 
 ```bash
 uv tool install mao-orchestrator
@@ -71,7 +69,7 @@ pipx install mao-orchestrator
 
 Either installer provides the `mao` console command. To pin this release, use `mao-orchestrator==0.1.1`.
 
-**Coordinator skill — v0.1.1 pending publication:** with Node.js >=22.20, after the `v0.1.1` tag is available:
+**Coordinator skill:** with Node.js >=22.20, install the skill pinned to the same release:
 
 ```bash
 npx skills add luyangkk/multi-agent-orchestrator@v0.1.1 --skill dispatch-local-agents
