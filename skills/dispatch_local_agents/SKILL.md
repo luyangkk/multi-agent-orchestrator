@@ -2,6 +2,61 @@
 
 Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`, `python3 -m mao`, or `mao` if installed). Pass `--json` on every command for machine-readable output, and `--state-dir <path>` (or `$MAO_STATE_DIR`) when not using the default `./.mao` state directory.
 
+## L0: one task with `dispatch one`
+
+Use this short path for a single approved, local, low-risk task with a clear deliverable. The run/task/worker, routing, pool, contract, and recovery instructions below remain available for advanced work; they are not prerequisites for trying the demo.
+
+### Check `one-v1` first
+
+Use `mao` when it is installed, otherwise invoke the matching checkout's `/path/to/multi-agent-orchestrator/bin/mao`:
+
+```bash
+mao --version --json
+```
+
+Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `one-v1` is missing, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, install, or fetch another version.
+
+### Run the offline demo
+
+```bash
+mao dispatch one --demo --json
+```
+
+The demo needs no model call and uses a fixed local Python `generic` worker. It writes a real result and succeeded receipt to an isolated task directory; the default demo state must not reuse an existing `./.mao` unless explicitly selected. Add `--state-dir <isolated-demo-dir>` when the output should go to a known location, and read `state_dir`, `task_dir`, `result_file`, `dispatch_id`, and `next_command` from the JSON.
+
+### Launch a real task
+
+After the target agent binary and login are ready and the task scope and permissions are approved:
+
+```bash
+mao dispatch one --agent claude --text-file <task-text-file> --wait --json
+# Or pass a short brief directly:
+mao dispatch one --agent claude --text "<task, deliverable, and boundaries>" --wait --json
+```
+
+`one` runs locally. The `claude` and `agy` adapters use their built-in permission defaults. With `--agent generic`, pass a trusted local executable and arguments with `--cmd`. The supplied command runs with the caller's OS permissions and controls its own permission mode and tool access. Preflight runs before creating a run/task, so a missing binary should not leave a half-created dispatch. Apply the approval rules and decision gates below: spending, sending, deleting, widening permissions, and material direction changes require an explicit user decision.
+
+Save `dispatch_id`, `task_id`, `run_id`, `task_dir`, `result_file`, and `state_dir`. For an uncertain/lost launch response, replay with the same `--request-id <id>`: it returns the existing dispatch and does not start a second worker. The same ID with different parameters is rejected.
+
+### Finish only as the independent coordinator
+
+After the worker exits, read the result and independently check the claims, then run:
+
+```bash
+mao dispatch finish "$DISPATCH_ID" \
+  --notes "<what was read and which checks were independently performed>" --json
+```
+
+`--notes` is required; `--status internal-only` is optional for honest internal-only acceptance. `finish` requires an existing dispatch, an ingested `outcome=succeeded` receipt, a non-empty result file, and an exited worker. It verifies the receipt and task, releases the worker, and completes a single-task run when possible. A repeated successful `finish` is idempotent.
+
+Never run `finish` from the dispatched worker or when `MAO_DISPATCH_ID`, `MAO_LAUNCH_TOKEN`, or `MAO_TASK_ID` is present: coordinator-only checks reject self-signing. Failed/missing receipts, missing/empty results, wrong IDs, and live workers must not be signed past.
+
+### Recover from status, not assumptions
+
+Inspect `status` and `next_command` even on exit 0. Without `--wait`, after a timeout, or when the response is unclear, follow `next_command` to `mao worker status` / `mao worker read` and inspect `result_file` and the logs. `timed_out`, `unverified`, or no receipt means not successful; do not run `finish` until all prerequisites are genuinely met. Preserve the same dispatch/request identity when replaying, then use the stall, receipt, and retry procedures below for root-cause recovery rather than launching duplicate workers blindly.
+
+For a project-ready version of these rules, see [`docs/agents-snippet.md`](../../docs/agents-snippet.md).
+
 ## Prepare the task brief
 
 - Start or reuse a named session with `mao run create --name "<name>" --objective "<goal>" --json`.

@@ -3,11 +3,12 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "multi-agent-orchestrator"
+name = "mao-orchestrator"
 version = "0.1.0"
 description = "Orca-aligned headless SSH-first orchestration CLI for dispatching local coding and research agents"
 readme = "README.md"
 requires-python = ">=3.9"
+license = { text = "MIT" }
 dependencies = []
 
 [project.scripts]

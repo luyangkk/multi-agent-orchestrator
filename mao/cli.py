@@ -18,7 +18,7 @@ from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
 from mao.db import MaoStore
-from mao.errors import MaoError, ValidationError
+from mao.errors import MaoError, SafetyError, ValidationError
 from mao.evidence import (
     DEFAULT_WINDOW_DAYS,
     EVIDENCE_DIMENSIONS,
@@ -52,6 +52,7 @@ from mao.models import (
     open_regular_nofollow,
     read_bounded_utf8_fd,
 )
+from mao.one import CAPABILITIES, FINISH_STATUSES, dispatch_one, finish_dispatch
 from mao.preflight import DEFAULT_TTL, preflight
 from mao.probes import (
     DEFAULT_BETA_L_DROP_THRESHOLD,
@@ -860,6 +861,36 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_disp_note.add_argument("--note", default=None, help="Concise live progress note.")
     p_disp_note.add_argument("--note-file", default=None, help="Read progress note from a UTF-8 file.")
+
+    p_disp_one = disp_sub.add_parser(
+        "one", parents=[common, idempotent], allow_abbrev=False,
+        help="Create a single-task run and launch a local worker.",
+    )
+    one_mode = p_disp_one.add_mutually_exclusive_group(required=True)
+    one_mode.add_argument("--demo", action="store_true", help="Run the offline demo and wait for its receipt.")
+    one_mode.add_argument("--agent", choices=ADAPTER_NAMES, help="Local agent adapter.")
+    one_text = p_disp_one.add_mutually_exclusive_group()
+    one_text.add_argument("--text", help="Task text.")
+    one_text.add_argument("--text-file", help="Read task text from a UTF-8 file.")
+    p_disp_one.add_argument("--slug", help="Task slug (defaults to the adapter name).")
+    p_disp_one.add_argument("--model", help="Adapter model override.")
+    p_disp_one.add_argument("--effort", help="Adapter reasoning effort override.")
+    p_disp_one.add_argument(
+        "--cmd", action="extend", nargs="+", metavar="TOK",
+        help="Caller-supplied local command and arguments for generic, with the caller's OS permissions. "
+             "Use --cmd=TOKEN for a token starting with '-'.",
+    )
+    p_disp_one.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, metavar="SEC")
+    p_disp_one.add_argument("--stall-timeout", type=int, metavar="SEC")
+    p_disp_one.add_argument("--wait", action="store_true", help="Wait for the worker to settle.")
+
+    p_disp_finish = disp_sub.add_parser(
+        "finish", parents=[common], allow_abbrev=False,
+        help="Verify a successful dispatch, release its worker, and close an eligible run.",
+    )
+    p_disp_finish.add_argument("dispatch_id", help="Dispatch ID to verify.")
+    p_disp_finish.add_argument("--notes", required=True, help="Independent verification notes.")
+    p_disp_finish.add_argument("--status", choices=FINISH_STATUSES, default="verified")
 
     # ---- worker ----
     p_wrk = sub.add_parser("worker", parents=[common], help="Launch and supervise headless agent workers.")
@@ -3271,6 +3302,47 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
     raise ValidationError("No command provided. Run 'mao --help' for usage.")
 
 
+def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
+    if args.demo:
+        if any(value is not None for value in (
+            args.text, args.text_file, args.slug, args.model, args.effort, args.cmd, args.stall_timeout,
+        )):
+            raise ValidationError("Task text, slug, model, effort, command, and stall timeout require --agent")
+        text = "Run the offline MAO demo and write the fixed result and completion receipt."
+    else:
+        text = _read_text_or_file(
+            args.text, args.text_file, text_flag="--text", file_flag="--text-file",
+        )
+
+    if args.demo and not args.state_dir:
+        state_dir = Path.cwd() / ".mao-one-demo"
+        if state_dir.is_symlink() or (state_dir / "state.db").is_symlink():
+            raise SafetyError("Default demo state is symlinked. Pass --state-dir explicitly.")
+    else:
+        state_dir = _resolve_state_dir(args.state_dir)
+
+    stall_timeout = args.stall_timeout
+    if stall_timeout is None:
+        stall_timeout = DEFAULT_STALL_TIMEOUT_SEC
+    result = dispatch_one(
+        state_dir, agent=args.agent or "generic", text=text, demo=args.demo,
+        slug=args.slug if args.slug is not None else ("demo" if args.demo else args.agent),
+        model=args.model, effort=args.effort, command=args.cmd,
+        timeout=args.timeout, stall_timeout=stall_timeout,
+        request_id=args.request_id, wait=args.wait or args.demo,
+    )
+    _print_output(
+        result, as_json=as_json,
+        human_text=(
+            f"Dispatch {result['dispatch_id']} [{result['status']}]\n"
+            f"State directory: {result['state_dir']}\nResult: {result['result_file']}\n"
+            f"Receipt: {result['receipt_file']}\n"
+            f"Next: {result['next_command']}"
+        ),
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     pre_json = _argv_has_flag(raw_argv, "--json")
@@ -3292,7 +3364,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     debug = bool(getattr(args, "debug", pre_debug))
 
     if args.version:
-        _print_output({"version": __version__}, as_json=as_json, human_text=f"mao {__version__}")
+        _print_output(
+            {"name": "mao", "version": __version__, "capabilities": CAPABILITIES},
+            as_json=as_json, human_text=f"mao {__version__}",
+        )
         return 0
 
     if not args.group:
@@ -3309,7 +3384,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.group == "probe" and getattr(args, "action", None) == "suite":
             return _handle_probe_suite(args, as_json=as_json)
+        if args.group == "dispatch" and args.action == "one":
+            return _handle_dispatch_one(args, as_json=as_json)
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
+        if args.group == "dispatch" and args.action == "finish":
+            result = finish_dispatch(state_dir, args.dispatch_id, status=args.status, notes=args.notes)
+            _print_output(
+                result, as_json=as_json,
+                human_text=f"Dispatch {result['dispatch_id']} [{result['verification_status']}]",
+            )
+            return 0
         if (
             args.group == "probe"
             and getattr(args, "action", None) == "plan"

@@ -4,7 +4,75 @@
 
 A zero-dependency Python 3 headless orchestration CLI and coordinator skill for dispatching coding and research agents (**Claude Code**, **Antigravity CLI `agy`**, and **`generic`/Codex** templates) across local and SSH-connected macOS/Ubuntu machines — with DAG tasks, decision gates, acceptance contracts, evidence-based agent routing, and verifiable receipts.
 
+## Start here: offline demo (L0)
+
+No installation or model API is needed for the demo. After approving the source download, copy this request to Muse or another general-purpose agent:
+
+> After I approve downloading the source, clone https://github.com/luyangkk/multi-agent-orchestrator into a newly created directory dedicated to this trial and, without installing anything or calling any model, run `bin/mao dispatch one --demo --state-dir .mao-one-demo --json` from that checkout, writing only inside that dedicated directory (including demo state, task, and result files), and return the `result_file` path, the receipt path/outcome, and the dispatch ID; do not modify any other repository or files and leave `dispatch finish` to an independent coordinator.
+
+The demo runs a real local `generic` worker using Python 3 and a fixed script. It creates a real `result.md` and success receipt in an isolated task directory, does not edit project source files, and does not use an existing `./.mao` database unless that state directory is explicitly selected. Read `state_dir`, `task_dir`, `result_file`, `status`, and `next_command` in the JSON output.
+
+Before using the real dispatch path, check the capability marker:
+
+```bash
+mao --version --json
+# Or, without installing, from any directory:
+/path/to/multi-agent-orchestrator/bin/mao --version --json
+```
+
+The `capabilities` array must include `one-v1`. If it does not, **stop** and use a matching source checkout/entry point that provides `one-v1`; do not auto-upgrade or install. `--version --json` does not open the state database.
+
+## One real dispatch, then independent finish
+
+Use `mao` below; without installation, substitute `/path/to/multi-agent-orchestrator/bin/mao`. After the agent binary is installed and logged in and the task scope and write/tool permissions are approved, a real local dispatch is one command:
+
+```bash
+mao dispatch one --agent claude --text "<clear task, deliverable, and boundaries>" --wait --json
+```
+
+Use `--text-file <path>` for a longer brief. `one` runs locally. The `claude` and `agy` adapters use their built-in permission defaults. With `--agent generic`, `--cmd` supplies an executable and arguments that run with the caller's OS permissions. The supplied command controls its own permission mode and tool access. Preflight runs before run/task creation, so a missing agent binary returns an installation/login next step without leaving a half-created dispatch. Spending, sending, deleting, widening permissions, and choosing between materially different directions still require explicit user approval.
+
+Without `--wait`, or after a timeout, follow `next_command` and inspect worker status/logs. `timed_out`, `unverified`, or a missing receipt never mean success. Use the same `--request-id <id>` when replaying a lost response: it returns the existing dispatch and does not launch a second worker, while the same ID with different parameters is rejected.
+
+The coordinator must independently inspect the result—not the worker, and not a process carrying worker environment markers—and then sign with `finish`:
+
+```bash
+mao dispatch finish <dispatch_id> --notes "Read <result_file>; independently checked <specific evidence>" --json
+```
+
+`--notes` is required; the default verification status is `verified`, and `--status internal-only` is available for honest internal-only acceptance. `finish` rejects a wrong ID, failed or missing receipt, missing/empty result, unconfirmed worker exit, and worker self-signing (`MAO_DISPATCH_ID`/`MAO_LAUNCH_TOKEN`/`MAO_TASK_ID`). On success it verifies the receipt/task, releases the worker, and completes a single-task run when possible; repeating `finish` after success is idempotent.
+
+## Install or run from source
+
+**Current source path:** on macOS or Ubuntu with Python 3.9+, no installation is required. Run `./bin/mao` from the checkout, invoke its absolute path from anywhere, or use `python3 -m mao` from the checkout:
+
+```bash
+/path/to/multi-agent-orchestrator/bin/mao --version
+```
+
+For an optional `mao` command on `PATH`, create a virtual environment instead of installing into the system Python (this avoids PEP 668 “externally managed environment” errors):
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e .
+mao --version
+```
+
+**Long-term package install — available only after publication; `mao-orchestrator` is not yet on PyPI:**
+
+```bash
+# Only after the first PyPI release:
+uv tool install mao-orchestrator
+# Or, after publication:
+pipx install mao-orchestrator
+```
+
+The installed console command remains `mao`. Until publication, use the source `bin/mao` path or the virtual-environment setup above.
+
 ## Core Features
+
+The L0 and `one` paths above cover a single local task. The following capabilities are optional, lower-level layers for DAG orchestration, evidence-based registry/selection, acceptance contracts, shared pools, SSH hosts, and recovery.
 
 - **Zero third-party dependencies**: Pure Python 3.9–3.12 standard library (`sqlite3` in WAL mode with foreign keys enforced, `PRAGMA user_version` schema migrations, `synchronous=NORMAL`, `busy_timeout=5000`, and `0o600` DB/WAL/SHM file hardening).
 - **Orchestration model**: Named **Runs** (`create`/`complete`/`stop`/`resume` + DAG convergence), DAG **Tasks** (cycle rejection, `task reopen`), immutable **Dispatches** (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `retry_of` chains, 3-strike `circuit_broken` protection, passive `progress_note`), detached headless **Workers** (`start`/`status`/`read`/`stop`/`abandon`/`release` with 3-state `liveness` and `next_action`), typed **Messages** & threaded **Questions** (`ask`/`reply`), **Decision Gates**, **Completion Receipts**, and **`--request-id` mutation idempotency**.
@@ -20,21 +88,9 @@ A zero-dependency Python 3 headless orchestration CLI and coordinator skill for 
 - **Evidence-based routing**: A three-entity registry (CapabilityProfile × QuotaPool × RuntimeNode; `mao registry create|update|show|list|delete|import|validate|export|snapshot`) declares capabilities, quota pools, and nodes as validated data — no vendor rankings in code — and `mao plan` is a pure, deterministic selector (hard-filter SKIP reasons, Beta evidence thresholds, unique lead-reviewer reservation, honest `frozen` when no plan qualifies). It never dispatches by itself; the coordinator decides.
 - **Machine-first CLI**: Every command accepts `--json` (before or after the subcommand), `--state-dir <path>` (defaults to `$MAO_STATE_DIR` or `./.mao`, gitignored), `--request-id` on key mutations, `--body-file`/`--summary-file`/`--note-file`/`--question-file` multiline file inputs, and `$MAO_RUN_ID`/`$MAO_TASK_ID`/`$MAO_DISPATCH_ID` fallbacks for worker calls.
 
-## Getting Started
+## Advanced Coordinator Workflow
 
-No installation is required on macOS or Ubuntu with Python 3.9+:
-
-```bash
-# Run directly from the repository
-./bin/mao --version
-python3 -m mao --version
-
-# Optional: editable install to put `mao` on PATH
-pip install -e .
-mao --version
-```
-
-## Quickstart (Coordinator Workflow)
+The short `one` flow is enough for one local task. The run/task/worker workflow below adds DAG dependencies, decision gates, SSH placement, retries, and lower-level lifecycle control.
 
 ```bash
 # 1. Create a run
@@ -121,6 +177,8 @@ Global options (valid before or after any subcommand): `--json`, `--state-dir <p
 | **`run`** | `mao run create\|list\|show\|stop\|complete\|resume` | Manage orchestration runs (`--name`, `--objective`, `--request-id`; `show` reports DAG convergence; `stop --stop-workers`, `complete [--force]`, `resume`). |
 | **`task`** | `mao task create\|add-dep\|list\|show\|ready\|dag\|verify\|reopen\|note` | Manage brief-backed tasks, DAG dependencies (cycles rejected), readiness queries, coordinator verification (`verified` \| `internal-only` \| `unverified`), explicit `reopen` (resets circuit breaker), and passive progress `note`. |
 | **`dispatch`** | `mao dispatch create\|list\|show\|note` | Create or inspect dispatches (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `--retry-of`, `--changes`, `--request-id`) and record passive non-mailed progress `note`s. |
+| **`dispatch one`** | `mao dispatch one --demo [--request-id ID] [--timeout SEC] --json`; `mao dispatch one --agent <claude\|agy\|generic> (--text TEXT \| --text-file PATH) [--wait] --json` | Start one local low-risk task with an independent task directory, brief, receipt instructions, and optional wait; `--demo` is offline and uses a fixed local Python worker. |
+| **`dispatch finish`** | `mao dispatch finish <dispatch_id> --notes TEXT [--status verified\|internal-only] --json` | Coordinator-only independent verification after a succeeded receipt, non-empty result, and exited worker; verifies/releases/closes as appropriate. |
 | **`worker`** | `mao worker start\|list\|status\|read\|stop\|abandon\|release` | Start headless `claude`/`agy`/`generic` workers locally or over SSH (`--agent`, `--host`, `--workdir`, `--worktree <id>` (local-only; mutually exclusive with a non-empty `--workdir`), `--prompt-prefix`, `--model`, `--effort`, `--timeout`, `--stall-timeout`, `--request-id`, `--dry-run`, `--wait`), inspect `liveness`/`next_action`, tail/cursor-read logs (`--cursor`, `--max-bytes`), `stop`, `abandon` (fence without killing), and `release`. |
 | **`msg`** | `mao msg send\|list\|ack\|ask\|reply\|questions` | Send/list/ack typed messages (`worker_done`, `escalation`, `question`, `heartbeat`, `info`; `--body-file`, `--thread-id`, `--reply-to`, `--limit`, `--request-id`) and manage threaded Q&A (`ask --wait/--resume`, `reply`, `questions`; auto-closed on dispatch settlement). |
 | **`check`** | `mao check` | Refresh active worker liveness/stalls and read unacked messages (heartbeats excluded unless `--include-heartbeats` or `--types`; supports `--ack`, `--auto-ack`, `--limit` + `has_more`, `--wait --timeout`). |
@@ -134,6 +192,7 @@ Global options (valid before or after any subcommand): `--json`, `--state-dir <p
 - [General routing](docs/general-routing.md) — capability/quota/node model, preflight, failure ledger, quota pools, acceptance contracts, registry and selector design; see the [scarce-senior profile](profiles/scarce-senior.json) (an example site profile) and [example site settings](profiles/site-config.example.json).
 - [Architecture (`docs/architecture.md`)](docs/architecture.md) — Orca concept mapping, lifecycle state machines, SQLite schema v11 (additive, verified migrations), adapter safety model, SSH wrapper, and deliberate omissions.
 - [Orca Gap Analysis (`docs/orca-gap-analysis.md`)](docs/orca-gap-analysis.md) — Source-level comparison against `stablyai/orca`, Tier-1 correctness fixes, Tier-2 orchestration semantics, and deliberate exclusions.
+- [`docs/agents-snippet.md`](docs/agents-snippet.md) — Copyable `AGENTS.md` rules for the L0 `one`/`finish` path, including capability checks, approval boundaries, and the prohibition on worker self-signing.
 - [`skills/dispatch_local_agents`](skills/dispatch_local_agents/SKILL.md) — Coordinator operating discipline for an agent driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, `--prompt-prefix`, dispatch IDs and retry chains, circuit breakers, completion receipts, decision gates, Q&A threads, stall recovery, and verification before reporting.
 
 ## Running Tests

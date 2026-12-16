@@ -26,10 +26,12 @@ def _digest(data: Any) -> str:
     return hashlib.sha256(_canonical(data).encode()).hexdigest()
 
 
-def _coordinator_only() -> None:
+def _coordinator_only(
+    message: str = "Contract creation and evaluation require a coordinator process",
+) -> None:
     # A guard against worker calls, not authentication of the OS user.
     if any(key in os.environ for key in ("MAO_DISPATCH_ID", "MAO_LAUNCH_TOKEN", "MAO_TASK_ID")):
-        raise SafetyError("Contract creation and evaluation require a coordinator process")
+        raise SafetyError(message)
 
 
 def _prepare(root: Path, state: Path, spec: Any) -> dict[str, Any]:
