@@ -193,7 +193,7 @@ Global options (valid before or after any subcommand): `--json`, `--state-dir <p
 - [Architecture (`docs/architecture.md`)](docs/architecture.md) — Orca concept mapping, lifecycle state machines, SQLite schema v11 (additive, verified migrations), adapter safety model, SSH wrapper, and deliberate omissions.
 - [Orca Gap Analysis (`docs/orca-gap-analysis.md`)](docs/orca-gap-analysis.md) — Source-level comparison against `stablyai/orca`, Tier-1 correctness fixes, Tier-2 orchestration semantics, and deliberate exclusions.
 - [`docs/agents-snippet.md`](docs/agents-snippet.md) — Copyable `AGENTS.md` rules for the L0 `one`/`finish` path, including capability checks, approval boundaries, and the prohibition on worker self-signing.
-- [`skills/dispatch_local_agents`](skills/dispatch_local_agents/SKILL.md) — Coordinator operating discipline for an agent driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, `--prompt-prefix`, dispatch IDs and retry chains, circuit breakers, completion receipts, decision gates, Q&A threads, stall recovery, and verification before reporting.
+- [`skills/dispatch-local-agents`](skills/dispatch-local-agents/SKILL.md) — Coordinator operating discipline for an agent driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, `--prompt-prefix`, dispatch IDs and retry chains, circuit breakers, completion receipts, decision gates, Q&A threads, stall recovery, and verification before reporting.
 
 ## Running Tests
 
@@ -208,7 +208,7 @@ This repository is the source of truth for the skill. Consumers pull updates fro
 ```bash
 git pull
 # then sync the skill into the agent's skill directory, e.g.
-cp -r skills/dispatch_local_agents <skills-dir>/
+cp -r skills/dispatch-local-agents <skills-dir>/
 ```
 
 ## Contributing

@@ -1,3 +1,11 @@
+---
+name: dispatch-local-agents
+description: Dispatch a research or coding task to a headless local or SSH coding/research agent (Claude Code, Antigravity agy, Codex/generic) using the mao CLI, including single-task `mao dispatch one`/`finish`, DAG tasks, decision gates, quota pools, and verifiable completion receipts. Use when orchestrating local agents headlessly with least-privilege permissions and independent verification.
+license: MIT
+metadata:
+  capability: one-v1
+---
+
 # Dispatch Local Agents
 
 Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`, `python3 -m mao`, or `mao` if installed). Pass `--json` on every command for machine-readable output, and `--state-dir <path>` (or `$MAO_STATE_DIR`) when not using the default `./.mao` state directory.
