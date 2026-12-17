@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
-from mao import __version__, outcome, registry
+from mao import __version__, outcome, outcome_providers, registry
 from mao.adapters import CODEX_SANDBOX_MODES
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
@@ -347,6 +347,7 @@ def _add_outcome_parsers(
     register.add_argument("--rebind", action="store_true")
     register.add_argument("--generation", type=int, help="Expected generation for rebind.")
     workspace.add_parser("show", parents=[common]).add_argument("workspace_id")
+    workspace.add_parser("reconcile", parents=[common]).add_argument("workspace_id")
     for action in ("claim", "release"):
         parser = workspace.add_parser(action, parents=[common])
         parser.add_argument("workspace_id")
@@ -362,12 +363,17 @@ def _add_outcome_parsers(
     outcomes.add_parser("show", parents=[common]).add_argument("dispatch_id")
     observe = outcomes.add_parser("observe", parents=[common, idempotent])
     observe.add_argument("dispatch_id")
-    observe.add_argument("--item", required=True)
-    observe.add_argument("--collector", required=True)
-    observe.add_argument("--collector-version", required=True)
+    observe.add_argument("--item", help="Observe a single frozen outcome item.")
+    observe.add_argument("--collector", help="Select a built-in collector or name a manual collector.")
+    observe.add_argument("--collector-version", help="Version of a manual collector.")
     observe.add_argument("--digest")
     observe.add_argument("--error")
-    json_input(observe)
+    json_input(observe, required=False)
+    outcomes.add_parser("providers", parents=[common], help="Show the built-in provider descriptors.")
+    for action in ("merge-check", "integrate"):
+        merge = outcomes.add_parser(action, parents=[common])
+        merge.add_argument("dispatch_ids", nargs="+", help="Git deliveries in merge order.")
+        merge.add_argument("--target", required=True, help="Target Git ref.")
     review = outcomes.add_parser("review", parents=[common, idempotent])
     review.add_argument("dispatch_id")
     review.add_argument("--check", required=True)
@@ -2132,6 +2138,8 @@ def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
             return store.get_workspace(args.workspace_id)
         if action == "claim":
             return store.claim_workspace(args.workspace_id, args.dispatch_id, args.generation)
+        if action == "reconcile":
+            return store.reconcile_workspace(args.workspace_id)
         return store.release_workspace(args.workspace_id, args.dispatch_id, args.generation)
     if args.group == "outcome":
         if action == "declare":
@@ -2141,13 +2149,24 @@ def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
             return store.declare_outcome(args.dispatch_id, args.completion, _read_outcome_json(args), launch_token=token)
         if action == "show":
             return store.get_outcome(args.dispatch_id)
+        if action == "providers":
+            return outcome_providers.describe()
+        if action in ("merge-check", "integrate"):
+            return store.merge_check_outcomes(args.dispatch_ids, target=args.target, integrate=action == "integrate")
         if action == "observe":
-            mutate = store.observe_outcome
-            params = {
-                "dispatch_id": args.dispatch_id, "item_id": args.item, "collector": args.collector,
-                "collector_version": args.collector_version, "payload": _read_outcome_json(args),
-                "error": args.error, "digest": args.digest,
-            }
+            params = {"dispatch_id": args.dispatch_id, "item_id": args.item, "collector": args.collector}
+            if args.file is None and args.value is None:
+                if any(value is not None for value in (args.collector_version, args.error, args.digest)):
+                    raise ValidationError("Manual observation options require --file or --value")
+                mutate = store.collect_outcome
+            else:
+                if not args.item or not args.collector or not args.collector_version:
+                    raise ValidationError("Manual observation requires --item, --collector and --collector-version")
+                mutate = store.observe_outcome
+                params.update(
+                    collector_version=args.collector_version, payload=_read_outcome_json(args),
+                    error=args.error, digest=args.digest,
+                )
         else:
             mutate = store.review_outcome
             params = {

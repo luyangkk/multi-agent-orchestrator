@@ -1648,6 +1648,12 @@ def _remove_worktree_locked(store: MaoStore, wt_id: str) -> dict[str, Any]:
             },
         )
 
+    try:
+        removed_deliveries = store.cleanup_workspace_deliveries(str(wt_path), wt_snapshot["git_common_dir"])
+    except MaoError:
+        _revert_removing_status("reconcile_needed")
+        raise
+
     # W3: Check actual Git refs AFTER removal instead of blindly claiming branch_retained=True.
     ref_check = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], cwd=repo_top)
     branch_retained = ref_check.returncode == 0
@@ -1683,6 +1689,8 @@ def _remove_worktree_locked(store: MaoStore, wt_id: str) -> dict[str, Any]:
                 },
             )
         out = _hydrate_worktree_conn(conn, updated)
+        if removed_deliveries:
+            out["removed_delivery_refs"] = removed_deliveries
         out["branch_retained"] = branch_retained
         out["branch"] = branch_name
         if actual_branch is not None and actual_branch != branch_name:
@@ -1742,7 +1750,8 @@ def _reconcile_worktree_locked(store: MaoStore, wt_id: str) -> dict[str, Any]:
     now = utc_now_iso()
 
     if not in_git and not on_disk:
-        if status in ("creating", "removing", "reconcile_needed"):
+        removed_deliveries = store.cleanup_workspace_deliveries(str(wt_path), wt_snapshot["git_common_dir"])
+        if status in ("creating", "removing", "reconcile_needed", "active", "stale"):
             with store._connect(write=True) as conn:
                 _reconcile_cas(
                     conn,
@@ -1754,6 +1763,8 @@ def _reconcile_worktree_locked(store: MaoStore, wt_id: str) -> dict[str, Any]:
                 row = conn.execute("SELECT * FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone()
                 assert row is not None
                 out = _hydrate_worktree_conn(conn, row)
+            if removed_deliveries:
+                out["removed_delivery_refs"] = removed_deliveries
             out["reconcile_action"] = "finalized_removed"
             out["git_registered"] = False
             return out
