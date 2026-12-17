@@ -237,10 +237,10 @@ def describe_adapter(
     capabilities = ("one-v1",)
     if adapter == "codex":
         access = "read" if codex_sandbox == "read-only" else "write"
-        capabilities += ("outcome-v2", f"workspace-{access}")
+        capabilities += ("outcome-v2", f"workspace-{access}", "effects")
     elif adapter in ("claude", "agy") and not remote and not skip_permissions and not allow_interactive_tools:
         if permission_mode != "plan":
-            capabilities += ("outcome-v2", "workspace-write")
+            capabilities += ("outcome-v2", "workspace-write", "effects")
     elif adapter == "generic" and not remote and not skip_permissions:
         capabilities += ("outcome-v2", "unowned-launch")
     return AdapterDescriptor(
@@ -462,6 +462,7 @@ def build_worker_prompt(
     prompt_prefix: str | None = None,
     launch_token: str | None = None,
     read_only: bool = False,
+    protocol: str = "one-v1",
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
     brief_str = _require_non_empty(brief_path, "brief_path")
@@ -526,6 +527,13 @@ def build_worker_prompt(
             cat = gate.get("category", "other")
             q = gate.get("question", "")
             lines.append(f"   - [{gid}] ({cat}): {q}")
+
+    if protocol == "outcome-v2":
+        lines.extend([
+            "   Request external effects through the coordinator. "
+            "Report any direct external write using its effect ID:",
+            f"     mao effect event {dispatch_str} --effect <effect-id> --state unmediated",
+        ])
 
     lines.extend(
         [] if read_only else
@@ -1093,6 +1101,7 @@ def render_launch_spec(
         open_gates=open_gates,
         prompt_prefix=normalized_prefix,
         launch_token=token_clean,
+        protocol=protocol,
         read_only=(
             (adapter == "codex" and codex_sandbox == "read-only")
             or (adapter == "generic" and protocol == "outcome-v2")

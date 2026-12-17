@@ -262,22 +262,18 @@ class CodexAdapterTests(unittest.TestCase):
             spawn.assert_not_called()
         self.assertEqual(self.store.list_dispatches(task_id="task"), [])
 
-    def test_outcome_v2_rejects_effects_before_spawn(self):
+    def test_outcome_v2_rejects_effects_on_unowned_launch(self):
         self.set_spec("read", effects=[{"id": "effect", "kind": "mock", "target": "example", "action": "write", "risk": "low"}])
         with patch("mao.worker.subprocess.Popen") as spawn:
-            for agent, options in (
-                ("generic", {"command_template": ["sh", "wrapper"]}),
-                ("codex", {"sandbox": "read-only"}),
-            ):
-                with self.subTest(agent=agent), self.assertRaisesRegex(ValidationError, "TaskSpec effects"):
-                    self.manager.start_worker(
-                        "task", adapter=agent, protocol="outcome-v2", workspace_id="ws", **options,
-                    )
+            with self.assertRaisesRegex(ValidationError, "TaskSpec effects"):
+                self.manager.start_worker(
+                    "task", adapter="generic", protocol="outcome-v2", workspace_id="ws", command_template=["sh", "wrapper"],
+                )
             spawn.assert_not_called()
         self.assertEqual(self.store.list_dispatches(task_id="task"), [])
 
     def test_outcome_v2_start_existing_dispatch_and_finish_with_frozen_launch(self):
-        self.set_spec("read")
+        self.set_spec("read", effects=[{"id": "effect", "kind": "mock", "target": "fixture", "action": "write", "risk": "low"}])
         created = self.store.create_dispatch("task", protocol="outcome-v2", workspace_id="ws")
         dispatch_id = created["dispatch_id"]
         started = self.cli(
@@ -290,10 +286,16 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertNotEqual(started["dispatch"]["status"], "completed")
         self.assertEqual(started["launch_spec"]["outcome_binding_hash"], created["launch_spec_hash"])
         self.assertEqual(started["dispatch"]["launch_spec_hash"], started["launch_spec"]["launch_spec_hash"])
+        self.assertIn(f"mao effect event {dispatch_id}", started["launch_spec"]["prompt"])
         token = created["launch_token"]
         self.store.record_receipt(dispatch_id, "succeeded", "fixture wrapper claim", launch_token=token)
         self.store.declare_outcome(dispatch_id, "complete", {"items": [{"id": "report"}]}, launch_token=token)
         self.store.observe_outcome(dispatch_id, "report", "fixture", "1", {"value": 1})
+        flags = (dispatch_id, "--effect", "effect", "--idempotency-key", "codex:fixture")
+        intent = self.cli("effect", "intent", *flags)["intent"]
+        self.cli("gate", "resolve", intent["gate_id"], "--resolution", "approve")
+        self.assertEqual(self.cli("effect", "execute", *flags)["state"], "in_flight")
+        self.assertEqual(self.cli("effect", "reconcile", *flags)["state"], "confirmed")
         outcome = self.store.get_outcome(dispatch_id)
         self.store.review_outcome(dispatch_id, "peer", outcome["subject_digest"], "independent", "pass", notes="verified")
         seal = self.store.get_outcome(dispatch_id)["candidate_seal"]

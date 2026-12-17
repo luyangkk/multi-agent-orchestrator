@@ -19,6 +19,7 @@ from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
 from mao.db import MaoStore
+from mao.effects import EffectService
 from mao.errors import MaoError, SafetyError, ValidationError
 from mao.evidence import (
     DEFAULT_WINDOW_DAYS,
@@ -382,18 +383,31 @@ def _add_outcome_parsers(
     review.add_argument("--verdict", choices=outcome.REVIEW_VERDICTS, required=True)
     review.add_argument("--notes", required=True)
 
-    effects = commands(sub, "effect", "Record and inspect outcome-v2 effect evidence.", "action")
-    intent = effects.add_parser("intent", parents=[common])
-    intent.add_argument("dispatch_id")
-    intent.add_argument("--effect", required=True)
-    intent.add_argument("--idempotency-key", required=True)
-    event = effects.add_parser("event", parents=[common, idempotent])
+    effects = commands(sub, "effect", "Plan, execute and reconcile outcome-v2 effects.", "action")
+    for action, help_text in (
+        ("intent", "Plan an effect and open an approval gate."),
+        ("execute", "Invoke an approved effect once."),
+        ("readback", "Collect an independent effect observation."),
+        ("reconcile", "Read provider state and settle the invocation when conclusive."),
+        ("compensate", "Plan a separate compensation and open its approval gate."),
+    ):
+        parser = effects.add_parser(action, parents=[common], help=help_text)
+        parser.add_argument("dispatch_id")
+        parser.add_argument("--effect", required=True)
+        parser.add_argument("--idempotency-key", required=True)
+        if action in ("intent", "execute", "compensate"):
+            parser.add_argument("--args-digest", help="Require this SHA-256 digest of the frozen effect params.")
+        if action in ("intent", "compensate"):
+            parser.add_argument("--expires-at", help="Approval expiry as an ISO 8601 timestamp with timezone.")
+            parser.add_argument("--max-calls", type=int, default=1)
+        if action == "compensate":
+            parser.add_argument("--compensates", required=True, help="ID of the original applied effect.")
+        if action in ("readback", "reconcile"):
+            parser.add_argument("--audit-id", help="Optional provider audit reference.")
+    event = effects.add_parser("event", parents=[common], help="Report a direct worker write.")
     event.add_argument("dispatch_id")
     event.add_argument("--effect", required=True)
-    event.add_argument("--state", choices=outcome.EFFECT_STATES, required=True)
-    event.add_argument("--actor", required=True)
-    event.add_argument("--observation-id", type=int)
-    json_input(event, required=False)
+    event.add_argument("--state", choices=("unmediated",), default="unmediated")
     effects.add_parser("list", parents=[common]).add_argument("dispatch_id")
 
 
@@ -2174,16 +2188,22 @@ def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
                 "reviewer": args.reviewer, "verdict": args.verdict, "notes": args.notes,
             }
     else:
-        if action == "intent":
-            return store.record_effect_intent(args.dispatch_id, args.effect, args.idempotency_key)
+        if action in ("intent", "compensate"):
+            return store.record_effect_intent(
+                args.dispatch_id, args.effect, args.idempotency_key, expires_at=args.expires_at,
+                max_calls=args.max_calls, args_digest=args.args_digest, compensates=getattr(args, "compensates", None),
+            )
         if action == "list":
             return {"effects": store.list_effects(args.dispatch_id)}
-        mutate = store.record_effect_event
-        params = {
-            "dispatch_id": args.dispatch_id, "effect_id": args.effect, "state": args.state,
-            "actor": args.actor, "payload": _read_outcome_json(args, required=False),
-            "observation_id": args.observation_id,
-        }
+        if action == "event":
+            token = os.environ.get("MAO_LAUNCH_TOKEN") if os.environ.get("MAO_DISPATCH_ID") == args.dispatch_id else None
+            return store.report_unmediated_effect(args.dispatch_id, args.effect, launch_token=token)
+        service = EffectService(store)
+        if action == "execute":
+            return service.execute(args.dispatch_id, args.effect, args.idempotency_key, args_digest=args.args_digest)
+        return service.readback(
+            args.dispatch_id, args.effect, args.idempotency_key, audit_id=args.audit_id, reconcile=action == "reconcile",
+        )
     result, replayed = store.execute_idempotent(
         args.request_id, f"{args.group}.{action}", params, lambda: mutate(**params),
     )

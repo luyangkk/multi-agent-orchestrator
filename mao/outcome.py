@@ -17,7 +17,7 @@ from mao.models import open_regular_nofollow, validate_safe_id
 PROTOCOLS = ("one-v1", "outcome-v2")
 COMPLETIONS = ("complete", "no_op", "partial", "failed", "unknown")
 REVIEW_VERDICTS = ("pass", "fail", "waived")
-EFFECT_STATES = ("approved", "in_flight", "succeeded", "failed", "unknown", "verified")
+EFFECT_STATES = ("planned", "approved", "in_flight", "confirmed", "failed", "unknown", "unmediated")
 WORKSPACE_KINDS = ("task_dir", "existing_dir", "git_worktree", "remote_host", "container")
 RISKS = ("low", "medium", "high", "critical")
 
@@ -152,12 +152,22 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
             raise ValidationError("checks.required must be a boolean")
 
     spec["effects"] = _items(spec.get("effects", []), "effects", "id kind target action risk", "params")
+    from mao.effect_providers import validate_effect
+
+    forward_effects = {
+        effect["id"]: effect for effect in spec["effects"] if "compensates" not in effect.get("params", {})
+    }
     for effect in spec["effects"]:
         _text(effect["target"], "effects.target")
         _text(effect["action"], "effects.action")
         _choice(effect["risk"], RISKS, "effects.risk")
         if RISKS.index(effect["risk"]) > RISKS.index(spec["risk"]):
             raise ValidationError("Effect risk exceeds the TaskSpec risk")
+        validate_effect(effect)
+        if "compensates" in effect.get("params", {}):
+            original = forward_effects.get(_identifier(effect["params"]["compensates"], "effects.compensates"))
+            if original is None or RISKS.index(effect["risk"]) < RISKS.index(original["risk"]):
+                raise ValidationError("Compensation requires a separate effect at least as risky as its original")
     if (spec["effects"] or spec["allow_no_op"] or spec["risk"] in ("high", "critical")) and not any(
         check["required"] for check in spec["checks"]
     ):

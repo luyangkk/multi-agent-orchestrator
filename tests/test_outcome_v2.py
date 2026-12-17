@@ -23,13 +23,14 @@ from mao.db import (
     _V11_WORKERS_TABLE_SQL,
     _inspect_schema_gaps_conn,
 )
+from mao.effects import EffectService
 from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
 from mao.models import SCHEMA_VERSION, utc_now_iso
 from mao.one import finish_dispatch
 from mao.outcome import canonical_task_spec, digest
 
 
-class OutcomeV2Tests(unittest.TestCase):
+class OutcomeV2Fixture(unittest.TestCase):
     def setUp(self):
         env = patch.dict(os.environ)
         env.start()
@@ -155,6 +156,8 @@ class OutcomeV2Tests(unittest.TestCase):
         self.assertEqual(exit_code, code, out.getvalue())
         return json.loads(out.getvalue())
 
+
+class OutcomeV2Tests(OutcomeV2Fixture):
     def test_f01_g01_generic_families_round_trip_and_finish(self):
         for family, kind in (
             ("coding", "patch"), ("research", "report"), ("batch", "data"), ("ops", "verification"),
@@ -369,7 +372,8 @@ class OutcomeV2Tests(unittest.TestCase):
 
     def test_e01_n17_unknown_effect_blocks_until_independent_readback(self):
         spec = self.spec(effects=[
-            {"id": "write", "kind": "mock", "action": "update", "target": "fixture", "risk": "low"},
+            {"id": "write", "kind": "mock", "action": "update", "target": "fixture", "risk": "low",
+             "params": {"response": "drop"}},
         ])
         dispatch = self.attempt(spec)
         dispatch_id = dispatch["dispatch_id"]
@@ -378,39 +382,21 @@ class OutcomeV2Tests(unittest.TestCase):
         self.assertEqual(self.store.record_effect_intent(dispatch_id, "write", "write:fixture:1"), intent)
         self.assert_blocked(ConflictError, lambda: self.store.record_effect_intent(dispatch_id, "write", "changed"))
         self.assert_blocked(
-            ConflictError, lambda: self.store.record_effect_event(dispatch_id, "write", "verified", "observer"),
+            ConflictError, lambda: self.store.record_effect_event(dispatch_id, "write", "confirmed", "observer"),
         )
-        self.assert_blocked(
-            ValidationError,
-            lambda: self.store.record_effect_event(
-                dispatch_id, "write", "approved", "lead", payload={"expires_at": "2000-01-01T00:00:00Z"},
-            ),
-            message="future",
-        )
-        self.store.record_effect_event(
-            dispatch_id, "write", "approved", "lead", payload={"expires_at": "9999-01-01T00:00:00Z"},
-        )
-        self.store.record_effect_event(dispatch_id, "write", "in_flight", "fixture-executor")
+        service = EffectService(self.store)
+        self.store.resolve_gate(intent["intent"]["gate_id"], "approve", resolved_by="lead")
+        event = service.execute(dispatch_id, "write", "write:fixture:1")
+        self.assertEqual(event["state"], "unknown")
         self.review(dispatch)
-        self.assert_blocked(BlockedError, lambda: self.finish(dispatch), message="verified readback")
-        self.store.record_effect_event(dispatch_id, "write", "unknown", "fixture-executor")
-        self.review(dispatch)
-        self.assert_blocked(BlockedError, lambda: self.finish(dispatch), message="verified readback")
-        readback = self.observe(
-            dispatch, {"effect_id": "write", "intent_sha": intent["intent_sha"], "state": "verified"},
-        )
-        self.assert_blocked(
-            BlockedError,
-            lambda: self.store.record_effect_event(
-                dispatch_id, "write", "verified", "fixture-executor", observation_id=readback["id"],
-            ),
-            message="independent",
-        )
-        self.store.record_effect_event(dispatch_id, "write", "verified", "other-reader", observation_id=readback["id"])
+        self.assert_blocked(BlockedError, lambda: self.finish(dispatch), message="independent reconciliation")
+        readback = service.readback(dispatch_id, "write", "write:fixture:1", reconcile=True)
+        self.assertEqual(readback["state"], "confirmed")
+        self.assertEqual(readback["observation_id"], readback["observation"]["id"])
         self.review(dispatch)
         self.assertEqual(self.finish(dispatch)["decision"], "accepted")
         events = self.store.list_effects(dispatch_id)[0]["events"]
-        self.assertEqual([event["state"] for event in events], ["approved", "in_flight", "unknown", "verified"])
+        self.assertEqual([event["state"] for event in events], ["planned", "approved", "in_flight", "unknown", "confirmed"])
 
     def test_h01_h03_finish_is_atomic_and_replays_same_input(self):
         dispatch = self.attempt()
