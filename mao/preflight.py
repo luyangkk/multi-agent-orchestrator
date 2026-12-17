@@ -14,9 +14,9 @@ import tempfile
 import time
 from typing import Any
 
-from mao.adapters import DEFAULT_AGY_MODE, DEFAULT_CLAUDE_PERMISSION_MODE
+from mao.adapters import CODEX_EXEC_FLAGS, DEFAULT_AGY_MODE, DEFAULT_CLAUDE_PERMISSION_MODE, describe_adapter
 from mao.errors import ValidationError
-from mao.models import ensure_private_dir, open_regular_nofollow, read_bounded_utf8_fd
+from mao.models import ADAPTER_NAMES, ensure_private_dir, open_regular_nofollow, read_bounded_utf8_fd
 
 
 DEFAULT_TTL = 300
@@ -32,11 +32,11 @@ _VERSION = re.compile(
 )
 
 
-def _probe_output(path: str, flag: str, home: str) -> str:
+def _probe_output(path: str, args: tuple[str, ...], home: str) -> str:
     # Do not pass through credentials, per-user CLI settings, project files or stdin.
     try:
         result = subprocess.run(
-            [path, flag], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            [path, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=4, cwd=home,
             env={"HOME": home, "PATH": os.environ.get("PATH", os.defpath)},
             encoding="utf-8", errors="replace", check=False,
@@ -72,16 +72,29 @@ def _probe(name: str, home: str) -> dict[str, Any]:
     path = shutil.which(name)
     version = None
     supported = None
+    flags = None
     if path:
         path = os.path.abspath(path)
-        match = _VERSION.search(_probe_output(path, "--version", home))
+        match = _VERSION.search(_probe_output(path, ("--version",), home))
         if match:
             version = match.group(1)
-        supported = _supports_mode(name, _probe_output(path, "--help", home))
-    return {
+        help_text = _probe_output(path, ("--help",), home)
+        supported = _supports_mode(name, help_text)
+        if name == "codex" and help_text:
+            if re.search(r"\bexec\b", help_text):
+                exec_help = _probe_output(path, ("exec", "--help"), home)
+                tokens = set(re.findall(r"[\w-]+", exec_help))
+                flags = [aliases[0] for aliases in CODEX_EXEC_FLAGS if tokens.intersection(aliases)]
+                supported = len(flags) == len(CODEX_EXEC_FLAGS) and {"workspace-write", "read-only"} <= tokens
+            else:
+                supported = False
+    result = {
         "path": path, "version": version, "headless_supported": supported,
         "config_dir_present": _config_present(name),
     }
+    if name == "codex":
+        result["exec_flags"] = flags
+    return result
 
 
 def _read_cache(path: Path, ttl: float) -> dict[str, Any] | None:
@@ -101,6 +114,13 @@ def _read_cache(path: Path, ttl: float) -> dict[str, Any] | None:
                 return None
             for field in ("config_dir_present", "headless_supported"):
                 if item[field] is not None and not isinstance(item[field], bool):
+                    return None
+            if name == "codex":
+                flags = item["exec_flags"]
+                known_flags = tuple(aliases[0] for aliases in CODEX_EXEC_FLAGS)
+                if flags is not None and (
+                    not isinstance(flags, list) or any(flag not in known_flags for flag in flags)
+                ):
                     return None
         return cache
     except (OSError, ValidationError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
@@ -145,6 +165,9 @@ def preflight(
             "headless_mode": " ".join(mode),
             "headless_supported": item["headless_supported"],
         }
+        if name == "codex":
+            reports[name]["exec_flags"] = item.get("exec_flags")
     return {
         "cached_at": cache["cached_at"], "from_cache": from_cache, "ttl": ttl, "agents": reports,
+        "adapters": {name: describe_adapter(name).to_dict() for name in ADAPTER_NAMES},
     }

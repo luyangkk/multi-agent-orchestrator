@@ -71,8 +71,8 @@ def _find_executable(name: str, agent: str) -> str:
         # Keep executable symlinks intact, including Python virtualenv entry points.
         return os.path.abspath(path)
 
-    if agent in ("claude", "agy"):
-        hint = f"Install the {agent} CLI, run '{agent}' to sign in, and retry."
+    if agent in ("claude", "agy", "codex"):
+        hint = f"Install the {agent} CLI or supply its executable path with --binary."
     elif agent == "demo":
         hint = "Install Python 3 and put python3 on PATH, then retry."
     else:
@@ -114,6 +114,7 @@ def dispatch_one(
     stall_timeout: int,
     request_id: str | None,
     wait: bool,
+    binary: str | None = None,
 ) -> dict[str, Any]:
     slug = validate_safe_id(slug, "slug")
     for flag, value in (("--timeout", timeout), ("--stall-timeout", stall_timeout)):
@@ -122,12 +123,14 @@ def dispatch_one(
     if demo:
         command = ["python3", "-c", _DEMO_SCRIPT]
     elif agent == "generic":
+        if binary is not None:
+            raise ValidationError("--binary requires an owned adapter")
         if not command or not command[0].strip():
             raise ValidationError("The generic adapter requires a non-empty --cmd")
     elif command is not None:
         raise ValidationError("--cmd requires --agent generic")
 
-    executable_name = command[0] if command else agent
+    executable_name = command[0] if command else (binary if binary is not None else agent)
     preflight_agent = "demo" if demo else agent
     # On first use, a missing binary need not create a state database. Replays can
     # still inspect an existing dispatch if its executable has since disappeared.
@@ -175,11 +178,14 @@ def dispatch_one(
 
     # Commit the task and its reserved dispatch ID together before the supervisor can start.
     # The existing unique dispatch/worker registration fences racing or interrupted starts.
-    prepared, _ = store.execute_idempotent(request_id, "dispatch.one", {
+    request_payload = {
         "agent": agent, "text": text, "demo": demo, "slug": slug, "model": model,
         "effort": effort, "command": None if demo else command, "timeout": timeout,
         "stall_timeout": stall_timeout, "wait": wait,
-    }, _prepare)
+    }
+    if binary is not None:
+        request_payload["binary"] = binary
+    prepared, _ = store.execute_idempotent(request_id, "dispatch.one", request_payload, _prepare)
     dispatch_id = prepared["dispatch_id"]
     try:
         dispatch = store.get_dispatch(dispatch_id)
@@ -226,13 +232,18 @@ def dispatch_one(
         action = "read" if failed else "status"
         next_command = shlex.join([*prefix, "worker", action, dispatch_id, "--json"])
 
-    return {
+    result = {
         "dispatch_id": dispatch_id, "run_id": prepared["run_id"], "task_id": prepared["task_id"],
         "agent": agent, "status": status, "task_dir": prepared["task_dir"],
         "result_file": prepared["result_file"],
         "receipt_file": str(_receipt_path(Path(prepared["task_dir"]), dispatch_id)),
         "state_dir": str(state_dir), "next_command": next_command,
     }
+    if agent == "codex" and worker:
+        spec = store.get_worker_launch_spec(worker["worker_id"])
+        if spec is not None:
+            result["last_message_file"] = spec["last_message_file"]
+    return result
 
 
 def _require_result(result_file: str | None, task_dir: str, state_dir: Path) -> None:

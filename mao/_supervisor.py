@@ -16,6 +16,7 @@ import sys
 import time
 from typing import Any
 
+from mao.adapters import assert_distinct_launch_paths, launch_paths
 from mao.db import MaoStore
 from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
 from mao.models import (
@@ -951,15 +952,31 @@ def reconcile_stranded_worker(
 
 def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     """Load the launch spec, run and supervise the worker process, and settle state on exit."""
-    spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
-    with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
-        raw_spec = json.loads(spec_fh.read())
+    store = MaoStore(state_dir)
+    try:
+        spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
+        with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
+            raw_spec = json.load(spec_fh)
+        frozen = store.get_worker_launch_spec(worker_id)
+        if frozen is not None:
+            if raw_spec != frozen or str(spec_file.absolute()) != frozen["manifest_file"]:
+                raise ConflictError("Supervisor manifest does not match the frozen LaunchSpec")
+            assert_distinct_launch_paths(launch_paths(frozen))
+        elif store.get_worker(worker_id)["adapter"] == "codex":
+            raise ConflictError("Codex worker has no frozen LaunchSpec")
+    except (MaoError, OSError, ValueError) as exc:
+        now = utc_now_iso()
+        store.settle_worker_and_dispatch(
+            worker_id, "exited", dispatch_status="failed", allowed_from=("starting",),
+            exit_code=126, ended_at=now, termination_reason="spawn_failed",
+            exit_confirmed_at=now, last_failure=f"Refused launch manifest: {exc}",
+            increment_failure=True, release_worktree_reason="worker_spawn_failed",
+        )
+        return 1
     try:
         spec_file.unlink()
     except OSError:
         pass
-
-    store = MaoStore(state_dir)
     # Persist our own supervisor_pid immediately so a parent crash before recording
     # supervisor_pid never wedges the worker or disables crash/timeout recovery.
     store.record_supervisor_pid(worker_id, os.getpid())
@@ -974,6 +991,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     log_file = str(raw_spec["log_file"])
     result_file = raw_spec.get("result_file")
     receipt_file = raw_spec.get("receipt_file")
+    last_message_file = raw_spec.get("last_message_file")
     timeout_sec = int(raw_spec["timeout_sec"])
     worktree_spec = raw_spec.get("worktree") if isinstance(raw_spec.get("worktree"), dict) else None
 
@@ -1222,6 +1240,12 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             _preflight_exec_target(
                 exec_command, cwd=workdir if host == "local" else None, env=merged_env
             )
+            if frozen is not None:
+                assert_distinct_launch_paths(launch_paths(frozen))
+            if last_message_file is not None:
+                os.close(open_regular_nofollow(
+                    Path(last_message_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                ))
             ack_r, ack_w = os.pipe()
             err_r, err_w = os.pipe()
             helper_cmd = [

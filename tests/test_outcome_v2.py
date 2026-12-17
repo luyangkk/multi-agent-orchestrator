@@ -24,7 +24,7 @@ from mao.db import (
     _inspect_schema_gaps_conn,
 )
 from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
-from mao.models import utc_now_iso
+from mao.models import SCHEMA_VERSION, utc_now_iso
 from mao.one import finish_dispatch
 from mao.outcome import canonical_task_spec, digest
 
@@ -675,7 +675,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self._legacy_snapshot(), after)
         MaoStore(self.root)
         with store._connect(write=True) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertTrue(_inspect_schema_gaps_conn(conn)["is_complete"])
@@ -719,9 +719,25 @@ class MigrationTests(unittest.TestCase):
         MaoStore(self.root)
         self.assertTrue(MaoStore.inspect_upgrade_conflicts(self.root)["already_current"])
         with store._connect(write=True) as conn:
-            conn.execute("PRAGMA user_version = 13")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         with self.assertRaisesRegex(MaoError, "newer than supported"):
             MaoStore(self.root)
+
+    def test_v12_adds_launch_spec_storage_without_rebuilding_dispatches(self):
+        old = self.root / "v12"
+        old.mkdir()
+        with closing(sqlite3.connect(old / "state.db")) as conn:
+            for ddl in _SCHEMA_STATEMENTS:
+                conn.execute(ddl.replace("        launch_spec_json TEXT,\n", ""))
+            conn.execute("PRAGMA user_version = 12")
+            conn.commit()
+        with patch.object(MaoStore, "_rebuild_table_preserving_columns") as rebuild:
+            store = MaoStore(old)
+            rebuild.assert_not_called()
+        with store._connect() as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            self.assertIn("launch_spec_json", store._table_columns(conn, "dispatches"))
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
 if __name__ == "__main__":

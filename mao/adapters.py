@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
+import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shlex
 from typing import Any, Mapping, Sequence
 
 from mao.errors import SafetyError, ValidationError
 from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, validate_safe_id
+from mao.outcome import canonical_json, digest
 
 DEFAULT_CLAUDE_PERMISSION_MODE = "dontAsk"
 SAFE_CLAUDE_PERMISSION_MODES = ("dontAsk", "plan", "acceptEdits", "auto")
@@ -27,6 +31,21 @@ CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_AGY_MODE = "accept-edits"
 AGY_MODES = ("plan", "accept-edits", "auto")
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+
+CODEX_SANDBOX_MODES = ("workspace-write", "read-only")
+CODEX_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+CODEX_FIXED_OPTIONS = (
+    "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
+    "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
+    "-c", "project_root_markers=[]",
+    "-c", "sandbox_workspace_write.writable_roots=[]",
+    "-c", "sandbox_workspace_write.network_access=false",
+)
+CODEX_EXEC_FLAGS = (
+    ("--sandbox", "-s"), ("--cd", "-C"), ("--json",), ("--output-last-message", "-o"),
+    ("--skip-git-repo-check",), ("--ignore-user-config",), ("--ignore-rules",),
+    ("--disable",), ("--config", "-c"), ("--model", "-m"),
+)
 
 DEFAULT_REMOTE_PATH = (
     "/usr/local/bin:/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin"
@@ -50,6 +69,23 @@ _REMOTE_TILDE_ENV_KEYS = frozenset(
         "MAO_RESULT_FILE",
     }
 )
+
+_REMOTE_PATH_CHECK = """\
+import os, sys
+seen = set()
+for path in sys.argv[1:]:
+    keys = [os.path.realpath(path)]
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    else:
+        keys.append((info.st_dev, info.st_ino))
+    if seen.intersection(keys):
+        sys.stderr.write("[mao ssh] launch path collision: " + repr(path) + "\\n")
+        sys.exit(126)
+    seen.update(keys)
+"""
 
 # Zero-dependency POSIX process-group timeout fallback for remote hosts lacking
 # GNU timeout / Homebrew gtimeout (e.g., stock macOS). Contains no single quotes
@@ -166,27 +202,128 @@ _REMOTE_PYTHON_TIMEOUT_SCRIPT = (
 )
 
 
-@dataclass
+@dataclass(frozen=True)
+class AdapterDescriptor:
+    launch_owner: str
+    transport: str
+    output_protocol: str
+    sandbox: str
+    cancel: str
+    liveness: str
+    capabilities: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(asdict(self), capabilities=list(self.capabilities))
+
+
+def describe_adapter(
+    adapter: str, *, host: str = "local", codex_sandbox: str = "workspace-write",
+    permission_mode: str | None = None, skip_permissions: bool = False,
+    allow_interactive_tools: bool = False,
+) -> AdapterDescriptor:
+    if adapter not in ADAPTER_NAMES:
+        raise ValidationError(f"Unsupported adapter {adapter!r}")
+    remote = host != "local"
+    if adapter == "codex" and remote:
+        raise ValidationError("The Codex adapter requires local argv transport")
+    if adapter == "codex" and codex_sandbox not in CODEX_SANDBOX_MODES:
+        raise SafetyError(f"Unsupported Codex sandbox {codex_sandbox!r}")
+    sandbox = {
+        "claude": f"claude:{permission_mode or DEFAULT_CLAUDE_PERMISSION_MODE}",
+        "agy": "agy:sandboxed" if not allow_interactive_tools else "agy:unsandboxed",
+        "codex": codex_sandbox,
+        "generic": "caller-controlled",
+    }[adapter]
+    capabilities = ("one-v1",)
+    if adapter == "codex":
+        access = "read" if codex_sandbox == "read-only" else "write"
+        capabilities += ("outcome-v2", f"workspace-{access}")
+    elif adapter in ("claude", "agy") and not remote and not skip_permissions and not allow_interactive_tools:
+        if permission_mode != "plan":
+            capabilities += ("outcome-v2", "workspace-write")
+    elif adapter == "generic" and not remote and not skip_permissions:
+        capabilities += ("outcome-v2", "unowned-launch")
+    return AdapterDescriptor(
+        launch_owner="unowned_launch" if adapter == "generic" else "mao",
+        transport="ssh" if remote else "local-argv",
+        output_protocol="jsonl+last-message" if adapter == "codex" else "log+receipt",
+        sandbox="bypassed" if skip_permissions else sandbox,
+        cancel="ssh-timeout" if remote else "process-group",
+        liveness="ssh-client" if remote else "pid+process-group",
+        capabilities=capabilities,
+    )
+
+
+def validate_launch_requirements(descriptor: AdapterDescriptor, task_spec: dict[str, Any]) -> None:
+    if "outcome-v2" not in descriptor.capabilities:
+        raise ValidationError("Adapter configuration does not support outcome-v2")
+    access = task_spec["workspace"]["access"]
+    if task_spec["effects"] and "effects" not in descriptor.capabilities:
+        raise ValidationError("Adapter configuration does not support TaskSpec effects")
+    if descriptor.launch_owner == "unowned_launch":
+        if access == "write":
+            raise SafetyError("unowned_launch cannot start a write-access outcome-v2 workspace")
+    elif f"workspace-{access}" not in descriptor.capabilities:
+        raise ValidationError(f"Adapter configuration does not support TaskSpec workspace access {access!r}")
+
+
+@dataclass(frozen=True)
 class LaunchSpec:
     """Fully rendered, safety-checked launch specification for a headless worker."""
 
     adapter: str
     host: str
     workdir: str
-    inner_command: list[str]
-    exec_command: list[str]
-    env: dict[str, str]
+    _inner_command: tuple[str, ...]
+    _exec_command: tuple[str, ...]
+    _env: tuple[tuple[str, str], ...]
     permission_mode: str | None
-    allowed_tools: list[str]
-    disallowed_tools: list[str]
+    _allowed_tools: tuple[str, ...]
+    _disallowed_tools: tuple[str, ...]
     skip_permissions: bool
     prompt: str
     receipt_file: str
+    result_file: str | None
+    log_file: str
+    manifest_file: str
+    last_message_file: str | None
+    descriptor: AdapterDescriptor
+    approval_policy: str | None
+    timeout_sec: int
+    stall_timeout_sec: int | None
+    protocol: str
+    outcome_binding_hash: str | None
+    _worktree_json: str | None
     prompt_prefix: str | None = None
     launch_token: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    @property
+    def inner_command(self) -> list[str]:
+        return list(self._inner_command)
+
+    @property
+    def exec_command(self) -> list[str]:
+        return list(self._exec_command)
+
+    @property
+    def env(self) -> dict[str, str]:
+        return dict(self._env)
+
+    @property
+    def allowed_tools(self) -> list[str]:
+        return list(self._allowed_tools)
+
+    @property
+    def disallowed_tools(self) -> list[str]:
+        return list(self._disallowed_tools)
+
+    def _payload(self) -> dict[str, Any]:
         return {
+            "version": 1,
+            "dispatch_id": self.env["MAO_DISPATCH_ID"],
+            "worker_id": f"wrk-{self.env['MAO_DISPATCH_ID']}",
+            "task_id": self.env["MAO_TASK_ID"],
+            "run_id": self.env["MAO_RUN_ID"],
             "adapter": self.adapter,
             "host": self.host,
             "workdir": self.workdir,
@@ -201,7 +338,22 @@ class LaunchSpec:
             "prompt_prefix": self.prompt_prefix,
             "receipt_file": self.receipt_file,
             "launch_token": self.launch_token,
+            "result_file": self.result_file,
+            "log_file": self.log_file,
+            "manifest_file": self.manifest_file,
+            "last_message_file": self.last_message_file,
+            "descriptor": self.descriptor.to_dict(),
+            "approval_policy": self.approval_policy,
+            "timeout_sec": self.timeout_sec,
+            "stall_timeout_sec": self.stall_timeout_sec,
+            "protocol": self.protocol,
+            "outcome_binding_hash": self.outcome_binding_hash,
+            "worktree": json.loads(self._worktree_json) if self._worktree_json else None,
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self._payload()
+        return dict(payload, launch_spec_hash=digest(payload))
 
 
 def _require_non_empty(value: str | None, field_name: str) -> str:
@@ -309,6 +461,7 @@ def build_worker_prompt(
     open_gates: Sequence[dict[str, Any]] | None = None,
     prompt_prefix: str | None = None,
     launch_token: str | None = None,
+    read_only: bool = False,
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
     brief_str = _require_non_empty(brief_path, "brief_path")
@@ -335,7 +488,7 @@ def build_worker_prompt(
     if token_clean:
         lines.append(f"- Launch Token: {token_clean}")
 
-    if result_file:
+    if result_file and not read_only:
         lines.append(f"- Deliverable / Result File: {result_file}")
 
     if retry_of:
@@ -353,7 +506,7 @@ def build_worker_prompt(
         [
             "",
             "Execution Requirements:",
-            (
+            ("1. Summarize the findings and remaining work in your final message." if read_only else
                 f"1. Skeleton-first incremental writing: write the full section outline to "
                 f"{target_deliverable} immediately, then fill and save one section at a time "
                 f"so partial progress is always persisted on disk."
@@ -375,6 +528,7 @@ def build_worker_prompt(
             lines.append(f"   - [{gid}] ({cat}): {q}")
 
     lines.extend(
+        [] if read_only else
         [
             (
                 "3. Completion receipt (mandatory on both success and failure when possible): "
@@ -433,6 +587,7 @@ def wrap_ssh_command(
     env: Mapping[str, str],
     env_path: str | None = None,
     timeout_sec: int | None = None,
+    generic_outputs: Sequence[str] = (),
 ) -> list[str]:
     """Wrap a command in a non-interactive, injection-safe SSH invocation."""
     safe_host = validate_ssh_host(host)
@@ -457,6 +612,28 @@ def wrap_ssh_command(
             script_parts.append(f"export {key}={shlex.quote(val)}")
 
     script_parts.append(f"cd {_quote_remote_path_expr(safe_workdir)} || exit 126")
+    path_keys = ("MAO_BRIEF_PATH", "MAO_RECEIPT_FILE", "MAO_RESULT_FILE")
+    paths = [f'"${key}"' for key in path_keys if env.get(key)]
+    paths.extend(shlex.quote(path) for path in generic_outputs)
+    if len(paths) > 1:
+        # GNU realpath is an alternative for minimal remote hosts without Python.
+        # Its -m option resolves aliases even when the output has yet to be created.
+        fallback_checks = []
+        for index, path in enumerate(paths):
+            fallback_checks.append(f'p{index}=$(realpath -m -- {path}) || exit 126')
+            for previous in range(index):
+                fallback_checks.append(
+                    f'if [ "$p{index}" = "$p{previous}" ] || [ {path} -ef {paths[previous]} ]; then '
+                    "printf '%s\\n' '[mao ssh] launch path collision' >&2; exit 126; fi"
+                )
+        fallback = "; ".join(fallback_checks)
+        script_parts.append(
+            "if command -v python3 >/dev/null 2>&1; then "
+            f"python3 -I -c {shlex.quote(_REMOTE_PATH_CHECK)} {' '.join(paths)} || exit 126; "
+            f"elif command -v realpath >/dev/null 2>&1; then {fallback}; "
+            "else printf '%s\\n' '[mao ssh] cannot resolve launch paths without python3 or realpath' >&2; "
+            "exit 126; fi"
+        )
     if "MAO_RECEIPT_FILE" in env:
         script_parts.append(
             'if [ -e "$MAO_RECEIPT_FILE" ] || [ -L "$MAO_RECEIPT_FILE" ]; then '
@@ -703,6 +880,108 @@ def _build_generic_command(
     return rendered, None, [], [], has_skip_flag
 
 
+def _build_codex_command(
+    *, binary: str | None, model: str | None, effort: str | None, sandbox: str,
+    workdir: str, last_message_file: str, prompt: str,
+) -> list[str]:
+    exe = "codex" if binary is None else binary
+    if (not isinstance(exe, str) or not exe or exe.startswith("-") or exe != exe.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in exe)):
+        raise ValidationError("Codex binary must be a single executable name or path")
+    if "/" in exe:
+        exe = os.path.abspath(os.path.expanduser(exe))
+    if model is not None and (
+        not isinstance(model, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model) is None
+    ):
+        raise ValidationError("Codex model must be a model identifier")
+    if effort is not None and effort not in CODEX_EFFORTS:
+        raise ValidationError(f"Codex effort must be one of {', '.join(CODEX_EFFORTS)}")
+
+    project = json.dumps(workdir, ensure_ascii=False)
+    cmd = [
+        exe, "exec", "--sandbox", sandbox, "-C", workdir, "--json", "-o", last_message_file,
+        "-c", 'approval_policy="never"', *CODEX_FIXED_OPTIONS,
+        "-c", f'projects.{project}.trust_level="untrusted"',
+    ]
+    if model is not None:
+        cmd.extend(["--model", model])
+    if effort is not None:
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    return [*cmd, "--", prompt]
+
+
+_GENERIC_OUTPUT_FLAGS = frozenset((
+    "-o", "--output", "--output-file", "--output-path", "--output-last-message",
+))
+
+
+def _generic_outputs(argv: Sequence[str]) -> list[tuple[str, str]]:
+    paths = []
+    for index, arg in enumerate(argv[1:], 1):
+        if arg == "--":
+            break
+        name, equals, value = arg.partition("=")
+        if name in _GENERIC_OUTPUT_FLAGS:
+            value = value if equals else (argv[index + 1] if index + 1 < len(argv) else "")
+        elif arg.startswith("-o") and len(arg) > 2:
+            name, value = "-o", arg[2:]
+        else:
+            continue
+        if value and value != "-" and not (value.startswith("-") and not equals):
+            paths.append((name, value))
+    return paths
+
+
+def launch_paths(spec: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+    """Return (role, host, path) for each known launch sink."""
+    host, workdir = spec["host"], spec["workdir"]
+    paths = []
+    for role in ("result", "receipt", "manifest", "last_message", "log", "brief"):
+        path = spec["env"].get("MAO_BRIEF_PATH") if role == "brief" else spec.get(f"{role}_file")
+        if path:
+            path_host = "local" if role in ("log", "manifest") else host
+            paths.append((role, path_host, path))
+    if spec["adapter"] == "generic":
+        for flag, value in _generic_outputs(spec["inner_command"]):
+            if host == "local":
+                path = os.path.join(workdir, value)
+            else:
+                path = value if value.startswith("~") else posixpath.join(workdir, value)
+            paths.append((f"generic {flag}", host, path))
+    return paths
+
+
+def _path_identities(host: str, path: str) -> list[tuple[Any, ...]]:
+    if host != "local":
+        return [(host.lower(), posixpath.normpath(path))]
+    identities: list[tuple[Any, ...]] = [(host, os.path.realpath(path))]
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    else:
+        identities.append((host, info.st_dev, info.st_ino))
+    return identities
+
+
+def assert_distinct_launch_paths(
+    paths: Sequence[tuple[str, str, str]], *, occupied: Sequence[tuple[str, str, str]] = (),
+) -> None:
+    seen = {
+        identity: role
+        for role, host, path in occupied
+        for identity in _path_identities(host, path)
+    }
+    for role, host, path in paths:
+        for identity in _path_identities(host, path):
+            if identity in seen:
+                raise SafetyError(
+                    f"Launch path collision between {seen[identity]} and {role}: {path!r}",
+                    details={"reason": "launch_path_collision", "roles": [seen[identity], role]},
+                )
+            seen[identity] = role
+
+
 def render_launch_spec(
     *,
     adapter: str,
@@ -715,16 +994,19 @@ def render_launch_spec(
     state_dir: str,
     host: str = "local",
     result_file: str | None = None,
+    log_file: str | None = None,
     retry_of: str | None = None,
     change_summary: str = "",
     model: str | None = None,
     effort: str | None = None,
     permission_mode: str | None = None,
+    sandbox: str | None = None,
     allowed_tools: list[str] | None = None,
     disallowed_tools: list[str] | None = None,
     allow_interactive_tools: bool = False,
     dangerously_skip_permissions: bool = False,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+    stall_timeout_sec: int | None = None,
     binary: str | None = None,
     command_template: list[str] | None = None,
     env_path: str | None = None,
@@ -732,6 +1014,9 @@ def render_launch_spec(
     open_gates: Sequence[dict[str, Any]] | None = None,
     prompt_prefix: str | None = None,
     launch_token: str | None = None,
+    protocol: str = "one-v1",
+    outcome_binding_hash: str | None = None,
+    worktree: dict[str, Any] | None = None,
 ) -> LaunchSpec:
     """Validate safety rules and render a complete local or SSH LaunchSpec."""
     if adapter not in ADAPTER_NAMES:
@@ -764,6 +1049,31 @@ def render_launch_spec(
         receipt_file = str(Path(task_dir_str) / f"{dispatch_str}.receipt.json")
     else:
         receipt_file = str(PurePosixPath(task_dir_str) / f"{dispatch_str}.receipt.json")
+    control_dir = Path(state_dir_str).absolute() / "specs"
+    manifest_file = str(control_dir / f"wrk-{dispatch_str}.json")
+    last_message_file = str(control_dir / f"{dispatch_str}.last-message.md") if adapter == "codex" else None
+    effective_log = os.path.abspath(log_file or str(
+        (Path(task_dir_str) if host_str == "local" else Path(state_dir_str) / "logs")
+        / f"{dispatch_str}.log"
+    ))
+    codex_sandbox = "workspace-write" if sandbox is None else sandbox
+    if adapter == "codex":
+        if host_str != "local":
+            raise ValidationError("The Codex adapter requires local argv transport")
+        if codex_sandbox not in CODEX_SANDBOX_MODES:
+            raise SafetyError(f"Unsupported Codex sandbox {codex_sandbox!r}")
+        if any(value is not None for value in (
+            command_template, permission_mode, allowed_tools, disallowed_tools, env_path,
+        )) or allow_interactive_tools or dangerously_skip_permissions:
+            raise SafetyError("Codex accepts only typed launch options; command, tool and permission overrides are forbidden")
+        workdir_str = os.path.realpath(workdir_str)
+    elif sandbox is not None:
+        raise ValidationError("--sandbox is supported by the Codex adapter")
+    elif adapter != "generic" and command_template is not None:
+        raise ValidationError("Command passthrough requires the generic adapter")
+    if protocol == "outcome-v2" and adapter in ("claude", "agy") and host_str == "local":
+        if os.path.realpath(task_dir_str) != os.path.realpath(workdir_str):
+            raise SafetyError(f"{adapter} would grant task_dir access outside the frozen workspace")
 
     normalized_prefix = _normalize_prompt_prefix(prompt_prefix)
     token_clean = (
@@ -783,6 +1093,10 @@ def render_launch_spec(
         open_gates=open_gates,
         prompt_prefix=normalized_prefix,
         launch_token=token_clean,
+        read_only=(
+            (adapter == "codex" and codex_sandbox == "read-only")
+            or (adapter == "generic" and protocol == "outcome-v2")
+        ),
     )
 
     if adapter == "claude":
@@ -822,6 +1136,13 @@ def render_launch_spec(
             dangerously_skip_permissions=dangerously_skip_permissions,
             timeout_sec=timeout_sec,
         )
+    elif adapter == "codex":
+        assert last_message_file is not None
+        inner_command = _build_codex_command(
+            binary=binary, model=model, effort=effort, sandbox=codex_sandbox, workdir=workdir_str,
+            last_message_file=last_message_file, prompt=prompt,
+        )
+        eff_mode, eff_allowed, eff_disallowed, skip_perms = None, [], [], False
     else:
         (
             inner_command,
@@ -870,21 +1191,41 @@ def render_launch_spec(
             env=env,
             env_path=env_path,
             timeout_sec=timeout_sec,
+            generic_outputs=[path for _, path in _generic_outputs(inner_command)] if adapter == "generic" else (),
         )
 
-    return LaunchSpec(
+    spec = LaunchSpec(
         adapter=adapter,
         host=host_str,
         workdir=workdir_str,
-        inner_command=inner_command,
-        exec_command=exec_command,
-        env=env,
+        _inner_command=tuple(inner_command),
+        _exec_command=tuple(exec_command),
+        _env=tuple(env.items()),
         permission_mode=eff_mode,
-        allowed_tools=eff_allowed,
-        disallowed_tools=eff_disallowed,
+        _allowed_tools=tuple(eff_allowed),
+        _disallowed_tools=tuple(eff_disallowed),
         skip_permissions=skip_perms,
         prompt=prompt,
         receipt_file=receipt_file,
+        result_file=result_file,
+        log_file=effective_log,
+        manifest_file=manifest_file,
+        last_message_file=last_message_file,
+        descriptor=describe_adapter(
+            adapter, host=host_str, codex_sandbox=codex_sandbox, permission_mode=eff_mode,
+            skip_permissions=skip_perms, allow_interactive_tools=allow_interactive_tools,
+        ),
+        approval_policy="never" if adapter == "codex" else None,
+        timeout_sec=timeout_sec,
+        stall_timeout_sec=stall_timeout_sec,
+        protocol=protocol,
+        outcome_binding_hash=outcome_binding_hash,
+        _worktree_json=canonical_json(worktree) if worktree is not None else None,
         prompt_prefix=normalized_prefix,
         launch_token=token_clean,
     )
+    assert_distinct_launch_paths(launch_paths(spec.to_dict()))
+    if protocol == "outcome-v2" and adapter == "codex" and codex_sandbox == "workspace-write" and result_file:
+        if os.path.commonpath([workdir_str, os.path.realpath(result_file)]) != workdir_str:
+            raise SafetyError("Codex outcome-v2 result path must be inside the writable workspace")
+    return spec

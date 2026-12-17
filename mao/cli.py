@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
 from mao import __version__, outcome, registry
+from mao.adapters import CODEX_SANDBOX_MODES
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
@@ -956,6 +957,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_one.add_argument("--slug", help="Task slug (defaults to the adapter name).")
     p_disp_one.add_argument("--model", help="Adapter model override.")
     p_disp_one.add_argument("--effort", help="Adapter reasoning effort override.")
+    p_disp_one.add_argument("--binary", help="Executable name or path for an owned adapter.")
     p_disp_one.add_argument(
         "--cmd", action="extend", nargs="+", metavar="TOK",
         help="Caller-supplied local command and arguments for generic, with the caller's OS permissions. "
@@ -987,7 +989,8 @@ def _build_parser() -> argparse.ArgumentParser:
     wrk_sub = p_wrk.add_subparsers(dest="action", required=True)
 
     p_wrk_start = wrk_sub.add_parser(
-        "start", parents=[common, idempotent], help="Dispatch and launch a headless worker."
+        "start", parents=[common, idempotent], allow_abbrev=False,
+        help="Dispatch and launch a headless worker."
     )
     p_wrk_start.add_argument("--task", dest="task_id", required=True, help="Task ID to execute.")
     p_wrk_start.add_argument("--agent", choices=ADAPTER_NAMES, required=True, help="Agent adapter.")
@@ -1002,6 +1005,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--model", default=None, help="Model override for adapter.")
     p_wrk_start.add_argument("--effort", default=None, help="Reasoning effort level for adapter.")
     p_wrk_start.add_argument("--permission-mode", default=None, help="Adapter permission/execution mode.")
+    p_wrk_start.add_argument("--sandbox", choices=CODEX_SANDBOX_MODES, help="Codex sandbox mode.")
     p_wrk_start.add_argument(
         "--allowed-tools",
         action="append",
@@ -1049,7 +1053,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--retry-of", default=None, help="Prior dispatch ID being retried.")
     p_wrk_start.add_argument("--changes", default="", help="Summary of changes since prior attempt.")
     p_wrk_start.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
-    p_wrk_start.add_argument("--binary", default=None, help="Explicit binary path for claude/agy.")
+    p_wrk_start.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
+    p_wrk_start.add_argument("--spec-version", type=int, help="TaskSpec version for outcome-v2.")
+    p_wrk_start.add_argument("--workspace-id", help="Registered workspace ID for outcome-v2.")
+    p_wrk_start.add_argument("--binary", default=None, help="Executable name or path for an owned adapter.")
     p_wrk_start.add_argument("--env-path", default=None, help="Explicit PATH exported on remote SSH hosts.")
     p_wrk_start.add_argument(
         "--prompt-prefix",
@@ -2612,73 +2619,20 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "prompt_prefix": args.prompt_prefix,
                 "override_prior_worker": args.override_prior_worker,
             }
-            # M2: Omit worktree_id when unused so existing v10 worker request receipts replay cleanly.
-            worker_legacy_payloads: list[dict[str, Any]] = []
-            if args.worktree_id is not None:
-                req_payload["worktree_id"] = args.worktree_id
-            else:
-                # M2: The pre-release draft v11 hashed an explicit null worktree_id. Accept that
-                # historical encoding ONLY for unbound requests; bound requests need the exact ID.
+            for key in ("worktree_id", "sandbox", "spec_version", "workspace_id"):
+                if getattr(args, key) is not None:
+                    req_payload[key] = getattr(args, key)
+            if args.protocol != "one-v1":
+                req_payload["protocol"] = args.protocol
+            # Draft v11 hashed an explicit null worktree_id for otherwise unbound requests.
+            worker_legacy_payloads = []
+            if not req_payload.keys() & {"worktree_id", "sandbox", "spec_version", "workspace_id", "protocol"}:
                 worker_legacy_payloads.append(dict(req_payload, worktree_id=None))
             if args.dry_run:
-                res = wm.start_worker(
-                    task_id=args.task_id,
-                    adapter=args.agent,
-                    host=args.host,
-                    workdir=args.workdir,
-                    worktree_id=args.worktree_id,
-                    model=args.model,
-                    effort=args.effort,
-                    permission_mode=args.permission_mode,
-                    allowed_tools=allowed,
-                    disallowed_tools=disallowed,
-                    allow_interactive_tools=args.allow_interactive_tools,
-                    dangerously_skip_permissions=args.dangerously_skip_permissions,
-                    timeout_sec=args.timeout_sec,
-                    stall_timeout_sec=args.stall_timeout_sec,
-                    log_file=args.log_file,
-                    result_file=args.result_file,
-                    retry_of=args.retry_of,
-                    change_summary=args.changes,
-                    dispatch_id=args.dispatch_id,
-                    binary=args.binary,
-                    command_template=cmd_tokens if cmd_tokens else None,
-                    env_path=args.env_path,
-                    prompt_prefix=args.prompt_prefix,
-                    wait=args.wait,
-                    dry_run=True,
-                    override_prior_worker=args.override_prior_worker,
-                )
+                res = wm.start_worker(**req_payload, wait=args.wait, dry_run=True)
                 replayed = False
             elif args.request_id is None:
-                res = wm.start_worker(
-                    task_id=args.task_id,
-                    adapter=args.agent,
-                    host=args.host,
-                    workdir=args.workdir,
-                    worktree_id=args.worktree_id,
-                    model=args.model,
-                    effort=args.effort,
-                    permission_mode=args.permission_mode,
-                    allowed_tools=allowed,
-                    disallowed_tools=disallowed,
-                    allow_interactive_tools=args.allow_interactive_tools,
-                    dangerously_skip_permissions=args.dangerously_skip_permissions,
-                    timeout_sec=args.timeout_sec,
-                    stall_timeout_sec=args.stall_timeout_sec,
-                    log_file=args.log_file,
-                    result_file=args.result_file,
-                    retry_of=args.retry_of,
-                    change_summary=args.changes,
-                    dispatch_id=args.dispatch_id,
-                    binary=args.binary,
-                    command_template=cmd_tokens if cmd_tokens else None,
-                    env_path=args.env_path,
-                    prompt_prefix=args.prompt_prefix,
-                    wait=args.wait,
-                    dry_run=False,
-                    override_prior_worker=args.override_prior_worker,
-                )
+                res = wm.start_worker(**req_payload, wait=args.wait)
                 replayed = False
             else:
                 req_state, cached_res = store.begin_mutation_receipt(
@@ -2721,35 +2675,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     try:
                         # Launch without waiting first so the mutation receipt completes
                         # immediately after spawn and survives Ctrl-C/SSH drops during --wait.
-                        res = wm.start_worker(
-                            task_id=args.task_id,
-                            adapter=args.agent,
-                            host=args.host,
-                            workdir=args.workdir,
-                            worktree_id=args.worktree_id,
-                            model=args.model,
-                            effort=args.effort,
-                            permission_mode=args.permission_mode,
-                            allowed_tools=allowed,
-                            disallowed_tools=disallowed,
-                            allow_interactive_tools=args.allow_interactive_tools,
-                            dangerously_skip_permissions=args.dangerously_skip_permissions,
-                            timeout_sec=args.timeout_sec,
-                            stall_timeout_sec=args.stall_timeout_sec,
-                            log_file=args.log_file,
-                            result_file=args.result_file,
-                            retry_of=args.retry_of,
-                            change_summary=args.changes,
-                            dispatch_id=args.dispatch_id,
-                            binary=args.binary,
-                            command_template=cmd_tokens if cmd_tokens else None,
-                            env_path=args.env_path,
-                            prompt_prefix=args.prompt_prefix,
-                            wait=False,
-                            dry_run=False,
-                            override_prior_worker=args.override_prior_worker,
-                            on_worker_registered=_checkpoint_worker,
-                        )
+                        res = wm.start_worker(**req_payload, on_worker_registered=_checkpoint_worker)
                     except BaseException:
                         wid_reg = registered_info.get("worker_id")
                         if wid_reg:
@@ -3478,9 +3404,9 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
 def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
     if args.demo:
         if any(value is not None for value in (
-            args.text, args.text_file, args.slug, args.model, args.effort, args.cmd, args.stall_timeout,
+            args.text, args.text_file, args.slug, args.model, args.effort, args.cmd, args.stall_timeout, args.binary,
         )):
-            raise ValidationError("Task text, slug, model, effort, command, and stall timeout require --agent")
+            raise ValidationError("Task text, slug, model, effort, command, binary, and stall timeout require --agent")
         text = "Run the offline MAO demo and write the fixed result and completion receipt."
     else:
         text = _read_text_or_file(
@@ -3500,7 +3426,7 @@ def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
     result = dispatch_one(
         state_dir, agent=args.agent or "generic", text=text, demo=args.demo,
         slug=args.slug if args.slug is not None else ("demo" if args.demo else args.agent),
-        model=args.model, effort=args.effort, command=args.cmd,
+        model=args.model, effort=args.effort, command=args.cmd, binary=args.binary,
         timeout=args.timeout, stall_timeout=stall_timeout,
         request_id=args.request_id, wait=args.wait or args.demo,
     )

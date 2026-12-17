@@ -20,6 +20,9 @@ import threading
 from typing import Any, Callable, Iterator
 
 from mao import outcome as outcome_v2
+from mao.adapters import (
+    LaunchSpec, assert_distinct_launch_paths, describe_adapter, launch_paths, validate_launch_requirements,
+)
 from mao.errors import (
     BlockedError,
     ConflictError,
@@ -31,7 +34,7 @@ from mao.errors import (
 from mao.failures import classify_failure
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
-    STORED_ADAPTER_NAMES,
+    ADAPTER_NAMES,
     DEFAULT_CIRCUIT_BREAK_FAILURES,
     DEFAULT_COORDINATOR_RECIPIENT,
     DEFAULT_STALL_TIMEOUT_SEC,
@@ -238,6 +241,7 @@ _DISPATCHES_TABLE_SQL = _V11_DISPATCHES_TABLE_SQL.replace(
         workspace_id TEXT REFERENCES workspaces(id),
         generation INTEGER CHECK(generation > 0),
         launch_spec_hash TEXT CHECK(length(launch_spec_hash) = 64),
+        launch_spec_json TEXT,
         FOREIGN KEY (task_id, spec_version) REFERENCES task_specs(task_id, version),
         CHECK(protocol = 'one-v1' OR (
             spec_version IS NOT NULL AND spec_sha IS NOT NULL AND task_md_sha IS NOT NULL
@@ -815,7 +819,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 12
+_DB_SCHEMA_VERSION = 13
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
     "probe_suites": frozenset({"suite_version", "suite_sha256", "content_json", "sealed_at"}),
@@ -1417,7 +1421,7 @@ _V11_REQUIRED_INDEX_SPECS = dict(_REQUIRED_INDEX_SPECS)
 _REQUIRED_TABLE_COLUMNS.update(
     (table, frozenset(cols.split())) for table, cols in _OUTCOME_REQUIRED_COLUMNS.items()
 )
-_REQUIRED_TABLE_COLUMNS["dispatches"] |= frozenset(_DISPATCH_BINDING_COLUMNS)
+_REQUIRED_TABLE_COLUMNS["dispatches"] |= frozenset((*_DISPATCH_BINDING_COLUMNS, "launch_spec_json"))
 _REQUIRED_TABLE_COLUMNS["receipts"] |= frozenset({"launch_token_sha"})
 for _table, _tokens in _OUTCOME_REQUIRED_CONSTRAINTS.items():
     _REQUIRED_TABLE_DDL_TOKENS[_table] = _REQUIRED_TABLE_DDL_TOKENS.get(_table, ()) + _tokens
@@ -2701,6 +2705,8 @@ class MaoStore:
 
         if repair_schema or version < 12:
             self._migrate_v11_to_v12(conn)
+        if self._table_exists(conn, "dispatches") and "launch_spec_json" not in self._table_columns(conn, "dispatches"):
+            conn.execute("ALTER TABLE dispatches ADD COLUMN launch_spec_json TEXT")
 
     def _migrate_v11_to_v12(self, conn: sqlite3.Connection) -> None:
         if self._table_exists(conn, "receipts") and "launch_token_sha" not in self._table_columns(conn, "receipts"):
@@ -3359,6 +3365,8 @@ class MaoStore:
             {column: row[column] for column in _DISPATCH_BINDING_COLUMNS}
             if "protocol" in keys and row["protocol"] == "outcome-v2" else {}
         )
+        if row["launch_spec_json"] is not None:
+            binding["launch_spec_hash"] = row["launch_spec_hash"]
         return {
             **binding,
             "dispatch_id": dispatch_id,
@@ -5150,6 +5158,59 @@ class MaoStore:
             "upstream": upstream,
         })
 
+    def _assert_outcome_launch_binding(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, workspace: sqlite3.Row,
+    ) -> None:
+        brief_sha = outcome_v2.brief_sha(dispatch["brief_path"])
+        manifest = self._stored_launch_spec(dispatch)
+        binding_hash = manifest["outcome_binding_hash"] if manifest else dispatch["launch_spec_hash"]
+        if brief_sha != dispatch["task_md_sha"] or binding_hash != self._outcome_launch_hash(
+            dispatch["dispatch_id"], dispatch["spec_sha"], brief_sha, workspace,
+            self._outcome_upstream_conn(conn, dispatch["task_id"]),
+        ):
+            raise ConflictError("Frozen task brief or launch specification changed")
+
+    @staticmethod
+    def _stored_launch_spec(dispatch: sqlite3.Row) -> dict[str, Any] | None:
+        raw = dispatch["launch_spec_json"]
+        if raw is None:
+            return None
+        spec = outcome_v2.parse_json(raw)
+        if not isinstance(spec, dict) or outcome_v2.digest(spec) != dispatch["launch_spec_hash"]:
+            raise ConflictError("Frozen LaunchSpec hash mismatch")
+        return dict(spec, launch_spec_hash=dispatch["launch_spec_hash"])
+
+    def get_worker_launch_spec(self, worker_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            worker = self._get_worker_row(conn, worker_id)
+            return self._stored_launch_spec(self._get_dispatch_row(conn, worker["dispatch_id"]))
+
+    def _active_launch_paths_conn(self, conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+        rows = conn.execute(
+            "SELECT d.*, w.worker_id, w.host, w.result_file, w.log_file FROM workers w "
+            "JOIN dispatches d USING (dispatch_id) "
+            "WHERE w.status IN ('starting', 'running', 'stalled') OR w.termination_pending = 1"
+        )
+        occupied = []
+        for row in rows:
+            manifest = self._stored_launch_spec(row)
+            if manifest is not None:
+                paths = launch_paths(manifest)
+            else:
+                path_type = Path if row["host"] == "local" else PurePosixPath
+                paths = [
+                    ("log", "local", row["log_file"]),
+                    ("receipt", row["host"], str(path_type(row["task_dir"]) / f"{row['dispatch_id']}.receipt.json")),
+                    ("manifest", "local", str(self.state_dir.absolute() / "specs" / f"{row['worker_id']}.json")),
+                ]
+                if row["result_file"]:
+                    paths.append(("result", row["host"], row["result_file"]))
+            occupied.extend(
+                (f"{row['worker_id']} {role}", host, path)
+                for role, host, path in paths if role != "brief"
+            )
+        return occupied
+
     def create_dispatch(
         self,
         task_id: str,
@@ -5728,9 +5789,12 @@ class MaoStore:
         termination_pending: bool = False,
         exit_confirmed_at: str | None = None,
         process_start_token: str | None = None,
+        launch_spec: LaunchSpec | None = None,
     ) -> dict[str, Any]:
-        _validate_enum(adapter, STORED_ADAPTER_NAMES, "adapter")
+        _validate_enum(adapter, ADAPTER_NAMES, "adapter")
         _validate_enum(status, WORKER_STATUSES, "worker status")
+        if adapter == "codex" and status == "starting" and launch_spec is None:
+            raise ValidationError("Starting a Codex worker requires a rendered LaunchSpec")
         host_clean = _require_non_empty_str(host, "host")
         if host_clean == "local":
             workdir_clean = canonicalize_local_path(workdir, "workdir")
@@ -5784,17 +5848,17 @@ class MaoStore:
                     raise ConflictError("Worker directory does not match the frozen workspace")
                 if skip_permissions:
                     raise ValidationError("outcome-v2 does not allow skipping worker permissions")
+                spec = self._outcome_spec_conn(conn, dispatch_row)
+                if launch_spec is not None:
+                    validate_launch_requirements(launch_spec.descriptor, spec)
+                elif adapter == "generic":
+                    validate_launch_requirements(describe_adapter(adapter, host=host_clean), spec)
                 if self._unmet_dependencies(conn, task_row["task_id"]) or (
                     self._upstream_dispatch_snapshot_conn(conn, task_row["task_id"])
                     != json.loads(dispatch_row["upstream_dispatches_json"])
                 ):
                     raise BlockedError("Worker start requires unchanged, completed upstream dependencies")
-                brief_sha = outcome_v2.brief_sha(dispatch_row["brief_path"])
-                if brief_sha != dispatch_row["task_md_sha"] or dispatch_row["launch_spec_hash"] != self._outcome_launch_hash(
-                    dispatch_id, dispatch_row["spec_sha"], brief_sha, workspace,
-                    self._outcome_upstream_conn(conn, task_row["task_id"]),
-                ):
-                    raise ConflictError("Frozen task brief or launch specification changed")
+                self._assert_outcome_launch_binding(conn, dispatch_row, workspace)
             else:
                 self._assert_no_workspace_overlap_conn(
                     conn, host_clean.lower(), os.path.realpath(workdir_clean) if host_clean == "local" else workdir_clean,
@@ -5851,6 +5915,30 @@ class MaoStore:
                             "worker_id": existing_active["worker_id"],
                         },
                     )
+
+            if launch_spec is not None:
+                manifest = launch_spec.to_dict()
+                spec_hash = manifest.pop("launch_spec_hash")
+                expected = {
+                    "worker_id": final_worker_id, "dispatch_id": dispatch_id, "adapter": adapter,
+                    "task_id": task_row["task_id"], "run_id": task_row["run_id"], "host": host_clean,
+                    "workdir": workdir_clean, "exec_command": cmd_list, "log_file": log_file_clean,
+                    "result_file": result_file, "launch_token": dispatch_row["launch_token"],
+                    "protocol": dispatch_row["protocol"], "outcome_binding_hash": dispatch_row["launch_spec_hash"],
+                    "timeout_sec": timeout_sec, "stall_timeout_sec": stall_timeout_sec,
+                    "skip_permissions": skip_permissions,
+                }
+                if any(manifest[key] != value for key, value in expected.items()):
+                    raise ConflictError("Worker registration does not match the rendered LaunchSpec")
+                if dispatch_row["launch_spec_json"] is not None:
+                    raise ConflictError("LaunchSpec is already frozen")
+                assert_distinct_launch_paths(
+                    launch_paths(manifest), occupied=self._active_launch_paths_conn(conn),
+                )
+                conn.execute(
+                    "UPDATE dispatches SET launch_spec_hash = ?, launch_spec_json = ? WHERE dispatch_id = ?",
+                    (spec_hash, outcome_v2.canonical_json(manifest), dispatch_id),
+                )
 
             try:
                 conn.execute(
@@ -5922,20 +6010,41 @@ class MaoStore:
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
         override_prior_worker: bool = False,
+        protocol: str = "one-v1",
+        spec_version: int | None = None,
+        workspace_id: str | None = None,
         on_before_commit: Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically create a dispatch and register its worker in one write transaction."""
         with self._connect(write=True) as conn:
-            dispatch = self.create_dispatch(
-                task_id=task_id,
-                retry_of=retry_of,
-                change_summary=change_summary,
-                dispatch_id=dispatch_id,
-                allow_supersede_created=allow_supersede_created,
-                override_prior_worker=override_prior_worker,
-            )
+            existing = None
+            if protocol == "outcome-v2" and dispatch_id is not None:
+                self._outcome_coordinator()
+                existing = conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+            if existing is not None:
+                if (
+                    existing["task_id"] != task_id or existing["protocol"] != protocol
+                    or (spec_version is not None and existing["spec_version"] != spec_version)
+                    or (workspace_id is not None and existing["workspace_id"] != workspace_id)
+                    or retry_of is not None or change_summary or override_prior_worker
+                ):
+                    raise ConflictError("Worker start options conflict with the existing dispatch binding")
+                dispatch = self._hydrate_dispatch(conn, existing)
+            else:
+                dispatch = self.create_dispatch(
+                    task_id=task_id,
+                    retry_of=retry_of,
+                    change_summary=change_summary,
+                    dispatch_id=dispatch_id,
+                    allow_supersede_created=allow_supersede_created,
+                    override_prior_worker=override_prior_worker,
+                    protocol=protocol,
+                    spec_version=spec_version,
+                    workspace_id=workspace_id,
+                )
             worker_kwargs = build_worker_kwargs(dispatch)
             worker = self.register_worker(dispatch["dispatch_id"], **worker_kwargs)
+            dispatch = self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch["dispatch_id"]))
             if on_before_commit is not None:
                 on_before_commit(conn, dispatch, worker)
             return dispatch, worker
@@ -6129,6 +6238,10 @@ class MaoStore:
                     (now, supervisor_pid, actual_worker_id),
                 )
                 return False, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+            if disp_row["protocol"] == "outcome-v2" and disp_row["launch_spec_json"] is not None:
+                _, workspace = self._active_outcome_dispatch(conn, row["dispatch_id"])
+                self._assert_workspace_identity(workspace)
+                self._assert_outcome_launch_binding(conn, disp_row, workspace)
             cur = conn.execute(
                 "UPDATE workers SET status = 'running', pid = ?, pgid = ?, "
                 "supervisor_pid = COALESCE(supervisor_pid, ?), "
@@ -7586,12 +7699,7 @@ class MaoStore:
                 raise BlockedError("Finish requires unchanged, completed upstream dependencies")
             self._assert_workspace_identity(workspace)
             spec = self._outcome_spec_conn(conn, dispatch)
-            brief_sha = outcome_v2.brief_sha(dispatch["brief_path"])
-            if brief_sha != dispatch["task_md_sha"] or dispatch["launch_spec_hash"] != self._outcome_launch_hash(
-                dispatch_id, dispatch["spec_sha"], brief_sha, workspace,
-                self._outcome_upstream_conn(conn, task_id),
-            ):
-                raise ConflictError("Frozen task brief or launch specification changed")
+            self._assert_outcome_launch_binding(conn, dispatch, workspace)
             declared = self._outcome_row(conn, dispatch_id)
             evidence = self._outcome_evidence_conn(conn, dispatch, declared)
             self._require_outcome_evidence_conn(conn, dispatch, declared, spec, evidence)
