@@ -1938,12 +1938,18 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
             (now, now),
         )
         cb.execute(
-            "INSERT INTO dispatches VALUES ('d-b1', 't-b', 'run-b', 1, NULL, '', '/tmp', '/tmp/TASK.md', "
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, task_dir, "
+            "brief_path, status, failure_count, last_failure, progress_note, progress_updated_at, created_at, "
+            "started_at, ended_at, launch_token, upstream_dispatches_json) "
+            "VALUES ('d-b1', 't-b', 'run-b', 1, NULL, '', '/tmp', '/tmp/TASK.md', "
             "'stopped', 0, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL)",
             (now, now),
         )
         cb.execute(
-            "INSERT INTO dispatches VALUES ('d-b2', 't-b', 'run-b', 2, 'd-b1', '', '/tmp', '/tmp/TASK.md', "
+            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, task_dir, "
+            "brief_path, status, failure_count, last_failure, progress_note, progress_updated_at, created_at, "
+            "started_at, ended_at, launch_token, upstream_dispatches_json) "
+            "VALUES ('d-b2', 't-b', 'run-b', 2, 'd-b1', '', '/tmp', '/tmp/TASK.md', "
             "'created', 0, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL)",
             (now,),
         )

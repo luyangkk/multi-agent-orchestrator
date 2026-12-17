@@ -949,6 +949,7 @@ def _create_worktree_locked(
     with store._connect(write=True) as conn:
         if conn.execute("SELECT 1 FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone():
             raise ConflictError(f"Worktree ID already exists: {wt_id!r}", details={"worktree_id": wt_id})
+        store._assert_no_workspace_overlap_conn(conn, "local", str(dest_canonical))
         existing_rows = conn.execute(
             "SELECT worktree_id, worktree_path FROM worktrees WHERE status != 'removed'"
         ).fetchall()
@@ -1263,6 +1264,7 @@ def claim_worktree_conn(
             },
         )
 
+    store._assert_no_workspace_overlap_conn(conn, "local", wt_row["worktree_path"])
     now = utc_now_iso()
     try:
         cur = conn.execute(
@@ -1545,6 +1547,7 @@ def _remove_worktree_locked(store: MaoStore, wt_id: str) -> dict[str, Any]:
         repo_top = Path(wt_row["repo_root"])
         branch_name = str(wt_row["branch"])
 
+        store._assert_no_workspace_overlap_conn(conn, "local", str(wt_path))
         cur = conn.execute(
             "UPDATE worktrees SET status = 'removing', updated_at = ? "
             "WHERE worktree_id = ? AND status = ? AND retained = 0",

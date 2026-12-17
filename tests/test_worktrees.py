@@ -1616,7 +1616,8 @@ class SchemaV11MigrationTest(RoutingTest):
         open_db = self._build_prerelease_v11_draft_state(open_dir)
 
         info = MaoStore.inspect_upgrade_conflicts(open_dir)
-        self.assertEqual(info["schema_version"], SCHEMA_VERSION)
+        self.assertEqual(info["schema_version"], 11)
+        self.assertEqual(info["target_schema_version"], SCHEMA_VERSION)
         self.assertFalse(info["already_current"])
         self.assertFalse(info["schema_complete"])
         self.assertTrue(info["needs_upgrade"])

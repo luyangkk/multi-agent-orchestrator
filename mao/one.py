@@ -288,7 +288,9 @@ def _require_dispatch_exit(dispatch: dict[str, Any]) -> None:
         raise ConflictError("Finish requires a completed dispatch with an end time when there is no worker record")
 
 
-def finish_dispatch(state_dir: Path, dispatch_id: str, *, status: str, notes: str) -> dict[str, Any]:
+def finish_dispatch(
+    state_dir: Path, dispatch_id: str, *, status: str, notes: str, seal: str | None = None,
+) -> dict[str, Any]:
     _coordinator_only("Dispatch finish requires a coordinator process")
     if status not in FINISH_STATUSES:
         raise ValidationError("Finish status must be verified or internal-only")
@@ -302,6 +304,14 @@ def finish_dispatch(state_dir: Path, dispatch_id: str, *, status: str, notes: st
     # Keep sign-off checks, receipt/task verification, and release in one write transaction.
     with store._connect(write=True):
         dispatch = store.get_dispatch(dispatch_id)
+        if dispatch.get("protocol") == "outcome-v2":
+            if status != "verified":
+                raise ValidationError("outcome-v2 finish requires verified status")
+            if seal is None:
+                raise ValidationError("outcome-v2 finish requires --seal from outcome show")
+            return store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
+        if seal is not None:
+            raise ValidationError("--seal applies to outcome-v2 dispatches")
         task_id, run_id = dispatch["task_id"], dispatch["run_id"]
         task = store.get_task(task_id)
         receipt = dispatch["receipt"]

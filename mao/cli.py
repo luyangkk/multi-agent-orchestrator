@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
-from mao import __version__, registry
+from mao import __version__, outcome, registry
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
@@ -312,6 +312,82 @@ def _emit_error(
         print(json.dumps(err_obj, indent=2), file=sys.stderr)
     else:
         print(f"error [{code}]: {message}", file=sys.stderr)
+
+
+def _add_outcome_parsers(
+    sub: Any, task_sub: Any, common: argparse.ArgumentParser, idempotent: argparse.ArgumentParser,
+) -> None:
+    def commands(parent: Any, group: str, help_text: str, dest: str) -> Any:
+        parser = parent.add_parser(group, parents=[common], help=help_text)
+        return parser.add_subparsers(dest=dest, required=True)
+
+    def json_input(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
+        inputs = parser.add_mutually_exclusive_group(required=required)
+        inputs.add_argument("--file", help="Read JSON from a file.")
+        inputs.add_argument("--value", help="Read inline JSON.")
+
+    specs = commands(task_sub, "spec", "Set or show a versioned TaskSpec.", "spec_action")
+    spec_set = specs.add_parser("set", parents=[common])
+    spec_show = specs.add_parser("show", parents=[common])
+    for parser in (spec_set, spec_show):
+        parser.add_argument("task_id")
+        parser.add_argument("--version", type=int)
+    json_input(spec_set)
+
+    workspace = commands(sub, "workspace", "Register and claim workspaces.", "action")
+    register = workspace.add_parser("register", parents=[common])
+    register.add_argument("workspace_id")
+    register.add_argument("--kind", choices=outcome.WORKSPACE_KINDS, required=True)
+    register.add_argument("--root", required=True)
+    register.add_argument("--host", default="local")
+    register.add_argument("--provider")
+    register.add_argument("--provider-version", default="1")
+    register.add_argument("--identity", help="Provider identity as a JSON object.")
+    register.add_argument("--rebind", action="store_true")
+    register.add_argument("--generation", type=int, help="Expected generation for rebind.")
+    workspace.add_parser("show", parents=[common]).add_argument("workspace_id")
+    for action in ("claim", "release"):
+        parser = workspace.add_parser(action, parents=[common])
+        parser.add_argument("workspace_id")
+        parser.add_argument("--dispatch", dest="dispatch_id", required=True)
+        parser.add_argument("--generation", type=int, required=True)
+
+    outcomes = commands(sub, "outcome", "Declare, observe, and review outcome-v2 evidence.", "action")
+    declare = outcomes.add_parser("declare", parents=[common])
+    declare.add_argument("dispatch_id")
+    declare.add_argument("--completion", choices=outcome.COMPLETIONS, required=True)
+    declare.add_argument("--launch-token")
+    json_input(declare)
+    outcomes.add_parser("show", parents=[common]).add_argument("dispatch_id")
+    observe = outcomes.add_parser("observe", parents=[common, idempotent])
+    observe.add_argument("dispatch_id")
+    observe.add_argument("--item", required=True)
+    observe.add_argument("--collector", required=True)
+    observe.add_argument("--collector-version", required=True)
+    observe.add_argument("--digest")
+    observe.add_argument("--error")
+    json_input(observe)
+    review = outcomes.add_parser("review", parents=[common, idempotent])
+    review.add_argument("dispatch_id")
+    review.add_argument("--check", required=True)
+    review.add_argument("--subject-digest", required=True)
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--verdict", choices=outcome.REVIEW_VERDICTS, required=True)
+    review.add_argument("--notes", required=True)
+
+    effects = commands(sub, "effect", "Record and inspect outcome-v2 effect evidence.", "action")
+    intent = effects.add_parser("intent", parents=[common])
+    intent.add_argument("dispatch_id")
+    intent.add_argument("--effect", required=True)
+    intent.add_argument("--idempotency-key", required=True)
+    event = effects.add_parser("event", parents=[common, idempotent])
+    event.add_argument("dispatch_id")
+    event.add_argument("--effect", required=True)
+    event.add_argument("--state", choices=outcome.EFFECT_STATES, required=True)
+    event.add_argument("--actor", required=True)
+    event.add_argument("--observation-id", type=int)
+    json_input(event, required=False)
+    effects.add_parser("list", parents=[common]).add_argument("dispatch_id")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -823,6 +899,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_task_note.add_argument("--note", default=None, help="Concise live progress note.")
     p_task_note.add_argument("--note-file", default=None, help="Read progress note from a UTF-8 file.")
 
+    _add_outcome_parsers(sub, task_sub, common, idempotent)
+
     # ---- dispatch ----
     p_disp = sub.add_parser("dispatch", parents=[common], help="Inspect or create task dispatches.")
     disp_sub = p_disp.add_subparsers(dest="action", required=True)
@@ -833,6 +911,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_create.add_argument("--task", dest="task_id", required=True, help="Task ID.")
     p_disp_create.add_argument("--retry-of", default=None, help="Previous dispatch ID being retried.")
     p_disp_create.add_argument("--changes", default="", help="Summary of what changed since prior attempt.")
+    p_disp_create.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
+    p_disp_create.add_argument("--spec-version", type=int, help="TaskSpec version (defaults to latest for outcome-v2).")
+    p_disp_create.add_argument("--workspace-id", help="Registered workspace ID for outcome-v2.")
     p_disp_create.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
     p_disp_create.add_argument(
         "--override-prior-worker",
@@ -891,6 +972,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_finish.add_argument("dispatch_id", help="Dispatch ID to verify.")
     p_disp_finish.add_argument("--notes", required=True, help="Independent verification notes.")
     p_disp_finish.add_argument("--status", choices=FINISH_STATUSES, default="verified")
+
+    p_disp_finish.add_argument("--seal", help="Current candidate_seal from outcome show for outcome-v2.")
+
+    p_disp_reject = disp_sub.add_parser(
+        "reject", parents=[common], allow_abbrev=False, help="Reject an outcome-v2 dispatch.",
+    )
+    p_disp_reject.add_argument("dispatch_id")
+    p_disp_reject.add_argument("--reason", required=True)
+    p_disp_reject.add_argument("--by", default=DEFAULT_COORDINATOR_RECIPIENT, dest="actor")
 
     # ---- worker ----
     p_wrk = sub.add_parser("worker", parents=[common], help="Launch and supervise headless agent workers.")
@@ -2010,9 +2100,77 @@ def _handle_worktree(args: argparse.Namespace, store: MaoStore, as_json: bool) -
     raise ValidationError(f"Unsupported worktree action: {action!r}")
 
 
+def _read_outcome_json(args: argparse.Namespace, *, required: bool = True) -> Any:
+    if args.file is None and args.value is None and not required:
+        return {}
+    raw = _read_text_or_file(args.value, args.file, text_flag="--value", file_flag="--file")
+    return outcome.parse_json(raw)
+
+
+def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
+    action = args.action
+    if args.group == "task":
+        if args.spec_action == "set":
+            return store.set_task_spec(args.task_id, _read_outcome_json(args), version=args.version)
+        return store.get_task_spec(args.task_id, args.version)
+    if args.group == "workspace":
+        if action == "register":
+            identity = outcome.parse_json(args.identity) if args.identity is not None else None
+            return store.register_workspace(
+                args.workspace_id, args.kind, args.root, host=args.host, identity=identity,
+                provider=args.provider, provider_version=args.provider_version,
+                rebind=args.rebind, generation=args.generation,
+            )
+        if action == "show":
+            return store.get_workspace(args.workspace_id)
+        if action == "claim":
+            return store.claim_workspace(args.workspace_id, args.dispatch_id, args.generation)
+        return store.release_workspace(args.workspace_id, args.dispatch_id, args.generation)
+    if args.group == "outcome":
+        if action == "declare":
+            token = args.launch_token
+            if token is None and os.environ.get("MAO_DISPATCH_ID") == args.dispatch_id:
+                token = os.environ.get("MAO_LAUNCH_TOKEN")
+            return store.declare_outcome(args.dispatch_id, args.completion, _read_outcome_json(args), launch_token=token)
+        if action == "show":
+            return store.get_outcome(args.dispatch_id)
+        if action == "observe":
+            mutate = store.observe_outcome
+            params = {
+                "dispatch_id": args.dispatch_id, "item_id": args.item, "collector": args.collector,
+                "collector_version": args.collector_version, "payload": _read_outcome_json(args),
+                "error": args.error, "digest": args.digest,
+            }
+        else:
+            mutate = store.review_outcome
+            params = {
+                "dispatch_id": args.dispatch_id, "check_id": args.check, "subject_digest": args.subject_digest,
+                "reviewer": args.reviewer, "verdict": args.verdict, "notes": args.notes,
+            }
+    else:
+        if action == "intent":
+            return store.record_effect_intent(args.dispatch_id, args.effect, args.idempotency_key)
+        if action == "list":
+            return {"effects": store.list_effects(args.dispatch_id)}
+        mutate = store.record_effect_event
+        params = {
+            "dispatch_id": args.dispatch_id, "effect_id": args.effect, "state": args.state,
+            "actor": args.actor, "payload": _read_outcome_json(args, required=False),
+            "observation_id": args.observation_id,
+        }
+    result, replayed = store.execute_idempotent(
+        args.request_id, f"{args.group}.{action}", params, lambda: mutate(**params),
+    )
+    return dict(result, replayed=True) if replayed else result
+
+
 def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, as_json: bool) -> int:
     group = args.group
     action = getattr(args, "action", None)
+
+    if group in ("workspace", "outcome", "effect") or (group == "task" and action == "spec"):
+        _print_output(_outcome_command(args, store), as_json=as_json)
+        return 0
 
     if group == "probe":
         return _handle_probe(args, store, as_json)
@@ -2301,6 +2459,12 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
 
     if group == "dispatch":
+        if action == "reject":
+            _print_output(
+                store.reject_dispatch(args.dispatch_id, reason=args.reason, actor=args.actor),
+                as_json=as_json,
+            )
+            return 0
         if action == "create":
             payload = {
                 "task_id": args.task_id,
@@ -2309,6 +2473,14 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "dispatch_id": args.dispatch_id,
                 "override_prior_worker": args.override_prior_worker,
             }
+            binding = {}
+            if args.protocol != "one-v1" or args.spec_version is not None or args.workspace_id is not None:
+                binding = {
+                    "protocol": args.protocol,
+                    "spec_version": args.spec_version,
+                    "workspace_id": args.workspace_id,
+                }
+                payload.update(binding)
             disp, replayed = store.execute_idempotent(
                 args.request_id,
                 "dispatch.create",
@@ -2319,6 +2491,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     change_summary=args.changes,
                     dispatch_id=args.dispatch_id,
                     override_prior_worker=args.override_prior_worker,
+                    **binding,
                 ),
             )
             out_disp = dict(disp, replayed=True) if replayed else disp
@@ -3388,7 +3561,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_dispatch_one(args, as_json=as_json)
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
         if args.group == "dispatch" and args.action == "finish":
-            result = finish_dispatch(state_dir, args.dispatch_id, status=args.status, notes=args.notes)
+            result = finish_dispatch(
+                state_dir, args.dispatch_id, status=args.status, notes=args.notes, seal=args.seal,
+            )
             _print_output(
                 result, as_json=as_json,
                 human_text=f"Dispatch {result['dispatch_id']} [{result['verification_status']}]",
