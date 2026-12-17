@@ -176,6 +176,16 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
     return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def dispatch_plan(spec: dict[str, Any], spec_sha: str) -> dict[str, Any]:
+    """Describe a frozen TaskSpec for offline routing without copying provider params."""
+    return {
+        "protocol": "outcome-v2", "spec_sha": spec_sha, "family": spec["family"],
+        "profile": spec.get("profile"),
+        "checks": [{key: check[key] for key in ("id", "kind", "required")} for check in spec["checks"]],
+        "effects": [{key: effect[key] for key in ("id", "kind", "target", "action", "risk")} for effect in spec["effects"]],
+    }
+
+
 def canonical_declaration(value: Any, spec: dict[str, Any]) -> str:
     canonical_json(value)
     declaration = dict(_object(value, "declaration", "items", "summary remaining_work"))
@@ -196,6 +206,10 @@ def canonical_declaration(value: Any, spec: dict[str, Any]) -> str:
             require_digest(item["digest"], "declaration.items.digest")
     declaration["items"] = declared
     return canonical_json(declaration)
+
+
+def declaration_path(root: str | Path, dispatch_id: str) -> Path:
+    return Path(root) / f"{dispatch_id}.outcome.json"
 
 
 def brief_sha(path: str) -> str:

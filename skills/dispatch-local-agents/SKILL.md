@@ -1,16 +1,17 @@
 ---
 name: dispatch-local-agents
-description: Dispatch a research or coding task to a headless local or SSH coding/research agent (Claude Code, Antigravity agy, Codex/generic) using the mao CLI, including single-task `mao dispatch one`/`finish`, DAG tasks, decision gates, quota pools, and verifiable completion receipts. Use when orchestrating local agents headlessly with least-privilege permissions and independent verification.
+description: Dispatch a task to a headless agent using mao. Covers one-v1 and outcome-v2, portable TaskSpec profiles, DAG tasks, decision gates, effect readback, and independent settlement. Use for least-privilege orchestration and verifiable delivery.
 license: MIT
 metadata:
   capability: one-v1
+  outcome_capability: one-v2
 ---
 
 # Dispatch Local Agents
 
 Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`, `python3 -m mao`, or `mao` if installed). Pass `--json` on every command for machine-readable output, and `--state-dir <path>` (or `$MAO_STATE_DIR`) when not using the default `./.mao` state directory.
 
-## L0: one task with `dispatch one`
+## L0 with one-v1
 
 Use this short path for a single approved, local, low-risk task with a clear deliverable. The run/task/worker, routing, pool, contract, and recovery instructions below remain available for advanced work; they are not prerequisites for trying the demo.
 
@@ -64,6 +65,33 @@ Never run `finish` from the dispatched worker or when `MAO_DISPATCH_ID`, `MAO_LA
 Inspect `status` and `next_command` even on exit 0. Without `--wait`, after a timeout, or when the response is unclear, follow `next_command` to `mao worker status` / `mao worker read` and inspect `result_file` and the logs. `timed_out`, `unverified`, or no receipt means not successful; do not run `finish` until all prerequisites are genuinely met. Preserve the same dispatch/request identity when replaying, then use the stall, receipt, and retry procedures below for root-cause recovery rather than launching duplicate workers blindly.
 
 For a project-ready version of these rules, see [`docs/agents-snippet.md`](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/agents-snippet.md).
+
+## outcome-v2 with independent settlement
+
+Check for `one-v2` in `mao --version --json`. Keep the same state directory throughout the workflow.
+
+```bash
+mao dispatch one --protocol outcome-v2 --agent codex --profile report \
+  --text-file "$BRIEF_TEXT" --request-id "$REQUEST_ID" --wait --json
+```
+
+`dispatch one` prepares a local task directory and a frozen TaskSpec. It defaults to `report` and requires an owned adapter for the writable directory. Save the dispatch ID, result path, receipt path, and `outcome_file`. The brief instructs the worker to write both its token-bound receipt and its outcome declaration. Preserve the worker's stated completion and any remaining work.
+
+1. Confirm worker exit. Run `mao outcome ingest "$DISPATCH_ID" --json` if the worker used the declaration file. Run `mao outcome observe "$DISPATCH_ID" --json` and check that every required item was observed successfully.
+2. Read the output and inspect the observed changes or JSON. Use `subject_digest` from `mao outcome show "$DISPATCH_ID" --json` to record the independent check. Use the actual reviewer identity and specify what they checked.
+
+   ```bash
+   mao outcome review "$DISPATCH_ID" --check review --subject-digest "$SUBJECT_DIGEST" \
+     --reviewer "$REVIEWER_ID" --verdict pass --notes "$REVIEW_NOTES" --json
+   ```
+
+3. Read the current `candidate_seal` from `outcome show` after all reviews. Run `mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "$ACCEPTANCE_NOTES" --json`. Only finish accepts the v2 delivery and releases its claim and DAG dependents. For a partial outcome, record the reason with `mao dispatch reject "$DISPATCH_ID" --reason "$REASON" --json` and plan the remaining work as a new attempt. Resolve outstanding effects and confirm exit before releasing a failed attempt's claim or retrying.
+
+### TaskSpec profiles and effects
+
+`mao task profile list` lists `report`, `coding`, `batch`, `review`, `ops`, `comms`, `media`, and `long-running`. Templates contain portable workspace, outcome, check, and policy data. Render a template using `mao task profile render "$PROFILE" --workspace-id "$WORKSPACE_ID"`. Set the rendered spec with `mao task spec set "$TASK_ID" --file spec.json`. Register the actual workspace and use `mao worker start --protocol outcome-v2 --workspace-id "$WORKSPACE_ID"` for a coding Git worktree or a task with explicit effects. Pin `--spec-version` when selecting an earlier version.
+
+Declare each effect in the TaskSpec before dispatch. Plan it with `mao effect intent "$DISPATCH_ID" --effect "$EFFECT_ID" --idempotency-key "$KEY" --json`. Check the target, action, risk, and scope with the approving user before resolving its gate. Use the same key for `effect execute`, `effect readback`, and `effect reconcile`. Reconcile a lost or ambiguous response before retrying or settling. Use `effect compensate` only for a separately declared and approved compensation. Built-ins cover local mock, loopback HTTP, and a fixed sandboxed command fixture. Store references for provider credentials and keep the credential values out of specs, evidence, and logs.
 
 ## Prepare the task brief
 
@@ -140,7 +168,7 @@ The coordinator makes these routing decisions.
    meet an enforced requirement. L0 flags alone establish no tool privileges.
 3. Record dispatch evidence attributions and export posterior evidence for
    this task family, acceptance version, effort tier and execution conditions
-   using `mao evidence`. Quality counts only independently verified/refuted
+   using `mao evidence`. For one-v1, quality counts independently verified/refuted
    first attempts within the 60-day window (`INFRA`, `QUOTA`, and `TRUNCATION`
    never deduct quality; `CONTRACT_VIOLATION` is tracked separately in
    `compliance_rate`; `internal-only` and `unverified` work are excluded).
@@ -156,6 +184,11 @@ The coordinator makes these routing decisions.
    hide a current independent sample; in-window fail-closed rules are unchanged.
    Never borrow evidence across effort tiers or silently merge incompatible
    quality strata or delivery availability groups.
+
+   For outcome-v2, record the attribution with the frozen TaskSpec family.
+   The accepted `finish` record supplies routing evidence when the spec
+   required independent review. Worker receipts and manual `evidence verdict`
+   are outside the v2 evidence path. The probe recording flow uses one-v1.
 
    ```bash
    mao evidence record --dispatch "$DISPATCH_ID" --unit writer \
@@ -191,6 +224,13 @@ The coordinator makes these routing decisions.
    mao shadow outcome "$COMPARISON_ID" --outcome verified --json
    mao shadow report --task-family mechanical --json
    ```
+
+   Include the rendered `task_spec` object in a v2 routing requirement. The
+   plan records its family, profile, checks, and effect summaries. For an
+   actual launch, link the dispatch when recording the comparison so its
+   frozen TaskSpec can be compared. For a frozen plan, `PICK` stays null.
+   Record `--actual-frozen` when the coordinator paused dispatch. V2 shadow
+   outcome labels follow the recorded settlement.
 
    Evidence notes, `--override-reason`, and outcome notes must be sanitized:
    obvious credential assignments, bearer tokens, and private-key markers are
@@ -345,7 +385,7 @@ If no replacement qualifies, wait or split off independently verifiable work.
    automatically. Require a current `verified` result, the receipt and all
    independent sign-offs before marking the task verified.
 
-## Dispatch identity and receipts (adapted from Orca orchestration, 2026-12-14)
+## one-v1 dispatch identity and receipts
 
 - Give every dispatch a unique ID (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, e.g. `2026-12-14-us-treasury-01`) via `mao dispatch create` (or automatically on `mao worker start`) and record it in the task brief and launch log. Pass `--request-id <unique_id>` on mutating calls (`run create`, `task create`, `dispatch create`, `worker start`, `gate create`, `msg send`, `msg ask`, `receipt record`) whenever retrying over a flaky connection so retries replay idempotently instead of creating duplicates (inspect with `mao request show <id>`). A retry keeps the same task directory, increments the attempt number, and names the dispatch it retries (`--retry-of <prev_dispatch_id> --changes "<what changed>"`), so stale runs can never be mistaken for the current one (`mao` treats the active dispatch as lifecycle authority: stale dispatches cannot settle an active task). After 3 consecutive infrastructure/start/timeout/unverified failures along a retry chain, `mao` trips `circuit_broken` and refuses further automatic retries until you fix the root cause and run `mao task reopen <task_id> --notes "..."` to start a fresh series.
 
@@ -395,7 +435,7 @@ If no replacement qualifies, wait or split off independently verifiable work.
   ```
   If the dispatch tripped `circuit_broken` after 3 consecutive infrastructure/start/timeout/unverified failures, inspect the failures, fix the root cause, and run `mao task reopen <task_id> --notes "<what was fixed>" --json` before starting a fresh dispatch without `--retry-of`. Reuse the task directory and its partial result file, and state in the brief what changed and what the previous attempt already established, so the agent does not redo finished work.
 
-## Verify and report
+## Verify and report one-v1 work
 
 - Confirm a completion receipt exists (`mao receipt show <dispatch_id> --json`, or record/ingest via `mao receipt ingest` / `mao receipt record`). Never assume an exit without a receipt succeeded.
 

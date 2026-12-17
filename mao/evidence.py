@@ -181,7 +181,12 @@ def record_evidence(
             resolved_verdict_at = utc_now_iso()
 
     with store._connect(write=True) as conn:
-        store._get_dispatch_row(conn, dispatch_id)
+        dispatch = store._get_dispatch_row(conn, dispatch_id)
+        if dispatch["protocol"] == "outcome-v2":
+            if verdict is not None or _allow_probe_mode:
+                raise ConflictError("outcome-v2 routing verdicts require independent outcome settlement")
+            if task_family != store._outcome_spec_conn(conn, dispatch)["family"]:
+                raise ValidationError("Evidence task_family must match the frozen TaskSpec family")
         if effort is None:
             worker_row = conn.execute(
                 "SELECT effort FROM workers WHERE dispatch_id = ?", (dispatch_id,)
@@ -341,6 +346,8 @@ def record_verdict(
         timestamp(verdict_at)
 
     with store._connect(write=True) as conn:
+        if store._get_dispatch_row(conn, dispatch_id)["protocol"] == "outcome-v2":
+            raise ConflictError("outcome-v2 routing verdicts require independent outcome settlement")
         row = conn.execute(
             "SELECT * FROM dispatch_evidence WHERE dispatch_id = ? AND dimension = ?",
             (dispatch_id, dimension),
@@ -872,6 +879,7 @@ def _aggregate_internal(
             d.attempt AS d_attempt,
             d.retry_of AS d_retry_of,
             d.status AS d_status,
+            d.protocol AS d_protocol,
             d.created_at AS d_created_at,
             d.started_at AS d_started_at,
             d.ended_at AS d_ended_at,
@@ -887,11 +895,17 @@ def _aggregate_internal(
             r.outcome AS r_outcome,
             r.verification_status AS r_verification_status,
             r.created_at AS r_created_at,
-            r.verified_at AS r_verified_at
+            r.verified_at AS r_verified_at,
+            s.spec_json AS frozen_spec_json,
+            settled.created_at AS accepted_at
         FROM dispatch_evidence de
         JOIN dispatches d ON d.dispatch_id = de.dispatch_id
         LEFT JOIN workers w ON w.dispatch_id = de.dispatch_id
         LEFT JOIN receipts r ON r.dispatch_id = de.dispatch_id
+        LEFT JOIN task_specs s ON s.task_id = d.task_id AND s.version = d.spec_version AND s.spec_sha = d.spec_sha
+        LEFT JOIN outcomes o ON o.dispatch_id = d.dispatch_id AND o.state = 'sealed'
+        LEFT JOIN outcome_settlements settled
+            ON settled.dispatch_id = o.dispatch_id AND settled.decision = 'accepted'
         {where}
         ORDER BY de.attribution_id ASC
         """,
@@ -899,7 +913,16 @@ def _aggregate_internal(
     ).fetchall()
 
     dispatch_ids = {r["dispatch_id"] for r in attr_rows}
-    task_ids = {r["d_task_id"] for r in attr_rows}
+    task_ids = {r["d_task_id"] for r in attr_rows if r["d_protocol"] == "one-v1"}
+
+    # Finish verifies every required observation and check before sealing. An
+    # accepted spec with no required independent check yields no routing sample.
+    v2_accepted_at = {}
+    for row in attr_rows:
+        if row["accepted_at"] and row["frozen_spec_json"]:
+            spec = json.loads(row["frozen_spec_json"])
+            if row["task_family"] == spec["family"] and any(check["required"] for check in spec["checks"]):
+                v2_accepted_at[row["dispatch_id"]] = row["accepted_at"]
 
     contract_by_dispatch = _load_contract_verdicts_by_dispatch(conn, task_ids)
 
@@ -999,6 +1022,17 @@ def _aggregate_internal(
         qkey = (row["unit_id"], row["effort"], row["task_family"], row["role"], row["dimension"])
         bucket = _qbucket(qkey)
         disp_id = row["dispatch_id"]
+        if row["d_protocol"] == "outcome-v2":
+            accepted_at = v2_accepted_at.get(disp_id)
+            if row["d_attempt"] != 1 or row["d_retry_of"] is not None:
+                bucket["excluded"]["retries"] += 1
+            elif accepted_at is None:
+                bucket["excluded"]["unverified"] += 1
+            elif _in_range(_parse_ts(accepted_at), since_dt, as_of_dt):
+                _record_quality_sample(bucket, row, None, success=True)
+            else:
+                bucket["excluded"]["outside_window"] += 1
+            continue
 
         resolved = resolve_dispatch_quality_outcome(
             attempt=int(row["d_attempt"]),
@@ -1039,6 +1073,12 @@ def _aggregate_internal(
     comp_buckets: dict[tuple[str, str, str, str], dict[str, int]] = {}
     for (u_id, eff, fam, r_name, disp_id), row in comp_seen.items():
         bkey = (u_id, eff, fam, r_name)
+        if row["d_protocol"] == "outcome-v2":
+            if _in_range(_parse_ts(v2_accepted_at.get(disp_id)), since_dt, as_of_dt):
+                cb = comp_buckets.setdefault(bkey, {"n": 0, "s": 0, "violations": 0})
+                cb["n"] += 1
+                cb["s"] += 1
+            continue
         ledger_entries = ledger_by_dispatch.get(disp_id, [])
         contract_info = contract_by_dispatch.get(disp_id)
         cv_entries = [e for e in ledger_entries if e["failure_class"] == "CONTRACT_VIOLATION"]
@@ -1075,7 +1115,7 @@ def _aggregate_internal(
             cb["n"] += 1
             cb["s"] += 1
 
-    # --- 3. Delivery aggregation (every settled/receipted dispatch gets 1 vote, deduplicated by dispatch_id) ---
+    # --- 3. Delivery aggregation (one vote per eligible dispatch) ---
     deliv_seen: dict[str, sqlite3.Row] = {}
     for row in attr_rows:
         if row["dispatch_id"] not in deliv_seen:
@@ -1085,11 +1125,15 @@ def _aggregate_internal(
     deliv_raw_by_unit_effort: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
 
     for disp_id, row in deliv_seen.items():
+        is_v2 = row["d_protocol"] == "outcome-v2"
+        accepted_at = v2_accepted_at.get(disp_id)
+        if is_v2 and accepted_at is None:
+            continue
         has_receipt = row["r_outcome"] is not None
         if not has_receipt and row["d_status"] not in TERMINAL_DISPATCH_STATUSES:
             continue
 
-        ev_ts = _parse_ts(row["d_ended_at"] or row["r_created_at"] or row["d_created_at"])
+        ev_ts = _parse_ts(accepted_at or row["d_ended_at"] or row["r_created_at"] or row["d_created_at"])
         if not _in_range(ev_ts, since_dt, as_of_dt):
             continue
 
@@ -1138,11 +1182,12 @@ def _aggregate_internal(
             dbucket["truncated"] += 1
 
         start_ts = _parse_ts(row["d_started_at"] or row["w_started_at"] or row["d_created_at"])
-        end_ts = _parse_ts(row["d_ended_at"] or row["r_created_at"])
+        end_ts = _parse_ts(row["w_ended_at"] if is_v2 else row["d_ended_at"] or row["r_created_at"])
         duration = max(0.0, (end_ts - start_ts).total_seconds()) if (start_ts and end_ts) else None
 
         succeeded_on_time = False
-        if has_receipt and row["r_outcome"] == "succeeded" and "TRUNCATION" not in ledger_classes:
+        delivered = is_v2 or (has_receipt and row["r_outcome"] == "succeeded" and "TRUNCATION" not in ledger_classes)
+        if delivered:
             if duration is not None:
                 dbucket["durations"].append(duration)
             if eff_deadline is None or (duration is not None and duration <= eff_deadline):
@@ -1162,7 +1207,7 @@ def _aggregate_internal(
                 "mode": row["mode"],
                 "deadline_seconds": eff_deadline,
                 "succeeded": succeeded_on_time,
-                "duration": duration if (has_receipt and row["r_outcome"] == "succeeded" and "TRUNCATION" not in ledger_classes) else None,
+                "duration": duration if delivered else None,
             }
         )
 

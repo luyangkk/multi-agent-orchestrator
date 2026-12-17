@@ -25,9 +25,11 @@ from mao.db import (
 )
 from mao.effects import EffectService
 from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
+from mao.evidence import compute_stats
 from mao.models import SCHEMA_VERSION, utc_now_iso
 from mao.one import finish_dispatch
 from mao.outcome import canonical_task_spec, digest
+from mao.shadow import show_comparison
 
 
 class OutcomeV2Fixture(unittest.TestCase):
@@ -694,6 +696,40 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self._legacy_snapshot(), before)
         with MaoStore(self.root)._connect() as conn:
             self.assertTrue(_inspect_schema_gaps_conn(conn)["is_complete"])
+
+    def test_v11_routing_and_one_v1_finish_work_after_upgrade(self):
+        now = utc_now_iso()
+        result = self.root / "legacy-result.md"
+        result.write_text("Legacy local fixture\n")
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("UPDATE tasks SET task_dir = ?, result_file = ? WHERE task_id = 'a'",
+                         (str(self.root), str(result)))
+            conn.execute("UPDATE dispatches SET task_dir = ?, created_at = ?, ended_at = ? WHERE dispatch_id = 'd-a'",
+                         (str(self.root), now, now))
+            conn.execute("UPDATE receipts SET created_at = ? WHERE dispatch_id = 'd-a'", (now,))
+            conn.execute(
+                "INSERT INTO dispatch_evidence (dispatch_id, unit_id, task_family, role, dimension, created_at) "
+                "VALUES ('d-a','fixture','report','author','verifiable_research',?)", (now,),
+            )
+            conn.execute(
+                "INSERT INTO shadow_comparisons (comparison_id,task_id,dispatch_id,strategy_version,snapshot_sha256,"
+                "requirement_sha256,plan_status,recommended_roles_json,actual_roles_json,exact_match,unit_match,"
+                "disagreement_json,outcome,created_at) VALUES ('legacy','a','d-a','legacy',?,?,'planned',"
+                "'{}','{}',1,1,'{}','verified',?)", ("a" * 64, "b" * 64, now),
+            )
+
+        store = MaoStore(self.root)
+        self.assertEqual(MaoStore.inspect_upgrade_conflicts(self.root)["schema_version"], SCHEMA_VERSION)
+        self.assertEqual(store.get_dispatch("d-a").get("protocol", "one-v1"), "one-v1")
+        self.assertEqual(show_comparison(store, "legacy")["outcome"], "verified")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("MAO_")}
+        with patch.dict(os.environ, env, clear=True):
+            verification = finish_dispatch(self.root, "d-a", status="verified", notes="Inspected the legacy result")
+        self.assertEqual(verification["verification_status"], "verified")
+        quality = compute_stats(store, task_family="report")["quality"]
+        self.assertEqual([(entry["n"], entry["s"]) for entry in quality], [(1, 1)])
+        with store._connect() as conn:
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_m04_m05_upgraded_database_checks_v2_schema_completeness(self):
         store = MaoStore(self.root)

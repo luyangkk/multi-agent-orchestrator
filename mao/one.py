@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from mao._supervisor import is_pid_alive
-from mao.adapters import render_launch_spec
+from mao import outcome, task_profiles
+from mao.adapters import render_launch_spec, validate_launch_requirements
 from mao.contract_runner import _directory
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
-from mao.errors import ConflictError, NotFoundError, ValidationError
+from mao.errors import BlockedError, ConflictError, NotFoundError, ValidationError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_DISPATCH_STATUSES,
@@ -29,7 +30,7 @@ from mao.models import (
 )
 from mao.worker import WorkerManager, _inspect_worker_for_status
 
-CAPABILITIES = ("one-v1",)
+CAPABILITIES = ("one-v1", "one-v2")
 FINISH_STATUSES = ("verified", "internal-only")
 _FINISH_NOTES_PLACEHOLDER = "<describe your independent verification>"
 
@@ -87,7 +88,9 @@ def _receipt_path(task_dir: Path, dispatch_id: str) -> Path:
     return task_dir / f"{dispatch_id}.receipt.json"
 
 
-def _write_brief(brief: Path, text: str, result: Path, dispatch_id: str) -> None:
+def _write_brief(
+    brief: Path, text: str, result: Path, dispatch_id: str, spec: dict[str, Any] | None,
+) -> None:
     receipt = _receipt_path(brief.parent, dispatch_id)
     with brief.open("x", encoding="utf-8") as file:
         file.write(
@@ -98,6 +101,20 @@ def _write_brief(brief: Path, text: str, result: Path, dispatch_id: str) -> None
             "`files_changed` (list of paths), `remaining_work` (string), and the launch "
             "token supplied in the worker prompt or `MAO_LAUNCH_TOKEN`. Use the key `launch_token`.\n"
         )
+        if spec is not None:
+            item = spec["required_outcomes"][0]
+            example = outcome.canonical_json({
+                "dispatch_id": dispatch_id, "completion": "complete", "launch_token": "<matching launch token>",
+                "declaration": {"items": [{"id": item["id"], "ref": result.name}]},
+            })
+            file.write(
+                f"\n## Outcome declaration\n\nWrite a separate JSON file to "
+                f"`{outcome.declaration_path(brief.parent, dispatch_id)}` using this format for complete delivery. "
+                "Use the supplied launch token and report the actual completion and items.\n\n"
+                f"```json\n{example}\n```\n\nThe coordinator ingests, collects, reviews, and settles the outcome.\n"
+            )
+            if item["kind"] == "structured":
+                file.write("\nWrite the result as a JSON object or array.\n")
 
 
 def dispatch_one(
@@ -115,8 +132,22 @@ def dispatch_one(
     request_id: str | None,
     wait: bool,
     binary: str | None = None,
+    protocol: str = "one-v1",
+    profile: str | None = None,
 ) -> dict[str, Any]:
     slug = validate_safe_id(slug, "slug")
+    if protocol not in outcome.PROTOCOLS:
+        raise ValidationError(f"Unsupported dispatch protocol {protocol!r}")
+    if protocol == "outcome-v2":
+        _coordinator_only("Dispatch one requires a coordinator process for outcome-v2")
+        if demo:
+            raise ValidationError("The offline --demo uses one-v1; outcome-v2 requires an owned adapter")
+        profile = profile or "report"
+        template = task_profiles.render_profile(profile, "workspace")
+        if template["workspace"]["kind"] != "task_dir":
+            raise ValidationError("dispatch one requires a task_dir profile; use worker start for registered workspaces")
+    elif profile is not None:
+        raise ValidationError("--profile requires --protocol outcome-v2")
     for flag, value in (("--timeout", timeout), ("--stall-timeout", stall_timeout)):
         if not 0 < value <= 2**63 - 1:
             raise ValidationError(f"{flag} must be a positive integer within the supported range")
@@ -155,25 +186,34 @@ def dispatch_one(
         task_id = f"{run_id}-{slug}"
         task_dir = state_dir / "one" / f"{slug}-{suffix}"
         brief = task_dir / "TASK.md"
-        result_file = task_dir / "result.md"
+        spec = task_profiles.render_profile(profile, task_id) if profile is not None else None
+        structured = spec is not None and spec["required_outcomes"][0]["kind"] == "structured"
+        result_file = task_dir / ("result.json" if structured else "result.md")
 
         # Validate adapter options and permission defaults before creating any run or task.
-        render_launch_spec(
+        launch = render_launch_spec(
             **_launch_options(binary), dispatch_id=dispatch_id, task_id=task_id, run_id=run_id,
             task_dir=str(task_dir), workdir=str(task_dir), state_dir=str(state_dir),
-            brief_path=str(brief), result_file=str(result_file), validate_brief_exists=False,
+            brief_path=str(brief), result_file=str(result_file), validate_brief_exists=False, protocol=protocol,
         )
+        if spec is not None:
+            validate_launch_requirements(launch.descriptor, spec)
         ensure_private_dir(task_dir.parent, reject_symlink=True)
         task_dir.mkdir(mode=0o700)
-        _write_brief(brief, text, result_file, dispatch_id)
+        _write_brief(brief, text, result_file, dispatch_id, spec)
+        binding = {}
         with store._connect(write=True):
             store.create_run(name=f"Dispatch one: {slug}", run_id=run_id)
             store.create_task(
                 run_id, slug, str(brief), task_dir=str(task_dir), result_file=str(result_file),
             )
+            if spec is not None:
+                frozen = store.set_task_spec(task_id, spec)
+                store.register_workspace(task_id, "task_dir", str(task_dir))
+                binding = {"protocol": protocol, "spec_version": frozen["version"], "workspace_id": task_id}
         return {
             "dispatch_id": dispatch_id, "run_id": run_id, "task_id": task_id,
-            "task_dir": str(task_dir), "result_file": str(result_file), "binary": binary,
+            "task_dir": str(task_dir), "result_file": str(result_file), "binary": binary, "binding": binding,
         }
 
     # Commit the task and its reserved dispatch ID together before the supervisor can start.
@@ -185,6 +225,8 @@ def dispatch_one(
     }
     if binary is not None:
         request_payload["binary"] = binary
+    if protocol == "outcome-v2":
+        request_payload.update(protocol=protocol, profile=profile)
     prepared, _ = store.execute_idempotent(request_id, "dispatch.one", request_payload, _prepare)
     dispatch_id = prepared["dispatch_id"]
     try:
@@ -193,7 +235,7 @@ def dispatch_one(
         try:
             started = wm.start_worker(
                 **_launch_options(prepared["binary"]), task_id=prepared["task_id"],
-                dispatch_id=dispatch_id, stall_timeout_sec=stall_timeout,
+                dispatch_id=dispatch_id, stall_timeout_sec=stall_timeout, **prepared.get("binding", {}),
             )
         except ConflictError as exc:
             # A concurrent replay may have registered the same dispatch since our lookup.
@@ -203,8 +245,8 @@ def dispatch_one(
                 raise exc from None
         else:
             dispatch = started["dispatch"]
-    if dispatch["task_id"] != prepared["task_id"]:
-        raise ConflictError(f"Dispatch {dispatch_id!r} belongs to a different task")
+    if dispatch["task_id"] != prepared["task_id"] or dispatch.get("protocol", "one-v1") != protocol:
+        raise ConflictError(f"Dispatch {dispatch_id!r} belongs to a different task or protocol")
 
     waited = wm.wait_worker(dispatch_id) if wait and dispatch["worker"] else None
     if waited is not None:
@@ -223,7 +265,17 @@ def dispatch_one(
     source_cli = Path(__file__).resolve().parent.parent / "bin" / "mao"
     cli = str(source_cli) if source_cli.is_file() else "mao"
     prefix = [cli, "--state-dir", str(state_dir)]
-    if wait and status == "completed":
+    if protocol == "outcome-v2" and status == "completed":
+        next_command = shlex.join([*prefix, "outcome", "show", dispatch_id, "--json"])
+    elif (protocol == "outcome-v2" and waited and waited["process_exited"] and succeeded
+          and worker["exit_code"] == 0 and worker["termination_reason"] == "normal_exit"):
+        try:
+            store.get_outcome(dispatch_id)
+        except BlockedError:
+            next_command = shlex.join([*prefix, "outcome", "ingest", dispatch_id, "--json"])
+        else:
+            next_command = shlex.join([*prefix, "outcome", "observe", dispatch_id, "--json"])
+    elif wait and status == "completed":
         next_command = shlex.join([
             *prefix, "dispatch", "finish", dispatch_id, "--notes", _FINISH_NOTES_PLACEHOLDER, "--json",
         ])
@@ -239,6 +291,9 @@ def dispatch_one(
         "receipt_file": str(_receipt_path(Path(prepared["task_dir"]), dispatch_id)),
         "state_dir": str(state_dir), "next_command": next_command,
     }
+    if protocol == "outcome-v2":
+        result.update(prepared["binding"], profile=profile,
+                      outcome_file=str(outcome.declaration_path(prepared["task_dir"], dispatch_id)))
     if agent == "codex" and worker:
         spec = store.get_worker_launch_spec(worker["worker_id"])
         if spec is not None:

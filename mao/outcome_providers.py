@@ -122,12 +122,22 @@ CHECKS = _registry(
 )
 
 
-def describe() -> dict[str, list[dict[str, str]]]:
+def describe() -> dict[str, list[dict[str, Any]]]:
+    from mao.adapters import describe_adapter
+    from mao.effects import KINDS, READBACK_COLLECTOR
+    from mao.models import ADAPTER_NAMES
+
     registries = {"workspace": WORKSPACES, "collector": COLLECTORS, "check": CHECKS}
-    return {
+    descriptions = {
         category: [{"kind": entry.kind, "version": entry.version} for entry in registry.values()]
         for category, registry in registries.items()
     }
+    descriptions["effect_readback"] = [{"kind": READBACK_COLLECTOR, "version": "1", "entrypoint": "effect readback"}]
+    descriptions["launcher"] = [{"kind": name, **describe_adapter(name).to_dict()} for name in ADAPTER_NAMES]
+    descriptions["effect_executor"] = [
+        {"kind": kind, "configured_by": "caller" if kind == "broker" else "built-in fixture"} for kind in KINDS
+    ]
+    return descriptions
 
 
 def collector_for(item: dict[str, Any], claim: dict[str, Any] | None = None) -> Provider | None:

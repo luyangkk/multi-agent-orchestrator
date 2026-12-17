@@ -1,0 +1,47 @@
+{
+  "report": {
+    "workspace": {"kind": "task_dir", "access": "write"},
+    "required_outcomes": [{"id": "report", "kind": "file_set"}],
+    "checks": [{"id": "review", "kind": "reviewer", "required": true}]
+  },
+  "coding": {
+    "workspace": {"kind": "git_worktree", "access": "write"},
+    "required_outcomes": [{"id": "changes", "kind": "git_diff"}],
+    "checks": [{"id": "review", "kind": "reviewer", "required": true}],
+    "allow_no_op": true
+  },
+  "batch": {
+    "workspace": {"kind": "task_dir", "access": "write"},
+    "required_outcomes": [{"id": "manifest", "kind": "structured", "params": {"collector": "structured"}}],
+    "checks": [{"id": "review", "kind": "reviewer", "required": true}],
+    "partial_policy": "retry"
+  },
+  "review": {
+    "workspace": {"kind": "task_dir", "access": "write"},
+    "required_outcomes": [{"id": "assessment", "kind": "structured", "params": {"collector": "structured"}}],
+    "checks": [{"id": "review", "kind": "reviewer", "required": true}]
+  },
+  "ops": {
+    "workspace": {"kind": "task_dir", "access": "write"},
+    "required_outcomes": [{"id": "verification", "kind": "structured", "params": {"collector": "structured"}}],
+    "checks": [{"id": "review", "kind": "human", "required": true}],
+    "risk": "high"
+  },
+  "comms": {
+    "workspace": {"kind": "task_dir", "access": "write"},
+    "required_outcomes": [{"id": "draft", "kind": "file_set"}],
+    "checks": [{"id": "review", "kind": "human", "required": true}],
+    "risk": "medium"
+  },
+  "media": {
+    "workspace": {"kind": "task_dir", "access": "write"},
+    "required_outcomes": [{"id": "media", "kind": "file_set"}],
+    "checks": [{"id": "review", "kind": "reviewer", "required": true}]
+  },
+  "long-running": {
+    "workspace": {"kind": "task_dir", "access": "write"},
+    "required_outcomes": [{"id": "checkpoint", "kind": "structured", "params": {"collector": "structured"}}],
+    "checks": [{"id": "review", "kind": "reviewer", "required": true}],
+    "partial_policy": "retry"
+  }
+}

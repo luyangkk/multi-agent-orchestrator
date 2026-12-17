@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
-from mao import __version__, outcome, outcome_providers, registry
+from mao import __version__, outcome, outcome_providers, registry, task_profiles
 from mao.adapters import CODEX_SANDBOX_MODES
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
@@ -336,6 +336,12 @@ def _add_outcome_parsers(
         parser.add_argument("--version", type=int)
     json_input(spec_set)
 
+    profiles = commands(task_sub, "profile", "List or render portable TaskSpec templates.", "profile_action")
+    profiles.add_parser("list", parents=[common])
+    profile_render = profiles.add_parser("render", parents=[common])
+    profile_render.add_argument("profile")
+    profile_render.add_argument("--workspace-id", required=True)
+
     workspace = commands(sub, "workspace", "Register and claim workspaces.", "action")
     register = workspace.add_parser("register", parents=[common])
     register.add_argument("workspace_id")
@@ -361,6 +367,8 @@ def _add_outcome_parsers(
     declare.add_argument("--completion", choices=outcome.COMPLETIONS, required=True)
     declare.add_argument("--launch-token")
     json_input(declare)
+    ingest = outcomes.add_parser("ingest", parents=[common], help="Read a local worker's outcome declaration file.")
+    ingest.add_argument("dispatch_id")
     outcomes.add_parser("show", parents=[common]).add_argument("dispatch_id")
     observe = outcomes.add_parser("observe", parents=[common, idempotent])
     observe.add_argument("dispatch_id")
@@ -978,6 +986,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_one.add_argument("--model", help="Adapter model override.")
     p_disp_one.add_argument("--effort", help="Adapter reasoning effort override.")
     p_disp_one.add_argument("--binary", help="Executable name or path for an owned adapter.")
+    p_disp_one.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
+    p_disp_one.add_argument("--profile",
+                           help="TaskSpec profile for outcome-v2 (defaults to report).")
     p_disp_one.add_argument(
         "--cmd", action="extend", nargs="+", metavar="TOK",
         help="Caller-supplied local command and arguments for generic, with the caller's OS permissions. "
@@ -2163,6 +2174,8 @@ def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
             return store.declare_outcome(args.dispatch_id, args.completion, _read_outcome_json(args), launch_token=token)
         if action == "show":
             return store.get_outcome(args.dispatch_id)
+        if action == "ingest":
+            return store.ingest_outcome(args.dispatch_id)
         if action == "providers":
             return outcome_providers.describe()
         if action in ("merge-check", "integrate"):
@@ -3468,6 +3481,7 @@ def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
         model=args.model, effort=args.effort, command=args.cmd, binary=args.binary,
         timeout=args.timeout, stall_timeout=stall_timeout,
         request_id=args.request_id, wait=args.wait or args.demo,
+        protocol=args.protocol, profile=args.profile,
     )
     _print_output(
         result, as_json=as_json,
@@ -3524,6 +3538,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_probe_suite(args, as_json=as_json)
         if args.group == "dispatch" and args.action == "one":
             return _handle_dispatch_one(args, as_json=as_json)
+        if args.group == "task" and args.action == "profile":
+            if args.profile_action == "list":
+                result = {"profiles": task_profiles.list_profiles()}
+            else:
+                result = task_profiles.render_profile(args.profile, args.workspace_id)
+            print(json.dumps(result, sort_keys=True, indent=2))
+            return 0
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
         if args.group == "dispatch" and args.action == "finish":
             result = finish_dispatch(

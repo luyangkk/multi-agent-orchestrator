@@ -20,8 +20,8 @@ import threading
 from typing import Any, Callable, Iterator
 
 from mao import outcome as outcome_v2
-from mao import effects, outcome_git, outcome_providers
-from mao.outcome_files import CollectionError, relative_paths
+from mao import effects, outcome_git, outcome_providers, task_profiles
+from mao.outcome_files import CollectionError, read_structured, relative_paths
 from mao.adapters import (
     LaunchSpec, assert_distinct_launch_paths, describe_adapter, launch_paths, validate_launch_requirements,
 )
@@ -45,6 +45,7 @@ from mao.models import (
     FAILURE_CLASSES,
     GATE_CATEGORIES,
     GATE_STATUSES,
+    MAX_RECEIPT_FILE_BYTES,
     MESSAGE_KINDS,
     QUESTION_STATUSES,
     RECEIPT_OUTCOMES,
@@ -3792,7 +3793,9 @@ class MaoStore:
         reason = _require_non_empty_str(reason, "reason")
         with self._connect(write=True) as conn:
             if dispatch_id is not None:
-                self._get_dispatch_row(conn, dispatch_id)
+                dispatch = self._get_dispatch_row(conn, dispatch_id)
+                if dispatch["protocol"] == "outcome-v2":
+                    self._outcome_coordinator()
             return self._insert_failure_conn(conn, dispatch_id, failure_class, "manual", reason)
 
     def list_failures(
@@ -4831,7 +4834,8 @@ class MaoStore:
         if version is not None:
             _require_positive_int(version, "version")
         raw, sha = outcome_v2.canonical_task_spec(spec)
-        for item in json.loads(raw)["required_outcomes"]:
+        parsed = json.loads(raw)
+        for item in parsed["required_outcomes"]:
             outcome_providers.collector_for(item)
         with self._connect(write=True) as conn:
             self._get_task_row(conn, task_id)
@@ -4850,6 +4854,7 @@ class MaoStore:
                 if existing["spec_sha"] != sha:
                     raise ConflictError("TaskSpec version is immutable")
                 return self._task_spec_dict(existing)
+            task_profiles.validate_profile(parsed)
             conn.execute(
                 "INSERT INTO task_specs (task_id, version, spec_json, spec_sha, created_at) VALUES (?, ?, ?, ?, ?)",
                 (task_id, version, raw, sha, utc_now_iso()),
@@ -7367,6 +7372,35 @@ class MaoStore:
                 result["effect_disposition"] = self._effect_disposition(self._effect_results_conn(conn, dispatch))
             return result
 
+    def ingest_outcome(self, dispatch_id: str) -> dict[str, Any]:
+        """Ingest an authenticated worker declaration from its local workspace."""
+        self._outcome_coordinator()
+        with self._connect(write=True) as conn:
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            if workspace["host"] != "local":
+                raise ValidationError("Outcome file ingestion requires a local workspace")
+            worker = self._outcome_worker_row(conn, dispatch_id)
+            if worker is None:
+                raise ConflictError("Outcome ingestion requires a worker with confirmed exit")
+            self._require_outcome_worker_exit(worker)
+            self._assert_workspace_identity(workspace)
+            path = outcome_v2.declaration_path(workspace["root"], dispatch_id)
+            try:
+                payload = read_structured(
+                    workspace["root"], json.loads(workspace["identity_json"])["filesystem"],
+                    path.name, set(), {"max_bytes": MAX_RECEIPT_FILE_BYTES},
+                )
+            except CollectionError as exc:
+                raise ValidationError(f"Invalid outcome declaration file: {exc}") from exc
+            envelope = outcome_v2._object(
+                payload["value"], "outcome file", "dispatch_id launch_token completion declaration",
+            )
+            if envelope["dispatch_id"] != dispatch["dispatch_id"]:
+                raise ValidationError("Outcome file dispatch_id does not match the current dispatch")
+            return self.declare_outcome(
+                dispatch_id, envelope["completion"], envelope["declaration"], launch_token=envelope["launch_token"],
+            )
+
     @staticmethod
     def _collector_baseline_conn(conn: sqlite3.Connection, dispatch_id: str | None) -> dict[str, Any] | None:
         row = conn.execute(
@@ -7392,6 +7426,8 @@ class MaoStore:
             identifier = row["dispatch_id"]
             task_dir = Path(row["task_dir"])
             paths.add(str(task_dir / f"{identifier}.receipt.json"))
+            if row["workspace_id"] == workspace["id"]:
+                paths.add(str(outcome_v2.declaration_path(root, identifier)))
             if row["log_file"]:
                 paths.add(row["log_file"])
             manifest = self._stored_launch_spec(row)
