@@ -88,7 +88,7 @@ python -m pip install -e .
 mao --version
 ```
 
-**PyPI package:** install the published `mao-orchestrator` release (0.1.1) with an isolated tool installer:
+**PyPI package:** install the published `mao-orchestrator` release (0.2.0) with an isolated tool installer:
 
 ```bash
 uv tool install mao-orchestrator
@@ -96,16 +96,16 @@ uv tool install mao-orchestrator
 pipx install mao-orchestrator
 ```
 
-Either installer provides the `mao` console command. To pin this release, use `mao-orchestrator==0.1.1`.
+Either installer provides the `mao` console command. To pin this release, use `mao-orchestrator==0.2.0`.
 
 **Coordinator skill:** with Node.js >=22.20, install the skill pinned to the same release:
 
 ```bash
-npx skills add luyangkk/multi-agent-orchestrator@v0.1.1 --skill dispatch-local-agents
+npx skills add luyangkk/multi-agent-orchestrator@v0.2.0 --skill dispatch-local-agents
 # Add -g for a global install; omit it for a project-local install.
 ```
 
-`npx` installs only the skill, not the `mao` CLI. On first use, the agent checks `mao --version --json` for `one-v1`. If the CLI is missing, it must ask for explicit approval and then install the matching CLI version, for example `uv tool install mao-orchestrator==0.1.1`; it must never install silently. An existing CLI without `one-v1` should not be auto-upgraded; use a matching source entry point or a separately approved upgrade.
+`npx` installs only the skill, not the `mao` CLI. On first use, the agent checks `mao --version --json` for `one-v1`. If the CLI is missing, it must ask for explicit approval and then install the matching CLI version, for example `uv tool install mao-orchestrator==0.2.0`; it must never install silently. An existing CLI without `one-v1` should not be auto-upgraded; use a matching source entry point or a separately approved upgrade.
 
 ## Core Features
 
