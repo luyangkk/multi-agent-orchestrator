@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -12,6 +13,7 @@ from typing import Any
 from mao.contracts import _coordinator_only, _latest, _load_contract
 from mao.db import MaoStore
 from mao.errors import ConflictError, NotFoundError, ValidationError
+from mao.failures import classify_failure
 from mao.models import TERMINAL_DISPATCH_STATUSES, utc_now_iso
 from mao.registry import _read_site
 from mao.routing_data import (
@@ -47,6 +49,7 @@ _CONTRACT_PRIORITY = {
     "unverified": 2,
     "verified": 1,
 }
+_OPERATIONAL_FAILURE_CLASSES = ("INFRA", "QUOTA", "TRUNCATION")
 
 
 def _parse_ts(value: str | None) -> datetime | None:
@@ -824,39 +827,109 @@ def resolve_dispatch_quality_outcome(
     }
 
 
-def _outcome_v2_sample(
+@dataclass(frozen=True)
+class _OutcomeV2Evidence:
+    quality: str
+    compliant: bool | None
+    delivered: bool | None
+    truncated: bool
+
+
+def _outcome_v2_worker_failure(row: sqlite3.Row) -> str | None:
+    signal = classify_failure("", termination_reason=row["w_termination_reason"])
+    if signal:
+        return signal[0]
+    return "TRUNCATION" if row["w_status"] == "timed_out" else None
+
+
+def _outcome_v2_evidence(
     row: sqlite3.Row,
     ledger: list[dict[str, Any]],
     failed_reviews: list[sqlite3.Row],
+    since: datetime,
     as_of: datetime,
-) -> tuple[datetime, bool] | None:
+) -> _OutcomeV2Evidence | None:
     spec = json.loads(row["frozen_spec_json"]) if row["frozen_spec_json"] else None
     if not spec or row["task_family"] != spec["family"]:
         return None
     required = {check["id"] for check in spec["checks"] if check["required"]}
     if not required:
         return None
-    failures = [entry["created_at"] for entry in ledger]
-    # A failed required check counts against the attempt even after rework changes
-    # its subject. Settlement still requires passing reviews for the final subject.
-    failures.extend(review["created_at"] for review in failed_reviews if review["check_id"] in required)
-    settled_at = _parse_ts(row["settled_at"])
-    decision = row["settled_decision"] if settled_at is not None and settled_at <= as_of else None
-    if decision == "rejected":
-        failures.append(row["settled_at"])
 
-    if row["w_ended_at"] and (
-        row["w_termination_reason"] not in (None, "normal_exit")
-        or row["w_exit_code"] not in (None, 0)
-        or row["w_status"] in ("timed_out", "stopped", "abandoned")
+    failure_times: dict[str, datetime] = {}
+    for entry in ledger:
+        ts = _parse_ts(entry["created_at"])
+        if ts is not None and ts <= as_of:
+            fclass = entry["failure_class"]
+            failure_times[fclass] = max(ts, failure_times.get(fclass, ts))
+    operational = next((
+        fclass for fclass in _OPERATIONAL_FAILURE_CLASSES
+        if _in_range(failure_times.get(fclass), since, as_of)
+    ), None)
+    worker_end = _parse_ts(row["w_ended_at"])
+    worker_has_ended = worker_end is not None and worker_end <= as_of
+    worker_failure = _outcome_v2_worker_failure(row) if worker_has_ended else None
+    if operational is None and worker_failure and _in_range(worker_end, since, as_of):
+        operational = worker_failure
+
+    cancelled = worker_has_ended and (
+        row["w_status"] in ("stopped", "abandoned") or row["w_termination_reason"] in (
+            "stopped_by_coordinator", "stopped_by_signal", "dispatch_settled", "abandoned",
+        )
+    )
+    abnormal_exit = worker_has_ended and (
+        row["w_termination_reason"] not in (None, "normal_exit") or row["w_exit_code"] not in (None, 0)
+    )
+    settled_at = _parse_ts(row["settled_at"])
+    accepted = row["settled_decision"] == "accepted" and row["o_state"] == "sealed"
+    violation = _in_range(failure_times.get("CONTRACT_VIOLATION"), since, as_of)
+    accepted_in_window = accepted and _in_range(settled_at, since, as_of)
+
+    # Required review failures remain part of the attempt after the subject changes.
+    quality_failures = [
+        ts for review in failed_reviews if review["check_id"] in required
+        and (ts := _parse_ts(review["created_at"])) is not None and ts <= as_of
+    ]
+    if _in_range(failure_times.get("QUALITY"), since, as_of):
+        quality_failures.append(failure_times["QUALITY"])
+    # A generic rejection may close an operational or compliance failure. Use it
+    # as a quality finding only when no other cause for closing the attempt is known.
+    if row["settled_decision"] == "rejected" and settled_at is not None and settled_at <= as_of:
+        if not (abnormal_exit or cancelled or worker_failure or failure_times.keys() - {"QUALITY"}):
+            quality_failures.append(settled_at)
+    quality_failed_in_window = _in_range(max(quality_failures, default=None), since, as_of)
+
+    if violation:
+        quality = "contract_violation"
+    elif operational:
+        quality = operational.lower()
+    elif quality_failures:
+        quality = "refuted" if quality_failed_in_window else "outside_window"
+    elif accepted_in_window:
+        quality = "verified"
+    elif failure_times or (accepted and settled_at is not None and settled_at < since):
+        quality = "outside_window"
+    else:
+        quality = "unverified"
+
+    compliant = None
+    if violation:
+        compliant = False
+    elif accepted_in_window or quality_failed_in_window:
+        compliant = True
+
+    delivered = None
+    truncated = operational == "TRUNCATION"
+    if truncated:
+        delivered = False
+    elif accepted_in_window:
+        delivered = True
+    elif (
+        abnormal_exit and _in_range(worker_end, since, as_of)
+        and not (operational or cancelled or violation or quality_failed_in_window)
     ):
-        failures.append(row["w_ended_at"])
-    observed_failures = [ts for value in failures if (ts := _parse_ts(value)) is not None and ts <= as_of]
-    if observed_failures:
-        return max(observed_failures), False
-    if decision == "accepted" and row["o_state"] == "sealed":
-        return settled_at, True
-    return None
+        delivered = False
+    return _OutcomeV2Evidence(quality, compliant, delivered, truncated)
 
 
 def _aggregate_internal(
@@ -918,6 +991,8 @@ def _aggregate_internal(
             d.created_at AS d_created_at,
             d.started_at AS d_started_at,
             d.ended_at AS d_ended_at,
+            d.launch_spec_json,
+            d.launch_spec_hash,
             w.adapter AS w_adapter,
             w.host AS w_host,
             w.model AS w_model,
@@ -985,12 +1060,12 @@ def _aggregate_internal(
                 )
             probe_by_dispatch[did_key] = dict(prow)
 
-    v2_samples = {}
+    v2_evidence: dict[str, _OutcomeV2Evidence | None] = {}
     for row in attr_rows:
         dispatch_id = row["dispatch_id"]
-        if row["d_protocol"] == "outcome-v2" and dispatch_id not in v2_samples:
-            v2_samples[dispatch_id] = _outcome_v2_sample(
-                row, ledger_by_dispatch.get(dispatch_id, []), failed_reviews.get(dispatch_id, []), as_of_dt,
+        if row["d_protocol"] == "outcome-v2" and dispatch_id not in v2_evidence:
+            v2_evidence[dispatch_id] = _outcome_v2_evidence(
+                row, ledger_by_dispatch.get(dispatch_id, []), failed_reviews.get(dispatch_id, []), since_dt, as_of_dt,
             )
 
     # --- 1. Quality aggregation (first attempts only, independently verified/refuted) ---
@@ -1066,15 +1141,15 @@ def _aggregate_internal(
         bucket = _qbucket(qkey)
         disp_id = row["dispatch_id"]
         if row["d_protocol"] == "outcome-v2":
-            sample = v2_samples[disp_id]
+            evidence = v2_evidence[disp_id]
             if row["d_attempt"] != 1 or row["d_retry_of"] is not None:
                 bucket["excluded"]["retries"] += 1
-            elif sample is None:
-                bucket["excluded"]["unverified"] += 1
-            elif _in_range(sample[0], since_dt, as_of_dt):
-                _record_quality_sample(bucket, row, None, success=sample[1])
             else:
-                bucket["excluded"]["outside_window"] += 1
+                cat = evidence.quality if evidence else "unverified"
+                if cat in ("verified", "refuted"):
+                    _record_quality_sample(bucket, row, None, success=(cat == "verified"))
+                else:
+                    bucket["excluded"][cat] += 1
             continue
 
         resolved = resolve_dispatch_quality_outcome(
@@ -1117,15 +1192,12 @@ def _aggregate_internal(
     for (u_id, eff, fam, r_name, disp_id), row in comp_seen.items():
         bkey = (u_id, eff, fam, r_name)
         if row["d_protocol"] == "outcome-v2":
-            sample = v2_samples[disp_id]
-            if sample and _in_range(sample[0], since_dt, as_of_dt):
+            evidence = v2_evidence[disp_id]
+            if evidence is not None and evidence.compliant is not None:
                 cb = comp_buckets.setdefault(bkey, {"n": 0, "s": 0, "violations": 0})
                 cb["n"] += 1
-                cb["s"] += int(sample[1])
-                if any(e["failure_class"] == "CONTRACT_VIOLATION"
-                       and _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
-                       for e in ledger_by_dispatch.get(disp_id, [])):
-                    cb["violations"] += 1
+                cb["s"] += int(evidence.compliant)
+                cb["violations"] += int(not evidence.compliant)
             continue
         ledger_entries = ledger_by_dispatch.get(disp_id, [])
         contract_info = contract_by_dispatch.get(disp_id)
@@ -1176,17 +1248,31 @@ def _aggregate_internal(
         is_v2 = row["d_protocol"] == "outcome-v2"
         has_receipt = row["r_outcome"] is not None
         if is_v2:
-            sample = v2_samples[disp_id]
-            if sample is None:
+            evidence = v2_evidence[disp_id]
+            if evidence is None or evidence.delivered is None:
                 continue
-            ev_ts, v2_delivered = sample
+            receipt_at = _parse_ts(row["r_created_at"])
+            has_receipt = receipt_at is not None and receipt_at <= as_of_dt
+            delivered = evidence.delivered
+            truncated = evidence.truncated
+            started = row["w_termination_reason"] not in ("spawn_failed", "supervisor_crashed", "startup_timeout")
         else:
             if not has_receipt and row["d_status"] not in TERMINAL_DISPATCH_STATUSES:
                 continue
             ev_ts = _parse_ts(row["d_ended_at"] or row["r_created_at"] or row["d_created_at"])
-
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            continue
+            if not _in_range(ev_ts, since_dt, as_of_dt):
+                continue
+            ledger_classes = {e["failure_class"] for e in ledger_by_dispatch.get(disp_id, [])}
+            started = not (
+                row["w_termination_reason"] in ("spawn_failed", "supervisor_crashed")
+                or ("INFRA" in ledger_classes and not has_receipt)
+            )
+            truncated = (
+                "TRUNCATION" in ledger_classes
+                or row["w_status"] == "timed_out"
+                or row["d_status"] == "unverified"
+            )
+            delivered = has_receipt and row["r_outcome"] == "succeeded" and "TRUNCATION" not in ledger_classes
 
         u_id = row["unit_id"]
         unit_info = units_meta.get(u_id)
@@ -1214,21 +1300,8 @@ def _aggregate_internal(
             },
         )
         dbucket["n"] += 1
-
-        ledger_entries = ledger_by_dispatch.get(disp_id, [])
-        ledger_classes = {e["failure_class"] for e in ledger_entries}
-        started = not (
-            row["w_termination_reason"] in ("spawn_failed", "supervisor_crashed")
-            or ("INFRA" in ledger_classes and not has_receipt)
-        )
         if started:
             dbucket["started"] += 1
-
-        truncated = (
-            "TRUNCATION" in ledger_classes
-            or row["w_status"] == "timed_out"
-            or (not is_v2 and row["d_status"] == "unverified")
-        )
         if truncated:
             dbucket["truncated"] += 1
 
@@ -1237,9 +1310,6 @@ def _aggregate_internal(
         duration = max(0.0, (end_ts - start_ts).total_seconds()) if (start_ts and end_ts) else None
 
         succeeded_on_time = False
-        delivered = v2_delivered if is_v2 else (
-            has_receipt and row["r_outcome"] == "succeeded" and "TRUNCATION" not in ledger_classes
-        )
         if delivered:
             if duration is not None:
                 dbucket["durations"].append(duration)
@@ -1248,9 +1318,9 @@ def _aggregate_internal(
                 succeeded_on_time = True
             else:
                 dbucket["late"] += 1
-        elif not has_receipt:
+        elif not has_receipt and (not is_v2 or not MaoStore._outcome_receipt_optional(row)):
             dbucket["missing_receipt"] += 1
-        elif row["r_outcome"] == "failed":
+        elif has_receipt and row["r_outcome"] == "failed":
             dbucket["failed_receipt"] += 1
 
         deliv_raw_by_unit_effort[(u_id, row["effort"])].append(
@@ -1268,21 +1338,26 @@ def _aggregate_internal(
     dispatch_to_unit: dict[str, str] = {}
     for row in conn.execute("SELECT dispatch_id, unit_id FROM dispatch_evidence ORDER BY attribution_id ASC"):
         dispatch_to_unit.setdefault(row["dispatch_id"], row["unit_id"])
-    worker_host_adapter = {
-        row["dispatch_id"]: (row["host"], row["adapter"])
-        for row in conn.execute("SELECT dispatch_id, host, adapter FROM workers")
-    }
+    worker_host_adapter: dict[str, tuple[str, str]] = {}
+    inferred_failures: dict[str, str] = {}
+    for worker in conn.execute(
+        "SELECT w.dispatch_id, w.host, w.adapter, w.status AS w_status, "
+        "w.termination_reason AS w_termination_reason, w.ended_at, d.protocol "
+        "FROM workers w JOIN dispatches d USING (dispatch_id)"
+    ):
+        disp_id = worker["dispatch_id"]
+        worker_host_adapter[disp_id] = (worker["host"], worker["adapter"])
+        if worker["protocol"] == "outcome-v2" and _in_range(_parse_ts(worker["ended_at"]), since_dt, as_of_dt):
+            failure = _outcome_v2_worker_failure(worker)
+            if failure:
+                inferred_failures[disp_id] = failure
 
     pool_quota: dict[str, int] = defaultdict(int)
     pool_truncation: dict[str, int] = defaultdict(int)
     node_infra: dict[str, int] = defaultdict(int)
     unattributed_signals: dict[str, int] = defaultdict(int)
 
-    for lrow in conn.execute("SELECT * FROM failure_ledger ORDER BY entry_id ASC"):
-        if not _in_range(_parse_ts(lrow["created_at"]), since_dt, as_of_dt):
-            continue
-        fclass = lrow["failure_class"]
-        disp_id = lrow["dispatch_id"]
+    def _count_resource_signal(disp_id: str | None, fclass: str) -> None:
         u_id = dispatch_to_unit.get(disp_id) if disp_id else None
         unit_info = units_meta.get(u_id) if u_id else None
 
@@ -1306,6 +1381,18 @@ def _aggregate_internal(
                 unattributed_signals["INFRA"] += 1
         elif disp_id is None:
             unattributed_signals[fclass] += 1
+
+    for lrow in conn.execute("SELECT * FROM failure_ledger ORDER BY entry_id ASC"):
+        if not _in_range(_parse_ts(lrow["created_at"]), since_dt, as_of_dt):
+            continue
+        disp_id = lrow["dispatch_id"]
+        fclass = lrow["failure_class"]
+        if disp_id is not None and fclass in _OPERATIONAL_FAILURE_CLASSES:
+            inferred_failures.pop(disp_id, None)
+        _count_resource_signal(disp_id, fclass)
+    # Worker exits can predate operational ledger recording or have no entry at all.
+    for disp_id, fclass in inferred_failures.items():
+        _count_resource_signal(disp_id, fclass)
 
     resource_list: list[dict[str, Any]] = []
     for prow in conn.execute(MaoStore._POOL_QUERY + " ORDER BY p.pool_id ASC"):

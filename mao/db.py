@@ -7767,8 +7767,9 @@ class MaoStore:
         )
         return {row["item_id"]: row for row in rows}
 
-    def _outcome_receipt_optional(self, dispatch: sqlite3.Row) -> bool:
-        launch = self._stored_launch_spec(dispatch)
+    @classmethod
+    def _outcome_receipt_optional(cls, dispatch: sqlite3.Row) -> bool:
+        launch = cls._stored_launch_spec(dispatch)
         return bool(launch and launch["adapter"] == "codex" and launch["descriptor"]["sandbox"] == "read-only")
 
     def _outcome_evidence_conn(

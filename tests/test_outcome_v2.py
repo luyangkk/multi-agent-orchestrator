@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
 from io import StringIO
 import json
 import os
@@ -238,6 +239,59 @@ class OutcomeV2Tests(OutcomeV2Fixture):
                 self.assertFalse(reconcile_stranded_worker(self.store, key)["reconciled"])
                 self.assertEqual(self.snapshot(), snapshot)
 
+    def assert_startup_failure_reconciles_once(self, key, reason, question):
+        worker = self.store.get_worker(key)
+        self.assertEqual((worker["status"], worker["termination_reason"]), ("exited", reason))
+        self.assertIsNone(self.store.get_dispatch(key)["ended_at"])
+        self.assertEqual(self.store.get_question(question["question_id"])["status"], "pending")
+        manager = WorkerManager(self.store)
+        refreshed = manager.refresh_active_workers(self.run_id)
+        self.assertIn(key, [result["worker"]["dispatch_id"] for result in refreshed])
+        dispatch = self.store.get_dispatch(key)
+        self.assertEqual(dispatch["status"], "unverified")
+        self.assertIsNotNone(dispatch["ended_at"])
+        self.assertEqual(dispatch["ended_at"], worker["ended_at"])
+        closed = self.store.get_question(question["question_id"])
+        self.assertEqual((closed["status"], closed["closed_at"]), ("closed", dispatch["ended_at"]))
+        self.assertEqual(self.store.get_task(self.c)["status"], "pending")
+        with patch.object(self.store, "_connect", wraps=self.store._connect) as connect:
+            self.assertEqual(manager.refresh_active_workers(self.run_id), [])
+            self.assertFalse(reconcile_stranded_worker(self.store, key)["reconciled"])
+            self.assertFalse(any(call.kwargs.get("write") for call in connect.call_args_list))
+
+    def test_spawn_failure_reconciles_via_worker_refresh_once(self):
+        self.store.set_task_spec(self.b, self.spec())
+        self.store.register_workspace("workspace", "task_dir", str(self.root / self.b))
+        questions = []
+
+        def ask_before_launch(_worker, dispatch, _launch):
+            questions.append(self.store.ask_question(
+                self.run_id, "Proceed?", dispatch_id=dispatch["dispatch_id"],
+            )["question"])
+
+        with patch("mao.worker.subprocess.Popen", side_effect=OSError("fixture spawn failure")) as popen:
+            with self.assertRaisesRegex(OSError, "fixture spawn failure"):
+                WorkerManager(self.store).start_worker(
+                    self.b, adapter="codex", binary="/bin/true", protocol="outcome-v2",
+                    workspace_id="workspace", dispatch_id="spawn-failure",
+                    on_worker_registered=ask_before_launch,
+                )
+        popen.assert_called_once()
+        question, = questions
+        self.assert_startup_failure_reconciles_once("spawn-failure", "spawn_failed", question)
+
+    def test_other_startup_failures_reconcile_once(self):
+        for reason in ("supervisor_crashed", "startup_timeout"):
+            with self.subTest(reason=reason):
+                dispatch = self.attempt(task_id=self.task(reason), work_id=reason)
+                self.start(dispatch)
+                key = dispatch["dispatch_id"]
+                question = self.store.ask_question(self.run_id, "Proceed?", dispatch_id=key)["question"]
+                self.store.settle_worker_and_dispatch(
+                    key, "exited", dispatch_status="failed", termination_reason=reason,
+                )
+                self.assert_startup_failure_reconciles_once(key, reason, question)
+
     def test_reconcile_outcome_receipt_uses_frozen_launch_path(self):
         dispatch = self.attempt()
         key = dispatch["dispatch_id"]
@@ -308,7 +362,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.review(dispatch)
         self.assertEqual(self.finish(dispatch)["decision"], "accepted")
 
-    def test_outcome_v2_evidence_counts_independent_failures_in_all_denominators(self):
+    def test_outcome_v2_evidence_counts_independent_failures_in_their_dimensions(self):
         from mao.registry import import_site
         from mao.selector import beta_lower
         from tests.test_selector import BUILD, pair
@@ -341,12 +395,169 @@ class OutcomeV2Tests(OutcomeV2Fixture):
                         exit_confirmed_at=utc_now_iso(),
                     )
         stats = compute_stats(self.store, task_family="research")
-        for dimension in ("quality", "compliance", "delivery"):
+        for dimension, expected in {"quality": (3, 1), "compliance": (4, 3), "delivery": (2, 1)}.items():
             with self.subTest(dimension=dimension):
-                self.assertEqual(sum(row["n"] for row in stats[dimension]), 6)
-                self.assertEqual(sum(row["s"] for row in stats[dimension]), 1)
-        self.assertLess(stats["quality"][0]["L"], beta_lower(6, 6))
+                result = stats[dimension]
+                self.assertEqual((sum(row["n"] for row in result), sum(row["s"] for row in result)), expected)
+        self.assertEqual(stats["quality"][0]["L"], beta_lower(3, 1))
         self.assertEqual(stats["compliance"][0]["violations"], 1)
+        self.assertEqual(stats["compliance"][0]["compliance_rate"], 0.75)
+
+    def test_outcome_v2_evidence_separates_each_failure_class(self):
+        from mao.registry import import_site
+        from tests.test_selector import BUILD, pair
+
+        import_site(self.store, pair()["site"])
+        accepted = self.attempt()
+        record_evidence(self.store, dispatch_id=accepted["dispatch_id"], unit_id="a", task_family="research",
+                        role="author", dimension=BUILD)
+        self.settled_evidence(accepted)
+        self.finish(accepted)
+
+        def counts(stats, dimension):
+            return tuple(sum(row[key] for row in stats[dimension]) for key in ("n", "s"))
+
+        cases = (
+            ("INFRA", (0, 0), (0, 0), (0, 0)),
+            ("QUOTA", (0, 0), (0, 0), (0, 0)),
+            ("TRUNCATION", (0, 0), (0, 0), (1, 0)),
+            ("CONTRACT_VIOLATION", (0, 0), (1, 0), (0, 0)),
+            ("QUALITY", (1, 0), (1, 1), (0, 0)),
+        )
+        before = compute_stats(self.store, task_family="research")
+        for failure, quality, compliance, delivery in cases:
+            with self.subTest(failure=failure):
+                name = failure.lower().replace("_", "-")
+                dispatch = self.attempt(task_id=self.task(name), work_id=name)
+                key = dispatch["dispatch_id"]
+                self.start(dispatch)
+                record_evidence(self.store, dispatch_id=key, unit_id="a", task_family="research",
+                                role="author", dimension=BUILD)
+                self.exit(dispatch, code=1)
+                self.store.record_failure(failure, "independent fixture evidence", dispatch_id=key)
+                after = compute_stats(self.store, task_family="research")
+                for dimension, delta in (("quality", quality), ("compliance", compliance), ("delivery", delivery)):
+                    self.assertEqual(counts(after, dimension), tuple(
+                        total + change for total, change in zip(counts(before, dimension), delta)
+                    ), dimension)
+                prev_q, = before["quality"]
+                q, = after["quality"]
+                if failure != "QUALITY":
+                    self.assertEqual(q["L"], prev_q["L"])
+                    self.assertEqual(q["excluded"][failure.lower()], prev_q["excluded"][failure.lower()] + 1)
+                self.assertEqual(after["compliance"][0]["violations"] - before["compliance"][0]["violations"],
+                                 int(failure == "CONTRACT_VIOLATION"))
+                for section, metric, owner, fclass in (
+                    ("node_health", "infra_failures", "node_id", "INFRA"),
+                    ("resource", "quota_failures", "pool_id", "QUOTA"),
+                    ("resource", "truncation_failures", "pool_id", "TRUNCATION"),
+                ):
+                    old = next(row[metric] for row in before[section] if row[owner] == "a")
+                    new = next(row[metric] for row in after[section] if row[owner] == "a")
+                    self.assertEqual(new - old, int(failure == fclass), metric)
+            before = after
+
+    def test_outcome_v2_evidence_separates_terminal_worker_signals(self):
+        from mao.registry import import_site
+        from tests.test_selector import BUILD, pair
+
+        import_site(self.store, pair()["site"])
+        cases = (
+            ("spawn_failed", "exited", "infra"),
+            ("supervisor_crashed", "exited", "infra"),
+            ("startup_timeout", "exited", "truncation"),
+            ("timeout", "timed_out", "truncation"),
+            ("stopped_by_coordinator", "stopped", "unverified"),
+        )
+        for reason, status, excluded in cases:
+            with self.subTest(reason=reason):
+                name = reason.replace("_", "-")
+                dispatch = self.attempt(task_id=self.task(name), work_id=name)
+                key = dispatch["dispatch_id"]
+                self.start(dispatch)
+                record_evidence(self.store, dispatch_id=key, unit_id="a", task_family="research",
+                                role="author", dimension=BUILD, mode=name)
+                self.store.claim_worker_terminal(key, status, termination_reason=reason)
+                if reason == "supervisor_crashed":
+                    self.store.record_failure("INFRA", "already classified", dispatch_id=key)
+                self.store.reject_dispatch(key, reason="close terminated attempt")
+                stats = compute_stats(self.store, task_family="research", mode=name)
+                q, = stats["quality"]
+                self.assertEqual((q["n"], q["s"], q["excluded"][excluded]), (0, 0, 1))
+                self.assertEqual(stats["compliance"], [])
+                if excluded == "truncation":
+                    delivery, = stats["delivery"]
+                    self.assertEqual((delivery["n"], delivery["s"], delivery["diagnostics"]["truncated_count"]),
+                                     (1, 0, 1))
+                    self.assertEqual(delivery["diagnostics"]["startup_rate"], float(reason == "timeout"))
+                else:
+                    self.assertEqual(stats["delivery"], [])
+
+        stats = compute_stats(self.store, task_family="research")
+        node = next(row for row in stats["node_health"] if row["node_id"] == "a")
+        pool = next(row for row in stats["resource"] if row["pool_id"] == "a")
+        self.assertEqual((node["infra_failures"], pool["truncation_failures"], pool["quota_failures"]), (2, 2, 0))
+
+    def test_outcome_v2_evidence_read_only_codex_timeout_has_no_missing_receipt(self):
+        from mao.registry import import_site
+        from tests.test_selector import BUILD, pair
+
+        import_site(self.store, pair()["site"])
+        dispatch = self.attempt(self.spec(workspace={"kind": "task_dir", "ref": "workspace", "access": "read"}))
+        key = dispatch["dispatch_id"]
+        launch = render_launch_spec(
+            adapter="codex", protocol="outcome-v2", dispatch_id=key, task_id=self.b, run_id=self.run_id,
+            brief_path=dispatch["brief_path"], task_dir=dispatch["task_dir"], workdir=dispatch["task_dir"],
+            state_dir=str(self.store.state_dir), launch_token=dispatch["launch_token"], sandbox="read-only",
+            outcome_binding_hash=dispatch["launch_spec_hash"], stall_timeout_sec=300,
+        )
+        self.store.register_worker(
+            key, adapter="codex", workdir=launch.workdir, log_file=launch.log_file, status="running",
+            command=launch.exec_command, launch_spec=launch, stall_timeout_sec=launch.stall_timeout_sec,
+        )
+        record_evidence(self.store, dispatch_id=key, unit_id="a", task_family="research",
+                        role="author", dimension=BUILD)
+        self.store.claim_worker_terminal(key, "timed_out", termination_reason="timeout")
+        # The worker reason and explicit ledger refer to the same timeout.
+        self.store.record_failure("TRUNCATION", "timeout", dispatch_id=key)
+        stats = compute_stats(self.store, task_family="research")
+        delivery, = stats["delivery"]
+        self.assertEqual(delivery["diagnostics"]["missing_receipt_count"], 0)
+        self.assertEqual(delivery["diagnostics"]["truncated_count"], 1)
+        self.assertEqual(next(row for row in stats["resource"] if row["pool_id"] == "a")["truncation_failures"], 1)
+
+    def test_outcome_v2_evidence_uses_the_window_for_each_dimension(self):
+        from mao.registry import import_site
+        from tests.test_selector import BUILD, pair
+
+        import_site(self.store, pair()["site"])
+        dispatch = self.attempt()
+        key = dispatch["dispatch_id"]
+        record_evidence(self.store, dispatch_id=key, unit_id="a", task_family="research",
+                        role="author", dimension=BUILD)
+        self.settled_evidence(dispatch)
+        self.finish(dispatch)
+        self.store.record_failure("QUOTA", "prior quota", dispatch_id=key)
+        self.store.record_failure("CONTRACT_VIOLATION", "later violation", dispatch_id=key)
+        as_of = datetime.fromisoformat(utc_now_iso().replace("Z", "+00:00"))
+        future = as_of + timedelta(days=1)
+        with self.store._connect(write=True) as conn:
+            conn.execute("UPDATE failure_ledger SET created_at = ? WHERE failure_class = 'QUOTA' AND dispatch_id = ?",
+                         ((as_of - timedelta(days=61)).isoformat(), key))
+            conn.execute("UPDATE failure_ledger SET created_at = ? "
+                         "WHERE failure_class = 'CONTRACT_VIOLATION' AND dispatch_id = ?", (future.isoformat(), key))
+
+        stats = compute_stats(self.store, task_family="research", as_of=as_of.isoformat())
+        for dimension in ("quality", "compliance", "delivery"):
+            sample, = stats[dimension]
+            self.assertEqual((sample["n"], sample["s"]), (1, 1), dimension)
+        later = compute_stats(self.store, task_family="research", as_of=future.isoformat())
+        q, = later["quality"]
+        self.assertEqual((q["n"], q["s"], q["excluded"]["contract_violation"]), (0, 0, 1))
+        compliance, = later["compliance"]
+        self.assertEqual((compliance["n"], compliance["s"], compliance["violations"]), (1, 0, 1))
+        delivery, = later["delivery"]
+        self.assertEqual((delivery["n"], delivery["s"]), (1, 1))
 
     def test_outcome_v2_evidence_excludes_attempts_without_required_checks(self):
         from mao.registry import import_site
@@ -393,11 +604,17 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.settled_evidence(dispatch)
         failure = self.review(dispatch, verdict="fail")
 
-        def assert_failed_sample(*, as_of=None):
+        def assert_failed_sample(*, as_of=None, accepted=False):
             stats = compute_stats(self.store, task_family="research", as_of=as_of)
-            for dimension in ("quality", "compliance", "delivery"):
-                self.assertEqual(sum(row["n"] for row in stats[dimension]), 1, dimension)
-                self.assertEqual(sum(row["s"] for row in stats[dimension]), 0, dimension)
+            q, = stats["quality"]
+            self.assertEqual((q["n"], q["s"]), (1, 0))
+            compliance, = stats["compliance"]
+            self.assertEqual((compliance["n"], compliance["s"], compliance["violations"]), (1, 1, 0))
+            if accepted:
+                delivery, = stats["delivery"]
+                self.assertEqual((delivery["n"], delivery["s"]), (1, 1))
+            else:
+                self.assertEqual(stats["delivery"], [])
 
         assert_failed_sample(as_of=failure["created_at"])
         self.observe(dispatch, {"value": 43})
@@ -409,7 +626,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.review(dispatch)
         self.assertEqual(self.finish(dispatch)["decision"], "accepted")
         with self.subTest(phase="accepted"):
-            assert_failed_sample()
+            assert_failed_sample(accepted=True)
 
     def test_f01_g01_generic_families_round_trip_and_finish(self):
         for family, kind in (

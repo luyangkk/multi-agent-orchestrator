@@ -724,7 +724,8 @@ def reconcile_stranded_worker(
         term_reason = worker.get("termination_reason")
         is_outcome_v2 = disp.get("protocol") == "outcome-v2"
 
-        if is_outcome_v2 and status != "exited":
+        startup_failed = term_reason in ("spawn_failed", "supervisor_crashed", "startup_timeout")
+        if is_outcome_v2 and (status != "exited" or startup_failed):
             store.mark_outcome_worker_ended(dispatch_id, now)
             return {"reconciled": True, "worker": worker, "dispatch": store.get_dispatch(dispatch_id)}
 
@@ -862,7 +863,7 @@ def reconcile_stranded_worker(
                         "circuit_broken": disp_after["status"] == "circuit_broken",
                     },
                 )
-        elif term_reason in ("spawn_failed", "supervisor_crashed", "startup_timeout"):
+        elif startup_failed:
             reason_meta = {
                 "spawn_failed": ("Worker failed to spawn", "Worker failed to start"),
                 "supervisor_crashed": (
