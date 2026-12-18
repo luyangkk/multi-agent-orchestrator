@@ -33,9 +33,12 @@ def limits(params: dict[str, Any]) -> dict[str, int]:
 
 
 def relative_paths(root: str, paths: set[str]) -> set[str]:
+    root = os.path.realpath(root)
     relative = set()
     for path in paths:
-        rel = os.path.relpath(path, root)
+        parent, filename = os.path.split(os.path.abspath(path))
+        # Protocol files must be opened without following a symlink at the leaf.
+        rel = os.path.relpath(os.path.join(os.path.realpath(parent), filename), root)
         if rel != "." and rel != ".." and not rel.startswith("../"):
             relative.add(rel)
     return relative

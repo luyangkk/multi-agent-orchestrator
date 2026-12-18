@@ -17,8 +17,8 @@ from urllib.parse import parse_qs, urlsplit
 from mao import effect_fixture, outcome
 from mao.db import MaoStore, _EFFECT_EVENTS_TABLE_SQL
 from mao.effect_providers import CommandExecutor, MockExecutor
-from mao.effects import EffectBroker, EffectReadback, EffectService
-from mao.errors import BlockedError, ConflictError, ValidationError
+from mao.effects import EffectBroker, EffectReadback, EffectService, audit_digest
+from mao.errors import BlockedError, ConflictError, SafetyError, ValidationError
 from tests.test_outcome_v2 import OutcomeV2Fixture
 
 
@@ -34,6 +34,62 @@ class EffectTests(OutcomeV2Fixture):
 
     def approve(self, intent, **kwargs):
         return self.store.resolve_gate(intent["intent"]["gate_id"], "approve", **kwargs)
+
+    def test_active_worker_can_plan_an_effect_with_an_independent_gate(self):
+        dispatch = self.dispatch(self.effect())
+        key = dispatch["dispatch_id"]
+        self.start(dispatch)
+        with self.assertRaises(ConflictError):
+            self.store.create_gate(self.b, "Change project direction?")
+        flags = (key, "--effect", "write", "--idempotency-key", "effect:1")
+        with patch.dict(os.environ, {"MAO_DISPATCH_ID": key, "MAO_LAUNCH_TOKEN": "wrong"}):
+            self.cli("effect", "intent", *flags, code=2)
+        service = EffectService(self.store)
+        with patch.dict(os.environ, {"MAO_DISPATCH_ID": key, "MAO_LAUNCH_TOKEN": dispatch["launch_token"]}):
+            intent = self.cli("effect", "intent", *flags)
+            with self.assertRaises(SafetyError):
+                self.approve(intent)
+            with self.assertRaises(SafetyError):
+                service.execute(key, "write", "effect:1")
+        self.assertEqual(self.store.get_worker(key)["status"], "running")
+        with self.assertRaisesRegex(BlockedError, "approval gate"):
+            service.execute(key, "write", "effect:1")
+        self.approve(intent)
+        service.execute(key, "write", "effect:1")
+        self.assertEqual(service.readback(key, "write", "effect:1", reconcile=True)["state"], "confirmed")
+
+        other = self.attempt(self.spec(ref="other", effects=[self.effect()]), task_id=self.task("other"), work_id="other")
+        self.plan(other, key="other:1")
+        self.assertEqual(self.start(other)["status"], "running")
+
+    def test_confirmed_compensation_allows_a_new_attempt_to_finish(self):
+        forward = self.effect()
+        undo = self.effect("undo", compensates="write")
+        first = self.dispatch(forward, undo)
+        key = first["dispatch_id"]
+        service = EffectService(self.store)
+        self.approve(self.plan(first))
+        service.execute(key, "write", "effect:1")
+        service.readback(key, "write", "effect:1", reconcile=True)
+        self.approve(self.plan(first, "undo", "undo:1", compensates="write"))
+        service.execute(key, "undo", "undo:1")
+        service.readback(key, "undo", "undo:1", reconcile=True)
+        self.settled_evidence(first)
+        self.assert_blocked(BlockedError, lambda: self.finish(first), message="compensation")
+        rejected = self.store.reject_dispatch(key, reason="compensated")
+        self.assertEqual(rejected["effect_disposition"]["applied"], ["undo", "write"])
+        prior_effects = self.store.list_effects(key)
+        self.store.release_workspace("workspace", key, first["generation"])
+
+        retry = self.dispatch(forward, undo)
+        self.approve(self.plan(retry, key="effect:2"))
+        second = retry["dispatch_id"]
+        service.execute(second, "write", "effect:2")
+        service.readback(second, "write", "effect:2", reconcile=True)
+        self.settled_evidence(retry)
+        self.assertEqual(self.finish(retry)["decision"], "accepted")
+        self.assertEqual(self.store.list_effects(key), prior_effects)
+        self.assertEqual(self.store.get_outcome(key)["effect_disposition"]["applied"], ["undo", "write"])
 
     def test_cli_readback_and_reconcile_are_separate_and_replay_is_single_call(self):
         definition = self.effect(args={"count": 1})
@@ -180,6 +236,17 @@ class EffectTests(OutcomeV2Fixture):
         self.assertEqual(self.store.get_outcome(identifier)["effect_disposition"]["unknown"], ["$unmediated:write"])
         self.review(dispatch)
         self.assert_blocked(BlockedError, lambda: self.finish(dispatch), message="independent reconciliation")
+        self.store.reject_dispatch(identifier, reason="direct write requires external investigation")
+        claim = self.store.release_workspace("workspace", identifier, dispatch["generation"])
+        self.assertEqual(claim["state"], "released")
+        with self.assertRaisesRegex(BlockedError, "unknown disposition"):
+            self.dispatch(self.effect(risk="high"), risk="high")
+
+    def test_audit_digest_accepts_opaque_base64_and_path_ids(self):
+        for identifier in ("+az/78==", "provider/record=="):
+            self.assertEqual(audit_digest(identifier), outcome.digest(identifier))
+        with self.assertRaises(ValidationError):
+            audit_digest("line\nbreak")
 
     def test_parallel_call_and_lost_database_ack(self):
         dispatch = self.dispatch(self.effect())

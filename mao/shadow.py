@@ -215,7 +215,7 @@ def _validate_v2_outcome(conn: sqlite3.Connection, dispatch_id: str, outcome: st
     settlement = conn.execute(
         "SELECT decision FROM outcome_settlements WHERE dispatch_id = ?", (dispatch_id,),
     ).fetchone()
-    labels = {"accepted": "verified", "rejected": "unverified"}
+    labels = {"accepted": "verified", "rejected": "refuted"}
     if settlement is None or labels[settlement["decision"]] != outcome:
         raise ConflictError("Shadow outcome must match the recorded outcome-v2 settlement")
 
@@ -361,10 +361,6 @@ def record_outcome(
         ).fetchone()
         if row is None:
             raise NotFoundError(f"Shadow comparison not found: {comparison_id}")
-        if row["dispatch_id"] is not None:
-            dispatch = store._get_dispatch_row(conn, row["dispatch_id"])
-            if dispatch["protocol"] == "outcome-v2":
-                _validate_v2_outcome(conn, row["dispatch_id"], outcome)
         if row["outcome"] is not None:
             if row["outcome"] == outcome and row["outcome_notes"] == notes:
                 return dict(_deserialize_comparison(row), replayed=True)
@@ -372,6 +368,10 @@ def record_outcome(
                 f"Outcome already recorded for shadow comparison {comparison_id!r}",
                 details={"comparison_id": comparison_id, "outcome": row["outcome"]},
             )
+        if row["dispatch_id"] is not None:
+            dispatch = store._get_dispatch_row(conn, row["dispatch_id"])
+            if dispatch["protocol"] == "outcome-v2":
+                _validate_v2_outcome(conn, row["dispatch_id"], outcome)
         now = utc_now_iso()
         conn.execute(
             "UPDATE shadow_comparisons SET outcome = ?, outcome_notes = ?, outcome_at = ? "

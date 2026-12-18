@@ -290,6 +290,17 @@ def mark_task_failed_if_current(
     )
 
 
+def local_worker_receipt_file(store: MaoStore, worker: dict[str, Any], dispatch: dict[str, Any]) -> str | None:
+    if worker["host"] != "local":
+        return None
+    if dispatch.get("protocol") == "outcome-v2":
+        launch = store.get_worker_launch_spec(worker["worker_id"])
+        if launch is not None:
+            return launch["receipt_file"]
+    task_dir = Path(canonicalize_local_path(dispatch["task_dir"], "task_dir"))
+    return str(task_dir / f"{dispatch['dispatch_id']}.receipt.json")
+
+
 def ingest_receipt_file_if_present(
     store: MaoStore,
     *,
@@ -640,7 +651,9 @@ def settle_exited_worker(
             )
         except Exception:
             has_rcpt = store.has_receipt(dispatch_id)
-        if not has_rcpt:
+        if store.get_dispatch(dispatch_id).get("protocol") == "outcome-v2":
+            store.mark_outcome_worker_ended(dispatch_id, now)
+        elif not has_rcpt:
             process_lost = termination_reason == "process_lost"
             last_fail = (
                 "Worker process exited without completion receipt"
@@ -709,6 +722,11 @@ def reconcile_stranded_worker(
         now = worker.get("ended_at") or utc_now_iso()
         status = worker["status"]
         term_reason = worker.get("termination_reason")
+        is_outcome_v2 = disp.get("protocol") == "outcome-v2"
+
+        if is_outcome_v2 and status != "exited":
+            store.mark_outcome_worker_ended(dispatch_id, now)
+            return {"reconciled": True, "worker": worker, "dispatch": store.get_dispatch(dispatch_id)}
 
         effective_status = status
         if status == "released":
@@ -894,15 +912,9 @@ def reconcile_stranded_worker(
                     },
                 )
         else:
-            receipt_file = (
-                str(
-                    Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
-                    / f"{dispatch_id}.receipt.json"
-                )
-                if worker["host"] == "local"
-                else None
-            )
+            receipt_file = None
             try:
+                receipt_file = local_worker_receipt_file(store, worker, disp)
                 has_rcpt = ingest_receipt_file_if_present(
                     store,
                     worker_id=worker_id,
@@ -913,7 +925,9 @@ def reconcile_stranded_worker(
                 )
             except Exception:
                 has_rcpt = store.has_receipt(dispatch_id)
-            if not has_rcpt:
+            if is_outcome_v2:
+                store.mark_outcome_worker_ended(dispatch_id, now)
+            elif not has_rcpt:
                 rc = worker.get("exit_code")
                 process_lost = term_reason == "process_lost"
                 last_fail = (

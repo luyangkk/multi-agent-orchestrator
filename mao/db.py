@@ -3519,11 +3519,15 @@ class MaoStore:
             return disp_row
         return None
 
-    def _open_gate_ids(self, conn: sqlite3.Connection, task_id: str) -> list[str]:
+    def _open_gate_ids(
+        self, conn: sqlite3.Connection, task_id: str, *, exclude_effects_for: str | None = None,
+    ) -> list[str]:
         rows = conn.execute(
-            "SELECT gate_id FROM gates "
-            "WHERE task_id = ? AND status = 'open' ORDER BY created_at ASC, gate_id ASC",
-            (task_id,),
+            "SELECT gate_id FROM gates WHERE task_id = ? AND status = 'open' "
+            "AND NOT EXISTS (SELECT 1 FROM effect_intents WHERE dispatch_id = ? "
+            "AND json_extract(intent_json, '$.gate_id') = gates.gate_id) "
+            "ORDER BY created_at ASC, gate_id ASC",
+            (task_id, exclude_effects_for),
         ).fetchall()
         return [r["gate_id"] for r in rows]
 
@@ -5001,6 +5005,19 @@ class MaoStore:
                 )
             ):
                 raise ConflictError(f"Workspace overlaps active claim on {other['id']!r}")
+        if host == "local":
+            for row in conn.execute(
+                "SELECT d.*, w.workdir FROM workers w JOIN dispatches d USING (dispatch_id) "
+                "WHERE d.protocol = 'outcome-v2' AND w.host = 'local' AND ("
+                "w.status IN ('starting','running','stalled') OR w.termination_pending = 1 "
+                "OR (w.pid IS NOT NULL AND w.exit_confirmed_at IS NULL))",
+            ):
+                launch = self._stored_launch_spec(row)
+                if launch is None or "workspace-write" not in launch["descriptor"]["capabilities"]:
+                    continue
+                task_root = Path(launch["receipt_file"]).parent.resolve()
+                if not task_root.is_relative_to(row["workdir"]) and outcome_v2.roots_overlap(root, str(task_root)):
+                    raise ConflictError("Workspace overlaps an active worker's protocol directory")
 
     def _claim_workspace_conn(
         self, conn: sqlite3.Connection, workspace: sqlite3.Row, dispatch_id: str, generation: int,
@@ -5123,6 +5140,8 @@ class MaoStore:
                 for row in self._list_effects_conn(conn, dispatch_id)
             ):
                 raise BlockedError("Reconcile unresolved effects before releasing the workspace")
+            if worker is not None and worker["status"] != "released":
+                self.release_worker(worker["worker_id"], update_worktree_claim=True)
             return self._release_workspace_conn(conn, dispatch, utc_now_iso())
 
     def _active_outcome_dispatch(
@@ -5818,6 +5837,21 @@ class MaoStore:
                 self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             return claimed, self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
 
+    def mark_outcome_worker_ended(self, dispatch_id: str, ended_at: str) -> None:
+        """Close process tracking while leaving the outcome and claim open for settlement."""
+        with self._connect(write=True) as conn:
+            updated = conn.execute(
+                "UPDATE dispatches SET status = 'unverified', ended_at = COALESCE(ended_at, ?), "
+                "progress_note = NULL, progress_updated_at = NULL "
+                "WHERE dispatch_id = ? AND protocol = 'outcome-v2' "
+                "AND status IN ('created', 'running', 'stalled') "
+                "AND EXISTS (SELECT 1 FROM workers WHERE dispatch_id = dispatches.dispatch_id "
+                "AND status IN ('exited', 'stopped', 'timed_out', 'abandoned', 'released'))",
+                (ended_at, dispatch_id),
+            )
+            if updated.rowcount:
+                self._close_questions_for_dispatch_conn(conn, dispatch_id, now=ended_at)
+
     # ------------------------------------------------------------------
     # Workers
     # ------------------------------------------------------------------
@@ -5911,8 +5945,10 @@ class MaoStore:
                 spec = self._outcome_spec_conn(conn, dispatch_row)
                 if launch_spec is not None:
                     validate_launch_requirements(launch_spec.descriptor, spec)
-                elif adapter == "generic":
-                    validate_launch_requirements(describe_adapter(adapter, host=host_clean), spec)
+                elif adapter in ("generic", "claude", "agy"):
+                    validate_launch_requirements(
+                        describe_adapter(adapter, host=host_clean, permission_mode=permission_mode), spec,
+                    )
                 if self._unmet_dependencies(conn, task_row["task_id"]) or (
                     self._upstream_dispatch_snapshot_conn(conn, task_row["task_id"])
                     != json.loads(dispatch_row["upstream_dispatches_json"])
@@ -5950,7 +5986,10 @@ class MaoStore:
                 )
 
             if status in _ACTIVE_WORKER_STATUSES:
-                open_gates = self._open_gate_ids(conn, dispatch_row["task_id"])
+                open_gates = self._open_gate_ids(
+                    conn, dispatch_row["task_id"],
+                    exclude_effects_for=dispatch_id if dispatch_row["protocol"] == "outcome-v2" else None,
+                )
                 if open_gates or task_row["status"] == "blocked":
                     raise BlockedError(
                         f"Cannot register active worker for task {dispatch_row['task_id']!r} "
@@ -5992,6 +6031,17 @@ class MaoStore:
                     raise ConflictError("Worker registration does not match the rendered LaunchSpec")
                 if dispatch_row["launch_spec_json"] is not None:
                     raise ConflictError("LaunchSpec is already frozen")
+                if dispatch_row["protocol"] == "outcome-v2" and "workspace-write" in launch_spec.descriptor.capabilities:
+                    task_root = Path(manifest["receipt_file"]).parent.resolve()
+                    if not task_root.is_relative_to(workdir_clean):
+                        self._assert_no_workspace_overlap_conn(conn, host_clean, str(task_root))
+                        for occupied_worker in conn.execute(
+                            "SELECT workdir FROM workers WHERE host = 'local' AND ("
+                            "status IN ('starting','running','stalled') OR termination_pending = 1 "
+                            "OR (pid IS NOT NULL AND exit_confirmed_at IS NULL))",
+                        ):
+                            if outcome_v2.roots_overlap(str(task_root), os.path.realpath(occupied_worker["workdir"])):
+                                raise ConflictError("Protocol directory overlaps an active worker's workspace")
                 assert_distinct_launch_paths(
                     launch_paths(manifest), occupied=self._active_launch_paths_conn(conn),
                 )
@@ -6351,7 +6401,7 @@ class MaoStore:
                 ).fetchone()
                 is not None
             )
-            if has_rcpt:
+            if has_rcpt and disp_row["protocol"] == "one-v1":
                 return False, _deserialize_worker(row)
             cur = conn.execute(
                 "UPDATE workers SET status = 'stalled', stalled_alerted = 1 "
@@ -6602,7 +6652,13 @@ class MaoStore:
             row = self._get_worker_row(conn, worker_or_dispatch_id)
             dispatch = self._get_dispatch_row(conn, row["dispatch_id"])
             if dispatch["protocol"] == "outcome-v2" and dispatch["status"] != "completed":
-                raise ConflictError("Release outcome-v2 through dispatch finish or workspace release after reject")
+                self._outcome_coordinator()
+                if not conn.execute(
+                    "SELECT 1 FROM outcome_settlements WHERE dispatch_id = ? AND decision = 'rejected'",
+                    (dispatch["dispatch_id"],),
+                ).fetchone():
+                    raise ConflictError("Release outcome-v2 through dispatch finish or after rejection")
+                self._require_outcome_worker_exit(row)
             if row["status"] in _ACTIVE_WORKER_STATUSES or bool(row["termination_pending"]):
                 raise ConflictError(
                     f"Cannot release active or terminating worker {row['worker_id']!r} "
@@ -7023,6 +7079,18 @@ class MaoStore:
         category: str = "direction",
         gate_id: str | None = None,
     ) -> dict[str, Any]:
+        return self._create_gate(task_id, question, options=options, category=category, gate_id=gate_id)
+
+    def _create_gate(
+        self,
+        task_id: str,
+        question: str,
+        *,
+        options: list[str] | None = None,
+        category: str = "direction",
+        gate_id: str | None = None,
+        effect_dispatch_id: str | None = None,
+    ) -> dict[str, Any]:
         question_clean = _require_non_empty_str(question, "question")
         _validate_enum(category, GATE_CATEGORIES, "gate category")
         options_list = _validate_str_list(options, "options")
@@ -7036,11 +7104,13 @@ class MaoStore:
             if task_row["status"] == "completed":
                 raise ConflictError("Cannot create gate on a completed task")
             active_worker = conn.execute(
-                "SELECT worker_id, status, termination_pending FROM workers "
+                "SELECT worker_id, dispatch_id, status, termination_pending FROM workers "
                 "WHERE task_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1) LIMIT 1",
                 (task_id,),
             ).fetchone()
-            if active_worker is not None:
+            if active_worker is not None and (
+                active_worker["dispatch_id"] != effect_dispatch_id or active_worker["termination_pending"]
+            ):
                 raise ConflictError(
                     f"Cannot create gate on task {task_id!r} while worker {active_worker['worker_id']!r} "
                     f"is active or terminating (status={active_worker['status']!r}, "
@@ -7090,13 +7160,13 @@ class MaoStore:
             except sqlite3.IntegrityError as exc:
                 raise ConflictError(f"Gate already exists: {final_gate_id}") from exc
 
-            if task_row["status"] != "blocked":
+            if effect_dispatch_id is None and task_row["status"] != "blocked":
                 conn.execute(
                     "UPDATE tasks SET pre_block_status = ?, status = 'blocked', "
                     "updated_at = ? WHERE task_id = ?",
                     (task_row["status"], now, task_id),
                 )
-            else:
+            elif effect_dispatch_id is None:
                 conn.execute(
                     "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
                     (now, task_id),
@@ -7697,6 +7767,10 @@ class MaoStore:
         )
         return {row["item_id"]: row for row in rows}
 
+    def _outcome_receipt_optional(self, dispatch: sqlite3.Row) -> bool:
+        launch = self._stored_launch_spec(dispatch)
+        return bool(launch and launch["adapter"] == "codex" and launch["descriptor"]["sandbox"] == "read-only")
+
     def _outcome_evidence_conn(
         self, conn: sqlite3.Connection, dispatch: sqlite3.Row, declared: sqlite3.Row,
     ) -> dict[str, Any]:
@@ -7726,13 +7800,13 @@ class MaoStore:
         })
         receipt = conn.execute("SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
         seal = None
-        if receipt is not None:
+        if receipt is not None or self._outcome_receipt_optional(dispatch):
+            receipt_evidence = None if receipt is None else {k: receipt[k] for k in (
+                "receipt_id", "outcome", "summary", "files_changed_json", "remaining_work",
+                "launch_token_sha", "created_at",
+            )}
             seal = outcome_v2.settlement_seal(
-                subject, [review for review in reviews if review["subject_digest"] == subject],
-                {k: receipt[k] for k in (
-                    "receipt_id", "outcome", "summary", "files_changed_json", "remaining_work",
-                    "launch_token_sha", "created_at",
-                )},
+                subject, [review for review in reviews if review["subject_digest"] == subject], receipt_evidence,
             )
         return {
             "observations": observations, "reviews": reviews, "effects": effects,
@@ -7859,6 +7933,12 @@ class MaoStore:
             "AND (? IS NULL OR attempt < ?) ORDER BY attempt", (task_id, attempt, attempt),
         ):
             results = self._effect_results_conn(conn, prior, results)
+            # Only carry outstanding effects across attempts. The original application
+            # and compensation remain independently visible in the prior attempt's ledger.
+            for effect_id, result in tuple(results.items()):
+                if result.get("compensates") and result["status"] == "applied":
+                    results.pop(result["compensates"], None)
+                    del results[effect_id]
         return results
 
     @staticmethod
@@ -7938,8 +8018,10 @@ class MaoStore:
     def record_effect_intent(
         self, dispatch_id: str, effect_id: str, idempotency_key: str, *, expires_at: str | None = None,
         max_calls: int = 1, args_digest: str | None = None, compensates: str | None = None,
+        launch_token: str | None = None,
     ) -> dict[str, Any]:
-        self._outcome_coordinator()
+        if launch_token is None or compensates is not None:
+            self._outcome_coordinator()
         effect_id = validate_safe_id(effect_id, "effect_id")
         key = effects.effect_key(idempotency_key)
         _require_positive_int(max_calls, "max_calls")
@@ -7952,6 +8034,13 @@ class MaoStore:
             dispatch = self._get_dispatch_row(conn, dispatch_id)
             if dispatch["protocol"] != "outcome-v2":
                 raise ConflictError("Effect intents require an outcome-v2 dispatch")
+            if launch_token is not None:
+                self._active_outcome_dispatch(
+                    conn, dispatch_id, launch_token=launch_token, authenticate_worker=True,
+                )
+                worker = self._outcome_worker_row(conn, dispatch_id)
+                if worker is None or worker["status"] not in _ACTIVE_WORKER_STATUSES or worker["termination_pending"]:
+                    raise ConflictError("A worker can propose effects only while its dispatch is active")
             spec = self._outcome_spec_conn(conn, dispatch)
             effect = self._frozen_effect(spec, effect_id)
             params = effect.get("params", {})
@@ -7988,12 +8077,13 @@ class MaoStore:
                 f"with key {key}, argument digest {binding['args_digest']}, expiry {binding['expires_at']}, "
                 f"and call limit {max_calls}? Intent digest {outcome_v2.digest(binding)}."
             )
-            self.create_gate(
+            self._create_gate(
                 dispatch["task_id"], gate_question, category=effects.gate_category(binding["action"]),
-                options=["approve", "deny"], gate_id=binding["gate_id"],
+                options=["approve", "deny"], gate_id=binding["gate_id"], effect_dispatch_id=dispatch_id,
             )
             intent = self._insert_effect_intent_conn(conn, dispatch_id, effect_id, key, binding)
-            self._append_effect_event_conn(conn, intent, "planned", "coordinator", {"intent_sha": intent["intent_sha"]})
+            actor = dispatch_id if launch_token is not None else "coordinator"
+            self._append_effect_event_conn(conn, intent, "planned", actor, {"intent_sha": intent["intent_sha"]})
             return self._outcome_json_row(intent, "intent_json")
 
     def _assert_effect_action_conn(
@@ -8284,9 +8374,12 @@ class MaoStore:
             if declared_items[item_id].get("digest", observed["digest"]) != observed["digest"]:
                 raise BlockedError(f"Observation digest does not match declared outcome {item_id!r}")
         if completion == "no_op":
-            payloads = [json.loads(row["payload_json"]) for row in observations.values()]
-            if not any(isinstance(payload, dict) and payload.get("no_change") is True for payload in payloads):
+            if not observations:
                 raise BlockedError("no_op requires independent observation of zero change")
+            for observed in observations.values():
+                payload = json.loads(observed["payload_json"])
+                if observed["error"] is not None or not isinstance(payload, dict) or payload.get("no_change") is not True:
+                    raise BlockedError("no_op requires independent observation of zero change for every outcome")
         latest_reviews = {
             review["check_id"]: review for review in evidence["reviews"]
             if review["subject_digest"] == evidence["subject_digest"]
@@ -8335,10 +8428,10 @@ class MaoStore:
                 raise ConflictError("Finish requires a worker with a normal zero exit")
             self._require_outcome_worker_exit(worker)
             receipt = conn.execute("SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
-            if (
-                receipt is None or receipt["outcome"] != "succeeded"
-                or receipt["launch_token_sha"] != outcome_v2.digest(dispatch["launch_token"])
-            ):
+            if receipt is None:
+                if not self._outcome_receipt_optional(dispatch):
+                    raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
+            elif receipt["outcome"] != "succeeded" or receipt["launch_token_sha"] != outcome_v2.digest(dispatch["launch_token"]):
                 raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
             if self._open_gate_ids(conn, task_id):
                 raise BlockedError("Finish requires all task gates resolved")

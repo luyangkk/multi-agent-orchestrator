@@ -2202,9 +2202,13 @@ def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
             }
     else:
         if action in ("intent", "compensate"):
+            token = None
+            if action == "intent" and os.environ.get("MAO_DISPATCH_ID") == args.dispatch_id:
+                token = os.environ.get("MAO_LAUNCH_TOKEN")
             return store.record_effect_intent(
                 args.dispatch_id, args.effect, args.idempotency_key, expires_at=args.expires_at,
                 max_calls=args.max_calls, args_digest=args.args_digest, compensates=getattr(args, "compensates", None),
+                launch_token=token,
             )
         if action == "list":
             return {"effects": store.list_effects(args.dispatch_id)}
@@ -2809,7 +2813,8 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     w, pid_alive=pid_alive, sup_alive=sup_alive, pgid_alive=pgid_alive
                 )
                 next_action = compute_worker_next_action(
-                    w, liveness=liveness, pid_alive=pid_alive, pgid_alive=pgid_alive
+                    w, liveness=liveness, pid_alive=pid_alive, pgid_alive=pgid_alive,
+                    dispatch=store.get_dispatch(w["dispatch_id"]) if liveness == "exited" else None,
                 )
                 item = dict(w)
                 item["pid_alive"] = pid_alive

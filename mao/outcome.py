@@ -246,5 +246,5 @@ def roots_overlap(left: str, right: str) -> bool:
     return left == right or left.startswith(right.rstrip("/") + "/") or right.startswith(left.rstrip("/") + "/")
 
 
-def settlement_seal(subject_digest: str, reviews: list[dict[str, Any]], receipt: dict[str, Any]) -> str:
+def settlement_seal(subject_digest: str, reviews: list[dict[str, Any]], receipt: dict[str, Any] | None) -> str:
     return digest({"protocol": "outcome-v2", "subject": subject_digest, "reviews": reviews, "receipt": receipt})

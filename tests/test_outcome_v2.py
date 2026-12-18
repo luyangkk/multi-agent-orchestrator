@@ -15,6 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from mao.cli import main
+from mao._supervisor import reconcile_stranded_worker, settle_exited_worker
+from mao.adapters import render_launch_spec
 from mao.db import (
     MaoStore,
     _OUTCOME_SCHEMA_STATEMENTS,
@@ -25,11 +27,12 @@ from mao.db import (
 )
 from mao.effects import EffectService
 from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
-from mao.evidence import compute_stats
+from mao.evidence import compute_stats, record_evidence
 from mao.models import SCHEMA_VERSION, utc_now_iso
 from mao.one import finish_dispatch
 from mao.outcome import canonical_task_spec, digest
 from mao.shadow import show_comparison
+from mao.worker import WorkerManager
 
 
 class OutcomeV2Fixture(unittest.TestCase):
@@ -160,6 +163,254 @@ class OutcomeV2Fixture(unittest.TestCase):
 
 
 class OutcomeV2Tests(OutcomeV2Fixture):
+    def test_exit_reconciles_once_and_rejected_worker_and_workspace_release(self):
+        for path in ("supervisor", "stranded"):
+            with self.subTest(path=path):
+                workspace = f"workspace-{path}"
+                dispatch = self.attempt(task_id=self.task(path), work_id=workspace)
+                key = dispatch["dispatch_id"]
+                worker = self.start(dispatch)
+                receipt = Path(dispatch["task_dir"]) / f"{key}.receipt.json"
+                receipt.write_text("{malformed", encoding="utf-8")
+                if path == "supervisor":
+                    settle_exited_worker(
+                        self.store, worker_id=worker["worker_id"], exit_code=1,
+                        receipt_file=str(receipt), exit_confirmed_at=utc_now_iso(),
+                    )
+                else:
+                    self.exit(dispatch, code=1)
+                    self.assertTrue(reconcile_stranded_worker(self.store, key)["reconciled"])
+                with patch("mao._supervisor.ingest_receipt_file_if_present") as ingest:
+                    self.assertFalse(reconcile_stranded_worker(self.store, key)["reconciled"])
+                    ingest.assert_not_called()
+                with self.assertRaises(ConflictError):
+                    WorkerManager(self.store).release_worker(key)
+                self.store.reject_dispatch(key, reason="worker failed")
+                self.assertEqual(WorkerManager(self.store).release_worker(key)["status"], "released")
+                released = self.store.release_workspace(workspace, key, dispatch["generation"])
+                self.assertEqual(released["state"], "released")
+                self.assertEqual(self.store.get_task(self.c)["status"], "pending")
+
+    def test_rejected_worker_can_be_released_after_confirmed_exit(self):
+        dispatch = self.attempt()
+        self.start(dispatch)
+        self.exit(dispatch)
+        key = dispatch["dispatch_id"]
+        self.store.reject_dispatch(key, reason="worker failed")
+        self.assertEqual(WorkerManager(self.store).release_worker(key)["status"], "released")
+        self.assertEqual(self.store.release_workspace("workspace", key, dispatch["generation"])["state"], "released")
+
+    def test_workspace_release_retires_worker_and_rolls_back_on_conflict(self):
+        dispatch = self.attempt()
+        self.start(dispatch)
+        self.exit(dispatch)
+        key = dispatch["dispatch_id"]
+        self.store.reject_dispatch(key, reason="independently rejected")
+
+        def release():
+            return self.store.release_workspace("workspace", key, dispatch["generation"])
+
+        def fail_after_worker_release(*args):
+            self.assertEqual(self.store.get_worker(key)["status"], "released")
+            raise ConflictError("fixture workspace release conflict")
+
+        with patch.object(self.store, "_release_workspace_conn", side_effect=fail_after_worker_release):
+            self.assert_blocked(ConflictError, release, message="fixture workspace release conflict")
+        self.assertEqual(self.store.get_worker(key)["status"], "exited")
+        self.assertEqual(release()["state"], "released")
+        self.assertEqual(self.store.get_worker(key)["status"], "released")
+
+    def test_reconcile_stopped_and_timed_out_outcome_workers_once(self):
+        for status, reason in (("stopped", "stopped_by_coordinator"), ("timed_out", "timeout")):
+            with self.subTest(status=status):
+                dispatch = self.attempt(task_id=self.task(status), work_id=status)
+                key = dispatch["dispatch_id"]
+                self.start(dispatch)
+                claimed, _ = self.store.claim_worker_terminal(
+                    key, status, termination_reason=reason, exit_confirmed_at=utc_now_iso(),
+                )
+                self.assertTrue(claimed)
+                result = reconcile_stranded_worker(self.store, key)
+                self.assertTrue(result["reconciled"])
+                self.assertEqual(result["dispatch"]["status"], "unverified")
+                self.assertEqual(result["worker"]["status"], status)
+                snapshot = self.snapshot()
+                self.assertFalse(reconcile_stranded_worker(self.store, key)["reconciled"])
+                self.assertEqual(self.snapshot(), snapshot)
+
+    def test_reconcile_outcome_receipt_uses_frozen_launch_path(self):
+        dispatch = self.attempt()
+        key = dispatch["dispatch_id"]
+        launch = render_launch_spec(
+            adapter="codex", protocol="outcome-v2", dispatch_id=key, task_id=self.b, run_id=self.run_id,
+            brief_path=dispatch["brief_path"], task_dir=dispatch["task_dir"], workdir=dispatch["task_dir"],
+            state_dir=str(self.store.state_dir), launch_token=dispatch["launch_token"],
+            outcome_binding_hash=dispatch["launch_spec_hash"], stall_timeout_sec=300,
+        )
+        self.store.register_worker(
+            key, adapter="codex", workdir=launch.workdir, log_file=launch.log_file, status="running",
+            command=launch.exec_command, launch_spec=launch, stall_timeout_sec=launch.stall_timeout_sec,
+        )
+        receipt = Path(launch.receipt_file)
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(json.dumps({
+            "dispatch_id": key, "launch_token": dispatch["launch_token"], "outcome": "succeeded",
+            "summary": "recorded before supervisor loss",
+        }))
+        self.exit(dispatch)
+        reconciled = reconcile_stranded_worker(self.store, key)
+        self.assertTrue(reconciled["reconciled"])
+        self.assertEqual(reconciled["dispatch"]["receipt"]["summary"], "recorded before supervisor loss")
+        self.assertEqual(reconciled["dispatch"]["status"], "unverified")
+
+    def test_existing_custom_profile_spec_can_be_replayed_and_retried(self):
+        spec = self.spec(profile="legacy-custom")
+        with patch("mao.db.task_profiles.validate_profile"):
+            dispatch = self.attempt(spec)
+        self.assertEqual(self.store.set_task_spec(self.b, spec)["version"], dispatch["spec_version"])
+        self.start(dispatch)
+        self.exit(dispatch)
+        key = dispatch["dispatch_id"]
+        self.store.reject_dispatch(key, reason="retry fixture")
+        self.store.release_workspace("workspace", key, dispatch["generation"])
+        retry = self.store.create_dispatch(
+            self.b, protocol="outcome-v2", workspace_id="workspace", retry_of=key,
+            change_summary="retry with frozen custom profile", spec_version=dispatch["spec_version"],
+        )
+        self.assertEqual(retry["spec_sha"], dispatch["spec_sha"])
+        migrated = self.store.set_task_spec(self.b, self.spec())
+        self.assertEqual(migrated["version"], dispatch["spec_version"] + 1)
+        self.assertNotIn("profile", migrated["spec"])
+
+    def test_outcome_v2_early_receipt_does_not_disable_stall_detection(self):
+        dispatch = self.attempt()
+        worker = self.start(dispatch)
+        self.receipt(dispatch)
+        claimed, stalled = self.store.claim_worker_stall(worker["worker_id"])
+        self.assertTrue(claimed)
+        self.assertEqual(stalled["status"], "stalled")
+        self.assertEqual(self.store.get_task(self.c)["status"], "pending")
+
+    def test_no_op_requires_zero_change_for_every_output(self):
+        dispatch = self.attempt(self.spec(
+            allow_no_op=True, required_outcomes=[{"id": item, "kind": "data"} for item in ("evidence", "other")],
+        ))
+        key = dispatch["dispatch_id"]
+        self.start(dispatch)
+        self.receipt(dispatch)
+        self.exit(dispatch)
+        self.declare(dispatch, "no_op", items=[{"id": "evidence"}, {"id": "other"}])
+        self.observe(dispatch, {"no_change": True})
+        self.store.observe_outcome(key, "other", "fixture", "1", {"no_change": False})
+        self.review(dispatch)
+        self.assert_blocked(BlockedError, lambda: self.finish(dispatch), message="zero change")
+        self.store.observe_outcome(key, "other", "fixture", "1", {"no_change": True})
+        self.review(dispatch)
+        self.assertEqual(self.finish(dispatch)["decision"], "accepted")
+
+    def test_outcome_v2_evidence_counts_independent_failures_in_all_denominators(self):
+        from mao.registry import import_site
+        from mao.selector import beta_lower
+        from tests.test_selector import BUILD, pair
+
+        import_site(self.store, pair()["site"])
+        cases = ("accepted", "rejected", "review_failed", "timeout", "crash", "ledger", "worker_claim")
+        for case in cases:
+            task = self.task(case)
+            dispatch = self.attempt(task_id=task, work_id=case)
+            key = dispatch["dispatch_id"]
+            record_evidence(self.store, dispatch_id=key, unit_id="a", task_family="research",
+                            role="author", dimension=BUILD)
+            if case in ("accepted", "rejected", "review_failed"):
+                self.settled_evidence(dispatch)
+                if case == "accepted":
+                    self.finish(dispatch)
+                elif case == "rejected":
+                    self.store.reject_dispatch(key, reason="independently rejected")
+                else:
+                    self.review(dispatch, verdict="fail")
+            else:
+                self.start(dispatch)
+                self.receipt(dispatch, "failed" if case == "worker_claim" else "succeeded")
+                if case == "ledger":
+                    self.store.record_failure("CONTRACT_VIOLATION", "independent failure", dispatch_id=key)
+                elif case in ("timeout", "crash"):
+                    self.store.claim_worker_terminal(
+                        key, "timed_out" if case == "timeout" else "exited",
+                        termination_reason="timeout" if case == "timeout" else "supervisor_crashed",
+                        exit_confirmed_at=utc_now_iso(),
+                    )
+        stats = compute_stats(self.store, task_family="research")
+        for dimension in ("quality", "compliance", "delivery"):
+            with self.subTest(dimension=dimension):
+                self.assertEqual(sum(row["n"] for row in stats[dimension]), 6)
+                self.assertEqual(sum(row["s"] for row in stats[dimension]), 1)
+        self.assertLess(stats["quality"][0]["L"], beta_lower(6, 6))
+        self.assertEqual(stats["compliance"][0]["violations"], 1)
+
+    def test_outcome_v2_evidence_excludes_attempts_without_required_checks(self):
+        from mao.registry import import_site
+        from tests.test_selector import BUILD, pair
+
+        import_site(self.store, pair()["site"])
+        for case in ("accepted", "rejected", "timeout", "ledger"):
+            with self.subTest(case=case):
+                dispatch = self.attempt(
+                    self.spec(ref=case, checks=[{"id": "peer", "kind": "reviewer", "required": False}]),
+                    task_id=self.task(case), work_id=case,
+                )
+                key = dispatch["dispatch_id"]
+                record_evidence(self.store, dispatch_id=key, unit_id="a", task_family="research",
+                                role="author", dimension=BUILD)
+                self.start(dispatch)
+                if case == "accepted":
+                    self.receipt(dispatch)
+                    self.exit(dispatch)
+                    self.declare(dispatch)
+                    self.observe(dispatch)
+                    self.assertEqual(self.finish(dispatch)["decision"], "accepted")
+                elif case == "rejected":
+                    self.exit(dispatch)
+                    self.store.reject_dispatch(key, reason="independently rejected")
+                elif case == "timeout":
+                    self.exit(dispatch, status="timed_out")
+                else:
+                    self.store.record_failure("CONTRACT_VIOLATION", "independent failure", dispatch_id=key)
+
+                stats = compute_stats(self.store, task_family="research")
+                for dimension in ("quality", "compliance", "delivery"):
+                    self.assertEqual(sum(row["n"] for row in stats[dimension]), 0, dimension)
+
+    def test_outcome_v2_evidence_keeps_failed_review_after_subject_changes(self):
+        from mao.registry import import_site
+        from tests.test_selector import BUILD, pair
+
+        import_site(self.store, pair()["site"])
+        dispatch = self.attempt()
+        key = dispatch["dispatch_id"]
+        record_evidence(self.store, dispatch_id=key, unit_id="a", task_family="research",
+                        role="author", dimension=BUILD)
+        self.settled_evidence(dispatch)
+        failure = self.review(dispatch, verdict="fail")
+
+        def assert_failed_sample(*, as_of=None):
+            stats = compute_stats(self.store, task_family="research", as_of=as_of)
+            for dimension in ("quality", "compliance", "delivery"):
+                self.assertEqual(sum(row["n"] for row in stats[dimension]), 1, dimension)
+                self.assertEqual(sum(row["s"] for row in stats[dimension]), 0, dimension)
+
+        assert_failed_sample(as_of=failure["created_at"])
+        self.observe(dispatch, {"value": 43})
+        self.assertNotEqual(self.store.get_outcome(key)["subject_digest"], failure["subject_digest"])
+        with self.subTest(phase="reobserved"):
+            assert_failed_sample(as_of=failure["created_at"])
+        with self.subTest(phase="current"):
+            assert_failed_sample()
+        self.review(dispatch)
+        self.assertEqual(self.finish(dispatch)["decision"], "accepted")
+        with self.subTest(phase="accepted"):
+            assert_failed_sample()
+
     def test_f01_g01_generic_families_round_trip_and_finish(self):
         for family, kind in (
             ("coding", "patch"), ("research", "report"), ("batch", "data"), ("ops", "verification"),

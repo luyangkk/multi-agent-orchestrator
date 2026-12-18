@@ -178,6 +178,30 @@ class OutcomeCollectorTests(unittest.TestCase):
         self.read_payload(dispatch)
         self.assertEqual(self.finish(dispatch)["decision"], "accepted")
 
+    def test_symlinked_workspace_parent_excludes_protocol_paths(self):
+        actual = self.root / "actual"
+        actual.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        self.store = MaoStore(alias / "state")
+        self.store.create_run("Symlink exclusions", run_id="run")
+        self.root = alias
+        path = self.task("files", kind="existing_dir", root=alias)
+        dispatch = self.claim("files")
+        log = path / "worker.log"
+        self.start(dispatch, log=log)
+        log.write_text("protocol log")
+        receipt = path / f"{dispatch['dispatch_id']}.receipt.json"
+        receipt.write_text("protocol receipt")
+        self.exit(dispatch, completion="no_op")
+        with self.store._connect() as conn:
+            row = self.store._get_dispatch_row(conn, dispatch["dispatch_id"])
+            workspace = self.store._workspace_row(conn, "files")
+            excluded = self.store._collector_context_conn(conn, row, workspace)["excluded"]
+        self.assertTrue({"state/state.db", "files/TASK.md", f"files/{log.name}", f"files/{receipt.name}"} <= excluded,
+                        excluded)
+        self.assertTrue(self.read_payload(dispatch)["no_change"])
+
     def test_worker_start_records_baseline_before_spawn(self):
         path = self.task("spawn")
         (path / "pre-existing").write_text("seed")

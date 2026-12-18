@@ -89,9 +89,8 @@ def _receipt_path(task_dir: Path, dispatch_id: str) -> Path:
 
 
 def _write_brief(
-    brief: Path, text: str, result: Path, dispatch_id: str, spec: dict[str, Any] | None,
+    brief: Path, text: str, result: Path, dispatch_id: str, receipt: str, spec: dict[str, Any] | None,
 ) -> None:
-    receipt = _receipt_path(brief.parent, dispatch_id)
     with brief.open("x", encoding="utf-8") as file:
         file.write(
             f"# Task\n\n{text.rstrip()}\n\n"
@@ -200,7 +199,7 @@ def dispatch_one(
             validate_launch_requirements(launch.descriptor, spec)
         ensure_private_dir(task_dir.parent, reject_symlink=True)
         task_dir.mkdir(mode=0o700)
-        _write_brief(brief, text, result_file, dispatch_id, spec)
+        _write_brief(brief, text, result_file, dispatch_id, launch.receipt_file, spec)
         binding = {}
         with store._connect(write=True):
             store.create_run(name=f"Dispatch one: {slug}", run_id=run_id)
@@ -256,6 +255,14 @@ def dispatch_one(
     status = dispatch["status"]
     if worker and worker["termination_reason"] == "timeout":
         status = "timed_out"
+    elif protocol == "outcome-v2" and worker and status != "completed":
+        if worker["status"] in ("stopped", "abandoned"):
+            status = worker["status"]
+        elif worker["status"] == "exited":
+            if worker["exit_code"] != 0 or worker["termination_reason"] != "normal_exit":
+                status = "failed"
+            elif status not in TERMINAL_DISPATCH_STATUSES:
+                status = "unverified"
     elif status == "completed":
         if worker and worker["status"] in ACTIVE_WORKER_STATUSES:
             status = worker["status"]
@@ -267,7 +274,7 @@ def dispatch_one(
     prefix = [cli, "--state-dir", str(state_dir)]
     if protocol == "outcome-v2" and status == "completed":
         next_command = shlex.join([*prefix, "outcome", "show", dispatch_id, "--json"])
-    elif (protocol == "outcome-v2" and waited and waited["process_exited"] and succeeded
+    elif (protocol == "outcome-v2" and status == "unverified" and waited and waited["process_exited"] and succeeded
           and worker["exit_code"] == 0 and worker["termination_reason"] == "normal_exit"):
         try:
             store.get_outcome(dispatch_id)
@@ -280,7 +287,7 @@ def dispatch_one(
             *prefix, "dispatch", "finish", dispatch_id, "--notes", _FINISH_NOTES_PLACEHOLDER, "--json",
         ])
     else:
-        failed = status == "timed_out" or (status in TERMINAL_DISPATCH_STATUSES and status != "completed")
+        failed = status in ("timed_out", "abandoned") or (status in TERMINAL_DISPATCH_STATUSES and status != "completed")
         action = "read" if failed else "status"
         next_command = shlex.join([*prefix, "worker", action, dispatch_id, "--json"])
 
@@ -294,10 +301,12 @@ def dispatch_one(
     if protocol == "outcome-v2":
         result.update(prepared["binding"], profile=profile,
                       outcome_file=str(outcome.declaration_path(prepared["task_dir"], dispatch_id)))
-    if agent == "codex" and worker:
+    if worker and (agent == "codex" or protocol == "outcome-v2"):
         spec = store.get_worker_launch_spec(worker["worker_id"])
         if spec is not None:
-            result["last_message_file"] = spec["last_message_file"]
+            result["receipt_file"] = spec["receipt_file"]
+            if agent == "codex":
+                result["last_message_file"] = spec["last_message_file"]
     return result
 
 
@@ -354,6 +363,18 @@ def _require_dispatch_exit(dispatch: dict[str, Any]) -> None:
         raise ConflictError("Finish requires a completed dispatch with an end time when there is no worker record")
 
 
+def _complete_single_task_run(store: MaoStore, run_id: str) -> bool:
+    if store.get_run(run_id)["status"] == "completed":
+        return True
+    if len(store.list_tasks(run_id=run_id)) == 1:
+        try:
+            return store.complete_run(run_id)["status"] == "completed"
+        except ConflictError:
+            # A run-level gate can be addressed after verification.
+            pass
+    return False
+
+
 def finish_dispatch(
     state_dir: Path, dispatch_id: str, *, status: str, notes: str, seal: str | None = None,
 ) -> dict[str, Any]:
@@ -375,7 +396,8 @@ def finish_dispatch(
                 raise ValidationError("outcome-v2 finish requires verified status")
             if seal is None:
                 raise ValidationError("outcome-v2 finish requires --seal from outcome show")
-            return store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
+            finished = store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
+            return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
         if seal is not None:
             raise ValidationError("--seal applies to outcome-v2 dispatches")
         task_id, run_id = dispatch["task_id"], dispatch["run_id"]
@@ -408,13 +430,7 @@ def finish_dispatch(
                 wm.release_worker(worker["worker_id"])
             store.complete_mutation_receipt(finish_key, {"dispatch_id": dispatch_id})
 
-        run_completed = store.get_run(run_id)["status"] == "completed"
-        if not run_completed and len(store.list_tasks(run_id=run_id)) == 1:
-            try:
-                run_completed = store.complete_run(run_id)["status"] == "completed"
-            except ConflictError:
-                # An open gate or another run-level blocker can be addressed after verification.
-                pass
+        run_completed = _complete_single_task_run(store, run_id)
 
     return {
         "dispatch_id": dispatch_id, "task_id": task_id, "run_id": run_id,

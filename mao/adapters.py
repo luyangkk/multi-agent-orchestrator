@@ -11,9 +11,9 @@ import re
 import shlex
 from typing import Any, Mapping, Sequence
 
-from mao.errors import SafetyError, ValidationError
+from mao.errors import ConflictError, SafetyError, ValidationError
 from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, validate_safe_id
-from mao.outcome import canonical_json, digest
+from mao.outcome import canonical_json, declaration_path, digest
 
 DEFAULT_CLAUDE_PERMISSION_MODE = "dontAsk"
 SAFE_CLAUDE_PERMISSION_MODES = ("dontAsk", "plan", "acceptEdits", "auto")
@@ -38,8 +38,6 @@ CODEX_FIXED_OPTIONS = (
     "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
     "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
     "-c", "project_root_markers=[]",
-    "-c", "sandbox_workspace_write.writable_roots=[]",
-    "-c", "sandbox_workspace_write.network_access=false",
 )
 CODEX_EXEC_FLAGS = (
     ("--sandbox", "-s"), ("--cd", "-C"), ("--json",), ("--output-last-message", "-o"),
@@ -463,6 +461,7 @@ def build_worker_prompt(
     launch_token: str | None = None,
     read_only: bool = False,
     protocol: str = "one-v1",
+    outcome_file: str | None = None,
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
     brief_str = _require_non_empty(brief_path, "brief_path")
@@ -530,13 +529,24 @@ def build_worker_prompt(
 
     if protocol == "outcome-v2":
         lines.extend([
-            "   Request external effects through the coordinator. "
-            "Report any direct external write using its effect ID:",
+            "   Send the coordinator proposed effect IDs and idempotency keys for approval before execution. "
+            "Report any direct external write with its effect ID so the coordinator can record it:",
             f"     mao effect event {dispatch_str} --effect <effect-id> --state unmediated",
         ])
+        if read_only:
+            lines.append("   Include the outcome items and actual completion in your final message for coordinator declaration.")
+        else:
+            lines.extend([
+                f"3. Write the token-bound completion receipt to {effective_receipt} as JSON.",
+                "   Include dispatch_id, launch_token, outcome (succeeded or failed), summary, "
+                "files_changed (list of paths), and remaining_work.",
+                f"4. Write the separate outcome declaration to {outcome_file or declaration_path(task_dir_str, dispatch_str)} "
+                "as JSON with dispatch_id, launch_token, completion, and declaration (an object containing items).",
+                "   The coordinator ingests the files and reviews the outcome.",
+            ])
 
     lines.extend(
-        [] if read_only else
+        [] if read_only or protocol == "outcome-v2" else
         [
             (
                 "3. Completion receipt (mandatory on both success and failure when possible): "
@@ -890,7 +900,7 @@ def _build_generic_command(
 
 def _build_codex_command(
     *, binary: str | None, model: str | None, effort: str | None, sandbox: str,
-    workdir: str, last_message_file: str, prompt: str,
+    workdir: str, last_message_file: str, prompt: str, writable_roots: Sequence[str] = (),
 ) -> list[str]:
     exe = "codex" if binary is None else binary
     if (not isinstance(exe, str) or not exe or exe.startswith("-") or exe != exe.strip()
@@ -909,8 +919,15 @@ def _build_codex_command(
     cmd = [
         exe, "exec", "--sandbox", sandbox, "-C", workdir, "--json", "-o", last_message_file,
         "-c", 'approval_policy="never"', *CODEX_FIXED_OPTIONS,
+        "-c", f"sandbox_workspace_write.writable_roots={json.dumps(list(writable_roots), ensure_ascii=False)}",
+        "-c", "sandbox_workspace_write.network_access=false",
         "-c", f'projects.{project}.trust_level="untrusted"',
     ]
+    if writable_roots:
+        cmd.extend([
+            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        ])
     if model is not None:
         cmd.extend(["--model", model])
     if effort is not None:
@@ -949,6 +966,8 @@ def launch_paths(spec: Mapping[str, Any]) -> list[tuple[str, str, str]]:
         if path:
             path_host = "local" if role in ("log", "manifest") else host
             paths.append((role, path_host, path))
+    if spec.get("protocol") == "outcome-v2" and host == "local":
+        paths.append(("outcome", host, str(declaration_path(workdir, spec["dispatch_id"]))))
     if spec["adapter"] == "generic":
         for flag, value in _generic_outputs(spec["inner_command"]):
             if host == "local":
@@ -1053,17 +1072,9 @@ def render_launch_spec(
             details={"brief_path": brief_str},
         )
 
-    if host_str == "local":
-        receipt_file = str(Path(task_dir_str) / f"{dispatch_str}.receipt.json")
-    else:
-        receipt_file = str(PurePosixPath(task_dir_str) / f"{dispatch_str}.receipt.json")
     control_dir = Path(state_dir_str).absolute() / "specs"
     manifest_file = str(control_dir / f"wrk-{dispatch_str}.json")
     last_message_file = str(control_dir / f"{dispatch_str}.last-message.md") if adapter == "codex" else None
-    effective_log = os.path.abspath(log_file or str(
-        (Path(task_dir_str) if host_str == "local" else Path(state_dir_str) / "logs")
-        / f"{dispatch_str}.log"
-    ))
     codex_sandbox = "workspace-write" if sandbox is None else sandbox
     if adapter == "codex":
         if host_str != "local":
@@ -1079,9 +1090,30 @@ def render_launch_spec(
         raise ValidationError("--sandbox is supported by the Codex adapter")
     elif adapter != "generic" and command_template is not None:
         raise ValidationError("Command passthrough requires the generic adapter")
-    if protocol == "outcome-v2" and adapter in ("claude", "agy") and host_str == "local":
-        if os.path.realpath(task_dir_str) != os.path.realpath(workdir_str):
-            raise SafetyError(f"{adapter} would grant task_dir access outside the frozen workspace")
+    private_protocol = protocol == "outcome-v2" and host_str == "local" and (
+        adapter in ("claude", "agy") or (adapter == "codex" and codex_sandbox == "workspace-write")
+    )
+    additional_dir = task_dir_str
+    if private_protocol:
+        state_root = Path(state_dir_str).resolve()
+        protocol_parent = state_root / "protocols"
+        workspace_root = Path(workdir_str).resolve()
+        control_roots = ("protocols", "specs", "logs", "effect-locks", "effect-mock", "effect-command")
+        if (state_root.is_relative_to(workspace_root)
+                or workspace_root in (state_root / "one", Path("/tmp").resolve())
+                or any(workspace_root.is_relative_to(state_root / name) for name in control_roots)):
+            raise SafetyError("Choose an outcome-v2 workspace outside shared control and temporary directories")
+        if protocol_parent.is_symlink():
+            raise SafetyError(f"Refused symlinked protocol directory: {protocol_parent}")
+        protocol_dir = protocol_parent / dispatch_str
+        if os.path.lexists(protocol_dir):
+            raise ConflictError(f"Refused pre-existing protocol directory: {protocol_dir}")
+        additional_dir = str(protocol_dir)
+
+    path_type = Path if host_str == "local" else PurePosixPath
+    receipt_file = str(path_type(additional_dir) / f"{dispatch_str}.receipt.json")
+    logs_dir = Path(task_dir_str) if host_str == "local" and not private_protocol else Path(state_dir_str) / "logs"
+    effective_log = os.path.abspath(log_file or str(logs_dir / f"{dispatch_str}.log"))
 
     normalized_prefix = _normalize_prompt_prefix(prompt_prefix)
     token_clean = (
@@ -1102,6 +1134,7 @@ def render_launch_spec(
         prompt_prefix=normalized_prefix,
         launch_token=token_clean,
         protocol=protocol,
+        outcome_file=str(declaration_path(workdir_str, dispatch_str)) if protocol == "outcome-v2" else None,
         read_only=(
             (adapter == "codex" and codex_sandbox == "read-only")
             or (adapter == "generic" and protocol == "outcome-v2")
@@ -1118,7 +1151,7 @@ def render_launch_spec(
         ) = _build_claude_command(
             binary=binary,
             prompt=prompt,
-            task_dir=task_dir_str,
+            task_dir=additional_dir,
             model=model,
             effort=effort,
             permission_mode=permission_mode,
@@ -1137,7 +1170,7 @@ def render_launch_spec(
         ) = _build_agy_command(
             binary=binary,
             prompt=prompt,
-            task_dir=task_dir_str,
+            task_dir=additional_dir,
             model=model,
             effort=effort,
             permission_mode=permission_mode,
@@ -1150,6 +1183,7 @@ def render_launch_spec(
         inner_command = _build_codex_command(
             binary=binary, model=model, effort=effort, sandbox=codex_sandbox, workdir=workdir_str,
             last_message_file=last_message_file, prompt=prompt,
+            writable_roots=(additional_dir,) if private_protocol else (),
         )
         eff_mode, eff_allowed, eff_disallowed, skip_perms = None, [], [], False
     else:
@@ -1234,7 +1268,7 @@ def render_launch_spec(
         launch_token=token_clean,
     )
     assert_distinct_launch_paths(launch_paths(spec.to_dict()))
-    if protocol == "outcome-v2" and adapter == "codex" and codex_sandbox == "workspace-write" and result_file:
-        if os.path.commonpath([workdir_str, os.path.realpath(result_file)]) != workdir_str:
-            raise SafetyError("Codex outcome-v2 result path must be inside the writable workspace")
+    if protocol == "outcome-v2" and "workspace-write" in spec.descriptor.capabilities and result_file:
+        if not Path(result_file).resolve().is_relative_to(Path(workdir_str).resolve()):
+            raise SafetyError("Outcome-v2 result path must be inside the writable workspace")
     return spec

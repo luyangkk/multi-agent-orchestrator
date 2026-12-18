@@ -109,7 +109,7 @@ class EffectBroker:
 def audit_digest(audit_id: Any) -> str | None:
     if audit_id is None:
         return None
-    if not isinstance(audit_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", audit_id):
+    if not isinstance(audit_id, str) or not re.fullmatch(r"[A-Za-z0-9/+][A-Za-z0-9._:/+=-]{0,199}", audit_id):
         raise ValidationError("Invalid effect audit ID")
     return outcome.digest(audit_id)
 

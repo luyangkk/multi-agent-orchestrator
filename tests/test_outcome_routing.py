@@ -19,9 +19,8 @@ from tests.test_general_routing import RoutingTest
 from tests.test_selector import BUILD, empty, pair, requirement
 
 
-CLI = Path(__file__).resolve().parents[1] / "bin" / "mao"
 FIXTURE = '''\
-import json, os, subprocess, sys
+import json, os, sys
 from pathlib import Path
 
 result = Path(os.environ["MAO_RESULT_FILE"])
@@ -36,13 +35,9 @@ Path(sys.argv[sys.argv.index("-o") + 1]).write_text("fixture final message\\n")
 dispatch = os.environ["MAO_DISPATCH_ID"]
 claim = {"items": [{"id": item, "ref": result.name}]}
 completion = "partial" if "PARTIAL" in brief else "complete"
-if result.parent.parent.name == "one":
-    path = result.with_name(dispatch + ".outcome.json")
-    path.write_text(json.dumps(dict(dispatch_id=dispatch, launch_token=os.environ["MAO_LAUNCH_TOKEN"],
-                                    completion=completion, declaration=claim)))
-else:
-    subprocess.run([sys.executable, CLI, "outcome", "declare", dispatch, "--completion", completion,
-                    "--value", json.dumps(claim), "--json"], check=True, capture_output=True)
+path = Path.cwd() / (dispatch + ".outcome.json")
+path.write_text(json.dumps(dict(dispatch_id=dispatch, launch_token=os.environ["MAO_LAUNCH_TOKEN"],
+                                completion=completion, declaration=claim)))
 receipt = {"dispatch_id": dispatch, "launch_token": os.environ["MAO_LAUNCH_TOKEN"],
            "outcome": "succeeded", "summary": "fixture claim", "files_changed": [result.name]}
 Path(os.environ["MAO_RECEIPT_FILE"]).write_text(json.dumps(receipt))
@@ -58,7 +53,7 @@ class OutcomeRoutingTest(RoutingTest):
         self.addCleanup(scope.stop)
         self.store = MaoStore(self.state)
         self.binary = self.root / "fixture-codex"
-        self.binary.write_text(f"#!{sys.executable}\nCLI = {str(CLI)!r}\n" + FIXTURE)
+        self.binary.write_text(f"#!{sys.executable}\n" + FIXTURE)
         self.binary.chmod(0o700)
         registry.import_site(self.store, pair()["site"])
 
@@ -84,6 +79,7 @@ class OutcomeRoutingTest(RoutingTest):
         result = self.cli("worker", "start", "--task", task["task_id"], "--agent", "codex", "--binary",
                           str(self.binary), "--protocol", "outcome-v2", "--workspace-id", name, "--wait")
         self.assertEqual(result["worker"]["exit_code"], 0)
+        self.assertEqual(self.cli("outcome", "ingest", result["dispatch"]["dispatch_id"])["state"], "pending")
         return result["dispatch"]
 
     def one_attempt(self, profile):
@@ -178,6 +174,60 @@ class OutcomeRoutingTest(RoutingTest):
                 self.assertEqual(self.store.get_task(downstream)["status"], "pending")
                 self.assertEqual(self.store.get_workspace(name)["claims"][0]["state"], "active")
 
+    def test_one_v2_wait_reports_abnormal_exit(self):
+        self.binary.write_text(f"#!{sys.executable}\nraise SystemExit(23)\n")
+        result = self.cli("dispatch", "one", "--protocol", "outcome-v2", "--profile", "report", "--agent", "codex",
+                          "--binary", str(self.binary), "--text", "Fixture", "--wait")
+        self.assertEqual(self.store.get_worker(result["dispatch_id"])["exit_code"], 23)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("worker read", result["next_command"])
+
+    def test_one_v2_finish_completes_the_single_task_run(self):
+        dispatch = self.one_attempt("report")
+        key = dispatch["dispatch_id"]
+        receipt = Path(dispatch["receipt_file"])
+        self.assertEqual(receipt.parent, self.state.resolve() / "protocols" / key)
+        self.assertIn(str(receipt), (Path(dispatch["task_dir"]) / "TASK.md").read_text())
+        self.assertTrue(receipt.is_file())
+        seal = self.observe_and_review(key, "file_set")
+        args = ("dispatch", "finish", key, "--seal", seal, "--notes", "Independent fixture review")
+        finished = self.cli(*args)
+        self.assertEqual(self.store.get_run(dispatch["run_id"])["status"], "completed")
+        self.assertTrue(finished["run_completed"])
+        self.assertEqual(self.cli(*args), finished)
+
+    def test_one_v2_finish_replays_after_run_completion_conflict(self):
+        dispatch = self.one_attempt("report")
+        key, run_id = dispatch["dispatch_id"], dispatch["run_id"]
+        seal = self.observe_and_review(key, "file_set")
+        args = ("dispatch", "finish", key, "--seal", seal, "--notes", "Independent fixture review")
+        with patch.object(MaoStore, "complete_run", side_effect=RuntimeError("fixture unexpected failure")):
+            self.assertEqual(self.cli(*args, code=1)["message"], "fixture unexpected failure")
+        self.assertEqual(self.store.get_dispatch(key)["status"], "unverified")
+        with patch.object(MaoStore, "complete_run", side_effect=ConflictError("fixture completion conflict")):
+            finished = self.cli(*args)
+        self.assertEqual(finished["decision"], "accepted")
+        self.assertFalse(finished["run_completed"])
+        self.assertEqual(self.store.get_run(run_id)["status"], "active")
+        replayed = self.cli(*args)
+        self.assertEqual(replayed, {**finished, "run_completed": True})
+        self.assertEqual(self.store.get_run(run_id)["status"], "completed")
+
+    def test_rejected_v2_shadow_sample_is_refuted(self):
+        dispatch = self.one_attempt("report")
+        key = dispatch["dispatch_id"]
+        req = {**requirement(), "task_family": "report",
+               "task_spec": task_profiles.render_profile("report", dispatch["task_id"])}
+        picked = plan(req, "v2", pair())
+        comparison = record_comparison(
+            self.store, plan_data=picked, dispatch_id=key,
+            actual_path=picked["PICK"]["path"], actual_roles=picked["PICK"]["roles"],
+        )
+        self.store.reject_dispatch(key, reason="independently rejected")
+        with self.assertRaisesRegex(ConflictError, "recorded outcome-v2 settlement"):
+            record_outcome(self.store, comparison["comparison_id"], outcome="unverified")
+        self.assertEqual(record_outcome(self.store, comparison["comparison_id"], outcome="refuted")["outcome"], "refuted")
+
     def test_profiles_and_v2_plan_shadow_metadata_and_freeze(self):
         names = {"report", "coding", "batch", "review", "ops", "comms", "media", "long-running"}
         self.assertEqual(set(self.cli("task", "profile", "list")["profiles"]), names)
@@ -188,6 +238,8 @@ class OutcomeRoutingTest(RoutingTest):
             task_profiles.validate_profile(spec)
         with self.assertRaises(ValidationError):
             task_profiles.render_profile("report", "/configured/path")
+        with self.assertRaisesRegex(ValidationError, "Unknown TaskSpec profile"):
+            task_profiles.validate_profile({**spec, "profile": "reprot"})
         for override in ({"workspace": {"kind": "task_dir", "access": "write", "ref": "/fixture"}},
                          {"checks": [{"id": "review", "kind": "reviewer", "required": True,
                                       "params": {"argv": ["fixture"]}}]}):

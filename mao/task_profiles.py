@@ -62,9 +62,11 @@ def render_profile(name: str, workspace_ref: str) -> dict[str, Any]:
 def validate_profile(spec: dict[str, Any]) -> None:
     """Enforce the minimum contract of a built-in label on a canonical TaskSpec."""
     name = spec.get("profile")
+    if name is None:
+        return
     template = _templates().get(name)
     if template is None:
-        return
+        raise ValidationError(f"Unknown TaskSpec profile {name!r}")
     for key, value in template["workspace"].items():
         if spec["workspace"][key] != value:
             raise ValidationError(f"Profile {name!r} requires workspace.{key}={value!r}")

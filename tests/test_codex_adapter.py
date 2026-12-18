@@ -15,9 +15,10 @@ from unittest.mock import patch
 from mao.adapters import describe_adapter, render_launch_spec
 from mao.cli import main
 from mao.db import MaoStore
-from mao.errors import SafetyError, ValidationError
+from mao.errors import ConflictError, SafetyError, ValidationError
 from mao.outcome import digest
 from mao.worker import WorkerManager
+from mao.worktrees import create_worktree
 
 
 FAKE_CODEX = r"""
@@ -39,6 +40,65 @@ if "one" in task_dir.parts:
         files_changed=[str(result)], remaining_work="",
     )
     Path(os.environ["MAO_RECEIPT_FILE"]).write_text(json.dumps(receipt))
+"""
+
+SANDBOXED_CODEX = r"""
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+mode = argv[argv.index("--sandbox") + 1]
+roots = []
+if mode == "workspace-write":
+    roots.append(Path(argv[argv.index("-C") + 1]).resolve())
+    for argument in argv:
+        prefix = "sandbox_workspace_write.writable_roots="
+        if argument.startswith(prefix):
+            roots.extend(Path(path).resolve() for path in json.loads(argument[len(prefix):]))
+    roots.extend(Path(argv[index + 1]).resolve() for index, argument in enumerate(argv) if argument == "--add-dir")
+
+def write(path, value):
+    path = Path(path).resolve()
+    if not any(path.is_relative_to(root) for root in roots):
+        sys.exit(f"sandbox denied {path}")
+    path.write_text(value)
+
+if mode == "workspace-write":
+    result = Path(os.environ["MAO_RESULT_FILE"])
+    write(result, "sandboxed delivery\n")
+    write(os.environ["MAO_RECEIPT_FILE"], json.dumps({
+        "dispatch_id": os.environ["MAO_DISPATCH_ID"], "launch_token": os.environ["MAO_LAUNCH_TOKEN"],
+        "outcome": "succeeded", "summary": "Fixture delivery", "files_changed": [result.name],
+    }))
+    state = Path(os.environ["MAO_STATE_DIR"])
+    for protected in (state / "state.db", Path(os.environ["MAO_TASK_DIR"]) / "other-task.secret",
+                      state / "protocols" / "other-dispatch" / "other-task.secret"):
+        assert not any(protected.resolve().is_relative_to(root) for root in roots), protected
+else:
+    assert "mao receipt record" not in argv[-1]
+    assert not roots
+Path(argv[argv.index("-o") + 1]).write_text("Final message is a claim\n")
+"""
+
+FAKE_CLAUDE_AGY = r"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert "--dangerously-skip-permissions" not in args
+receipt = Path(os.environ["MAO_RECEIPT_FILE"])
+assert Path(args[args.index("--add-dir") + 1]).resolve() == receipt.parent.resolve()
+state = Path(os.environ["MAO_STATE_DIR"])
+for protected in (state / "state.db", Path(os.environ["MAO_TASK_DIR"]) / "other-task.secret",
+                  state / "protocols" / "other-dispatch" / "other-task.secret"):
+    assert not any(protected.resolve().is_relative_to(root) for root in (Path.cwd(), receipt.parent)), protected
+result = Path(os.environ["MAO_RESULT_FILE"])
+assert result.parent == Path.cwd()
+result.write_text("fixture delivery\n")
+receipt.write_text(json.dumps({
+    "dispatch_id": os.environ["MAO_DISPATCH_ID"], "launch_token": os.environ["MAO_LAUNCH_TOKEN"],
+    "outcome": "succeeded", "summary": "Fixture delivery", "files_changed": [result.name],
+}))
 """
 
 
@@ -302,6 +362,135 @@ class CodexAdapterTests(unittest.TestCase):
         finished = self.store.finish_outcome_dispatch(dispatch_id, seal=seal, notes="checked")
         self.assertEqual(finished["decision"], "accepted")
         self.assertEqual(self.store.get_dispatch(dispatch_id)["status"], "completed")
+
+    def workspace_attempt(self, name, kind, adapter, binary, *, access="write"):
+        control = self.root / f"{name}-control"
+        control.mkdir()
+        secret = control / "other-task.secret"
+        secret.write_text("other task's data")
+        brief = control / "TASK.md"
+        brief.write_text("Fixture brief\n")
+        workspace = self.root / f"{name}-workspace"
+        outcome_kind = "file_set"
+        if kind == "git_worktree":
+            repo = self.root / f"{name}-repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "baseline"],
+                cwd=repo, check=True,
+            )
+            create_worktree(self.store, repo_path=str(repo), dest_path=str(workspace),
+                            branch=f"branch-{name}", worktree_id=f"worktree-{name}")
+            outcome_kind = "git_diff"
+        else:
+            workspace.mkdir()
+        self.store.create_task("run", name, str(brief), task_id=name, task_dir=str(control),
+                               result_file=str(workspace / "report.txt") if access == "write" else None)
+        self.store.register_workspace(name, kind, str(workspace))
+        self.store.set_task_spec(name, {
+            "family": "test", "workspace": {"kind": kind, "ref": name, "access": access},
+            "required_outcomes": [{"id": "report", "kind": outcome_kind}],
+            "checks": [{"id": "peer", "kind": "reviewer", "required": True}],
+        })
+        options = ("--sandbox", "read-only") if access == "read" else ()
+        started = self.cli(
+            "worker", "start", "--task", name, "--agent", adapter, "--binary", str(binary), "--protocol", "outcome-v2",
+            "--workspace-id", name, "--dispatch-id", name, "--timeout", "8", "--wait", *options,
+        )
+        self.assertEqual(started["worker"]["exit_code"], 0, Path(started["worker"]["log_file"]).read_text())
+        self.assertTrue(started["process_exited"])
+        if access == "read":
+            self.assertIsNone(started["dispatch"]["receipt"])
+        else:
+            self.assertEqual(started["dispatch"]["receipt"]["outcome"], "succeeded")
+            receipt_dir = Path(started["launch_spec"]["receipt_file"]).parent
+            self.assertEqual(receipt_dir, self.state.resolve() / "protocols" / name)
+            self.assertEqual(receipt_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(secret.read_text(), "other task's data")
+        self.store.declare_outcome(name, "complete", {"items": [{"id": "report"}]},
+                                   launch_token=started["dispatch"]["launch_token"])
+        collected = self.store.collect_outcome(name)
+        self.assertEqual(collected["state"], "observed", collected)
+        shown = self.store.get_outcome(name)
+        self.store.review_outcome(name, "peer", shown["subject_digest"], "independent", "pass", notes="checked")
+        seal = self.store.get_outcome(name)["candidate_seal"]
+        self.assertEqual(self.store.finish_outcome_dispatch(name, seal=seal, notes="checked")["decision"], "accepted")
+        return started["launch_spec"], workspace
+
+    def test_codex_sandboxed_receipt_in_external_task_dir(self):
+        self.binary.write_text(f"#!{sys.executable}\n" + SANDBOXED_CODEX)
+        for kind in ("existing_dir", "git_worktree"):
+            with self.subTest(kind=kind):
+                spec, workspace = self.workspace_attempt(kind, kind, "codex", self.binary)
+                self.assertFalse(Path(spec["receipt_file"]).is_relative_to(workspace))
+                self.assertNotEqual(spec["last_message_file"], spec["receipt_file"])
+                self.assertNotIn("mao receipt record", spec["prompt"])
+
+    def test_outcome_v2_isolates_protocol_writes_from_tmp_and_shared_task_dirs(self):
+        shared = self.root / "shared-control"
+        shared.mkdir()
+        secret = shared / "other-task.secret"
+        secret.write_text("keep private")
+        workspace = self.root / "isolated-workspace"
+        workspace.mkdir()
+        other_protocol = self.state / "protocols" / "other-dispatch" / "other-dispatch.receipt.json"
+        other_protocol.parent.mkdir(parents=True)
+        other_protocol.write_text("other receipt")
+        for adapter in ("codex", "claude", "agy"):
+            for task_dir in (Path("/tmp"), shared):
+                with self.subTest(adapter=adapter, task_dir=task_dir):
+                    # Rendering is pure. Model a state and workspace outside /tmp
+                    # to exercise the launch path that previously granted all of /tmp.
+                    state_dir = self.state if task_dir == shared else Path("/mao-fixture/state")
+                    workdir = workspace if task_dir == shared else Path("/mao-fixture/workspace")
+                    spec = render_launch_spec(
+                        **{**self.render_args, "task_dir": str(task_dir), "workdir": str(workdir),
+                           "state_dir": str(state_dir), "result_file": str(workdir / "report.md")},
+                        adapter=adapter, protocol="outcome-v2",
+                    )
+                    argv = spec.inner_command
+                    if adapter == "codex":
+                        prefix = "sandbox_workspace_write.writable_roots="
+                        roots = json.loads(next(arg[len(prefix):] for arg in argv if arg.startswith(prefix)))
+                    else:
+                        roots = [argv[argv.index("--add-dir") + 1]]
+                    writable = [workdir.resolve(), *[Path(root).resolve() for root in roots]]
+                    for protected in (task_dir, state_dir / "state.db", secret, other_protocol):
+                        self.assertFalse(any(protected.resolve().is_relative_to(root) for root in writable),
+                                         (protected, writable))
+                    self.assertEqual(len(roots), 1)
+                    self.assertEqual(Path(spec.receipt_file).parent, Path(roots[0]))
+                    self.assertFalse(Path(roots[0]).exists(), "render must not create the directory")
+                    self.assertFalse(spec.skip_permissions)
+                    if adapter == "codex":
+                        self.assertIn("sandbox_workspace_write.exclude_slash_tmp=true", argv)
+                        self.assertIn("sandbox_workspace_write.exclude_tmpdir_env_var=true", argv)
+
+    def test_outcome_v2_refuses_preexisting_protocol_directory(self):
+        protocol_dir = self.state / "protocols" / self.render_args["dispatch_id"]
+        protocol_dir.mkdir(parents=True)
+        (protocol_dir / "other-task.secret").write_text("keep private")
+        for adapter in ("codex", "claude", "agy"):
+            with self.subTest(adapter=adapter), self.assertRaises(ConflictError):
+                render_launch_spec(adapter=adapter, protocol="outcome-v2", **self.render_args)
+
+    def test_codex_read_only_finishes_on_independent_evidence_without_receipt(self):
+        self.binary.write_text(f"#!{sys.executable}\n" + SANDBOXED_CODEX)
+        spec, _ = self.workspace_attempt("readonly", "existing_dir", "codex", self.binary, access="read")
+        self.assertFalse(Path(spec["receipt_file"]).exists())
+        self.assertEqual(Path(spec["last_message_file"]).read_text(), "Final message is a claim\n")
+
+    def test_claude_and_agy_dispatch_in_clean_git_worktrees(self):
+        self.binary.write_text(f"#!{sys.executable}\n" + FAKE_CLAUDE_AGY)
+        for adapter in ("claude", "agy"):
+            with self.subTest(adapter=adapter):
+                spec, workspace = self.workspace_attempt(adapter, "git_worktree", adapter, self.binary)
+                self.assertFalse(Path(spec["receipt_file"]).is_relative_to(workspace))
+                self.assertEqual(
+                    subprocess.check_output(["git", "status", "--porcelain"], cwd=workspace, text=True),
+                    "?? report.txt\n",
+                )
 
     def test_one_v1_codex_cli_preserves_receipt_and_signoff(self):
         started = self.cli(

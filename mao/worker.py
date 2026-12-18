@@ -18,6 +18,7 @@ from mao._supervisor import (
     _safe_getpgid,
     ingest_receipt_file_if_present,
     is_pid_alive,
+    local_worker_receipt_file,
     reconcile_stranded_worker,
     settle_exited_worker,
     terminate_process_group,
@@ -120,6 +121,7 @@ def compute_worker_next_action(
     liveness: str,
     pid_alive: bool,
     pgid_alive: bool | None = None,
+    dispatch: dict[str, Any] | None = None,
 ) -> list[str] | None:
     """Compute conditional next CLI command for a worker (or None when no action is owed)."""
     status = worker["status"]
@@ -129,6 +131,13 @@ def compute_worker_next_action(
     if status == "released":
         return None
     if status == "stalled":
+        return ["mao", "worker", "read", worker_id]
+    if (
+        status in TERMINAL_WORKER_STATUSES and liveness == "exited" and not group_alive and not term_pending
+        and dispatch and dispatch.get("protocol") == "outcome-v2" and dispatch["status"] not in ("completed", "failed")
+    ):
+        if status == "exited" and worker["exit_code"] == 0 and worker["termination_reason"] == "normal_exit":
+            return ["mao", "outcome", "show", worker["dispatch_id"]]
         return ["mao", "worker", "read", worker_id]
     if status in ("exited", "stopped", "timed_out"):
         if group_alive or term_pending:
@@ -571,6 +580,10 @@ class WorkerManager:
         try:
             assert_distinct_launch_paths(launch_paths(supervisor_payload))
             ensure_private_dir(specs_dir, reject_symlink=True)
+            if spec.protocol == "outcome-v2" and "workspace-write" in spec.descriptor.capabilities:
+                protocol_dir = Path(spec.receipt_file).parent
+                ensure_private_dir(protocol_dir.parent, reject_symlink=True)
+                protocol_dir.mkdir(mode=0o700)
             managed_logs_dir = Path(canonicalize_local_path(str(self.store.state_dir), "state_dir")) / "logs"
             if Path(effective_log_file).parent == managed_logs_dir:
                 ensure_private_dir(managed_logs_dir, reject_symlink=True)
@@ -787,6 +800,7 @@ class WorkerManager:
         settled = (
             worker["status"] not in ACTIVE_WORKER_STATUSES
             and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
+            and not (dispatch.get("protocol") == "outcome-v2" and dispatch["status"] == "unverified")
         )
         term_pending = bool(worker.get("termination_pending"))
         group_alive = bool(ref["pid_alive"] or ref["pgid_alive"])
@@ -1177,14 +1191,7 @@ class WorkerManager:
                 and (worker.get("supervisor_pid") is None or not sup_alive)
             ):
                 disp = self.store.get_dispatch(dispatch_id)
-                receipt_file = (
-                    str(
-                        Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
-                        / f"{dispatch_id}.receipt.json"
-                    )
-                    if is_local
-                    else None
-                )
+                receipt_file = local_worker_receipt_file(self.store, worker, disp)
                 now_lost = utc_now_iso()
                 exited_res = settle_exited_worker(
                     self.store,
@@ -1210,14 +1217,6 @@ class WorkerManager:
         ):
             now = utc_now_iso()
             disp = self.store.get_dispatch(dispatch_id)
-            receipt_file = (
-                str(
-                    Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
-                    / f"{dispatch_id}.receipt.json"
-                )
-                if is_local
-                else None
-            )
             # Ingest any already-written receipt BEFORE claiming 'timed_out', since
             # record_receipt fences timed_out workers. Isolate parsing/recording errors
             # so mandatory timeout settlement and process termination always run.
@@ -1229,7 +1228,7 @@ class WorkerManager:
                     dispatch_id=dispatch_id,
                     task_id=worker["task_id"],
                     run_id=worker["run_id"],
-                    receipt_file=receipt_file,
+                    receipt_file=local_worker_receipt_file(self.store, worker, disp),
                 )
             except Exception:
                 try:
@@ -1326,7 +1325,7 @@ class WorkerManager:
             disp_curr = self.store.get_dispatch(dispatch_id)
             dispatch_settled = (
                 disp_curr["status"] in TERMINAL_DISPATCH_STATUSES
-                or self.store.has_receipt(dispatch_id)
+                or (disp_curr.get("protocol", "one-v1") == "one-v1" and self.store.has_receipt(dispatch_id))
             )
             if dispatch_settled:
                 stalled = False
@@ -1454,8 +1453,10 @@ class WorkerManager:
                             except ConflictError:
                                 worker = self.store.get_worker(worker_id)
 
+        dispatch = None
         if worker["status"] in TERMINAL_WORKER_STATUSES:
-            worker = reconcile_stranded_worker(self.store, worker_id)["worker"]
+            reconciled = reconcile_stranded_worker(self.store, worker_id)
+            worker, dispatch = reconciled["worker"], reconciled["dispatch"]
 
         has_receipt = self.store.has_receipt(dispatch_id)
         self._reap_finished_supervisors()
@@ -1474,6 +1475,7 @@ class WorkerManager:
             liveness=liveness,
             pid_alive=pid_alive,
             pgid_alive=pgid_alive,
+            dispatch=dispatch,
         )
         process_exited = bool(
             liveness == "exited"
