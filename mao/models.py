@@ -14,7 +14,7 @@ from typing import Any
 
 from mao.errors import SafetyError, ValidationError
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 15
 
 SCARCITY = ("low", "medium", "high")
 
@@ -79,7 +79,7 @@ GATE_CATEGORIES = (
 )
 RECEIPT_OUTCOMES = ("succeeded", "failed")
 VERIFICATION_STATUSES = ("unverified", "verified", "internal-only")
-ADAPTER_NAMES = ("claude", "agy", "generic")
+ADAPTER_NAMES = ("claude", "agy", "codex", "generic")
 
 DEFAULT_TIMEOUT_SEC = 1800
 DEFAULT_STALL_TIMEOUT_SEC = 300

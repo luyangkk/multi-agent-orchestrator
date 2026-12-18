@@ -78,6 +78,8 @@ class PreflightTest(RoutingTest):
                 'case "$1" in\n'
                 f'--version) echo "{version} PRIVATE_VERSION" ;;\n'
                 f'--help) echo "{help_text} PRIVATE_HELP" >&2 ;;\n'
+                'exec) test "$2" = --help && echo "--sandbox read-only workspace-write -C --json -o '
+                '--skip-git-repo-check --ignore-user-config --ignore-rules --disable -c -m PRIVATE_HELP" ;;\n'
                 '*) exit 1 ;;\nesac\n',
                 encoding="utf-8",
             )

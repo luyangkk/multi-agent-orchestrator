@@ -19,6 +19,12 @@ from tempfile import TemporaryDirectory
 import threading
 from typing import Any, Callable, Iterator
 
+from mao import outcome as outcome_v2
+from mao import effects, outcome_git, outcome_providers, task_profiles
+from mao.outcome_files import CollectionError, read_structured, relative_paths
+from mao.adapters import (
+    LaunchSpec, assert_distinct_launch_paths, describe_adapter, launch_paths, validate_launch_requirements,
+)
 from mao.errors import (
     BlockedError,
     ConflictError,
@@ -39,6 +45,7 @@ from mao.models import (
     FAILURE_CLASSES,
     GATE_CATEGORIES,
     GATE_STATUSES,
+    MAX_RECEIPT_FILE_BYTES,
     MESSAGE_KINDS,
     QUESTION_STATUSES,
     RECEIPT_OUTCOMES,
@@ -156,7 +163,7 @@ def _format_breaker_error(
         details=details,
     )
 
-_DISPATCHES_TABLE_SQL = """
+_V11_DISPATCHES_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS dispatches (
         dispatch_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL REFERENCES tasks(task_id),
@@ -181,7 +188,7 @@ _DISPATCHES_TABLE_SQL = """
     )
 """
 
-_WORKERS_TABLE_SQL = """
+_V11_WORKERS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS workers (
         worker_id TEXT PRIMARY KEY,
         dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id),
@@ -222,6 +229,179 @@ _WORKERS_TABLE_SQL = """
         worktree_claim_id INTEGER REFERENCES worktree_claims(claim_id)
     )
 """
+
+_DISPATCH_BINDING_COLUMNS = (
+    "protocol", "spec_version", "spec_sha", "task_md_sha", "workspace_id",
+    "generation", "launch_spec_hash",
+)
+_DISPATCHES_TABLE_SQL = _V11_DISPATCHES_TABLE_SQL.replace(
+    "prior_worker_override_json TEXT",
+    """prior_worker_override_json TEXT,
+        protocol TEXT NOT NULL DEFAULT 'one-v1' CHECK(protocol IN ('one-v1','outcome-v2')),
+        spec_version INTEGER CHECK(spec_version > 0),
+        spec_sha TEXT CHECK(length(spec_sha) = 64),
+        task_md_sha TEXT CHECK(length(task_md_sha) = 64),
+        workspace_id TEXT REFERENCES workspaces(id),
+        generation INTEGER CHECK(generation > 0),
+        launch_spec_hash TEXT CHECK(length(launch_spec_hash) = 64),
+        launch_spec_json TEXT,
+        FOREIGN KEY (task_id, spec_version) REFERENCES task_specs(task_id, version),
+        CHECK(protocol = 'one-v1' OR (
+            spec_version IS NOT NULL AND spec_sha IS NOT NULL AND task_md_sha IS NOT NULL
+            AND workspace_id IS NOT NULL AND generation IS NOT NULL AND launch_spec_hash IS NOT NULL
+            AND launch_token IS NOT NULL AND upstream_dispatches_json IS NOT NULL
+        ))""",
+)
+_WORKERS_TABLE_SQL = _V11_WORKERS_TABLE_SQL.replace(
+    "'claude','agy','generic'", "'claude','agy','codex','generic'"
+)
+
+_EFFECT_EVENTS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS effect_events (
+        id INTEGER PRIMARY KEY,
+        dispatch_id TEXT NOT NULL,
+        effect_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('planned','approved','in_flight','confirmed','failed','unknown',
+                                           'unmediated','succeeded','verified')),
+        actor TEXT NOT NULL,
+        event_json TEXT NOT NULL,
+        observation_id INTEGER REFERENCES observations(id),
+        observation_floor INTEGER CHECK(observation_floor >= 0),
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (dispatch_id, effect_id) REFERENCES effect_intents(dispatch_id, effect_id)
+    )
+    """
+
+_OUTCOME_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS task_specs (
+        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+        version INTEGER NOT NULL CHECK(version > 0),
+        spec_json TEXT NOT NULL,
+        spec_sha TEXT NOT NULL CHECK(length(spec_sha) = 64),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, version)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('task_dir','existing_dir','git_worktree','remote_host','container')),
+        host TEXT NOT NULL,
+        root TEXT NOT NULL,
+        identity_json TEXT NOT NULL,
+        generation INTEGER NOT NULL CHECK(generation > 0),
+        provider TEXT NOT NULL,
+        provider_version TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workspace_claims (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+        dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id),
+        generation INTEGER NOT NULL CHECK(generation > 0),
+        state TEXT NOT NULL CHECK(state IN ('active','released')),
+        claimed_at TEXT NOT NULL,
+        released_at TEXT,
+        CHECK((state = 'active') = (released_at IS NULL)),
+        PRIMARY KEY (workspace_id, dispatch_id, generation)
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_claims_active
+    ON workspace_claims(workspace_id) WHERE state = 'active'
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workspace_baselines (
+        dispatch_id TEXT PRIMARY KEY REFERENCES workspace_claims(dispatch_id),
+        root TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS outcome_merge_checks (
+        plan_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS outcomes (
+        dispatch_id TEXT PRIMARY KEY REFERENCES dispatches(dispatch_id),
+        completion TEXT NOT NULL CHECK(completion IN ('complete','no_op','partial','failed','unknown')),
+        declared_json TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','collecting','observed','collection_error','sealed')),
+        revision INTEGER NOT NULL CHECK(revision > 0),
+        seal TEXT CHECK(length(seal) = 64),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS observations (
+        id INTEGER PRIMARY KEY,
+        dispatch_id TEXT NOT NULL REFERENCES outcomes(dispatch_id),
+        item_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision > 0),
+        collector TEXT NOT NULL,
+        collector_version TEXT NOT NULL,
+        digest TEXT NOT NULL CHECK(length(digest) = 64),
+        payload_json TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_observations_dispatch ON observations(dispatch_id, id)",
+    """
+    CREATE TRIGGER IF NOT EXISTS observations_no_replace BEFORE INSERT ON observations
+    WHEN EXISTS (SELECT 1 FROM observations WHERE id = NEW.id)
+    BEGIN SELECT RAISE(ABORT, 'observations are append-only'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS observations_no_update BEFORE UPDATE ON observations
+    BEGIN SELECT RAISE(ABORT, 'observations are append-only'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS observations_no_delete BEFORE DELETE ON observations
+    BEGIN SELECT RAISE(ABORT, 'observations are append-only'); END
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reviews (
+        id INTEGER PRIMARY KEY,
+        dispatch_id TEXT NOT NULL REFERENCES outcomes(dispatch_id),
+        check_id TEXT NOT NULL,
+        subject_digest TEXT NOT NULL CHECK(length(subject_digest) = 64),
+        reviewer TEXT NOT NULL CHECK(reviewer != dispatch_id),
+        verdict TEXT NOT NULL CHECK(verdict IN ('pass','fail','waived')),
+        notes TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_reviews_dispatch ON reviews(dispatch_id, id)",
+    """
+    CREATE TABLE IF NOT EXISTS effect_intents (
+        dispatch_id TEXT NOT NULL REFERENCES dispatches(dispatch_id),
+        effect_id TEXT NOT NULL,
+        intent_json TEXT NOT NULL,
+        intent_sha TEXT NOT NULL CHECK(length(intent_sha) = 64),
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (dispatch_id, effect_id)
+    )
+    """,
+    _EFFECT_EVENTS_TABLE_SQL,
+    "CREATE INDEX IF NOT EXISTS idx_effect_events_intent ON effect_events(dispatch_id, effect_id, id)",
+    """
+    CREATE TABLE IF NOT EXISTS outcome_settlements (
+        dispatch_id TEXT PRIMARY KEY REFERENCES dispatches(dispatch_id),
+        decision TEXT NOT NULL CHECK(decision IN ('accepted','rejected')),
+        input_sha TEXT NOT NULL CHECK(length(input_sha) = 64),
+        result_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+)
 
 _QUESTIONS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS questions (
@@ -313,6 +493,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (task_id, depends_on_task_id)
     )
     """,
+    *_OUTCOME_SCHEMA_STATEMENTS,
     _DISPATCHES_TABLE_SQL,
     _WORKERS_TABLE_SQL,
     """
@@ -364,7 +545,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK(verification_status IN ('unverified','verified','internal-only')),
         verification_notes TEXT,
         created_at TEXT NOT NULL,
-        verified_at TEXT
+        verified_at TEXT,
+        launch_token_sha TEXT CHECK(length(launch_token_sha) = 64)
     )
     """,
     _QUESTIONS_TABLE_SQL,
@@ -656,7 +838,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 11
+_DB_SCHEMA_VERSION = 15
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
     "probe_suites": frozenset({"suite_version", "suite_sha256", "content_json", "sealed_at"}),
@@ -1208,6 +1390,67 @@ _REQUIRED_INDEX_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+_OUTCOME_REQUIRED_COLUMNS = {
+    "task_specs": "task_id version spec_json spec_sha created_at",
+    "workspaces": "id kind host root identity_json generation provider provider_version created_at updated_at",
+    "workspace_claims": "workspace_id dispatch_id generation state claimed_at released_at",
+    "workspace_baselines": "dispatch_id root payload_json",
+    "outcome_merge_checks": "plan_key payload_json",
+    "outcomes": "dispatch_id completion declared_json state revision seal created_at updated_at",
+    "observations": "id dispatch_id item_id revision collector collector_version digest payload_json error created_at",
+    "reviews": "id dispatch_id check_id subject_digest reviewer verdict notes created_at",
+    "effect_intents": "dispatch_id effect_id intent_json intent_sha idempotency_key created_at",
+    "effect_events": "id dispatch_id effect_id state actor event_json observation_id observation_floor created_at",
+    "outcome_settlements": "dispatch_id decision input_sha result_json created_at",
+}
+_OUTCOME_REQUIRED_CONSTRAINTS = {
+    "dispatches": ("CHECK(protocol IN ('one-v1','outcome-v2'))", "REFERENCES workspaces(id)",
+                   "REFERENCES task_specs(task_id, version)", "CHECK(protocol = 'one-v1'"),
+    "receipts": ("CHECK(length(launch_token_sha) = 64)",),
+    "workers": ("CHECK(adapter IN ('claude','agy','codex','generic'))",),
+    "task_specs": ("PRIMARY KEY (task_id, version)", "REFERENCES tasks(task_id)", "CHECK(length(spec_sha) = 64)"),
+    "workspaces": ("CHECK(generation > 0)", "CHECK(kind IN"),
+    "workspace_claims": ("REFERENCES workspaces(id)", "REFERENCES dispatches(dispatch_id)",
+                         "dispatch_id TEXT NOT NULL UNIQUE", "CHECK(generation > 0)", "CHECK(state IN"),
+    "workspace_baselines": ("REFERENCES workspace_claims(dispatch_id)",),
+    "outcomes": ("REFERENCES dispatches(dispatch_id)", "CHECK(completion IN", "CHECK(state IN"),
+    "observations": ("REFERENCES outcomes(dispatch_id)", "CHECK(length(digest) = 64)"),
+    "reviews": ("REFERENCES outcomes(dispatch_id)", "CHECK(reviewer != dispatch_id)", "CHECK(verdict IN"),
+    "effect_intents": ("REFERENCES dispatches(dispatch_id)", "idempotency_key TEXT NOT NULL UNIQUE",
+                       "PRIMARY KEY (dispatch_id, effect_id)"),
+    "effect_events": ("REFERENCES effect_intents(dispatch_id, effect_id)", "REFERENCES observations(id)",
+                      "CHECK(state IN", "'planned'", "'confirmed'", "'unmediated'"),
+    "outcome_settlements": ("REFERENCES dispatches(dispatch_id)", "CHECK(decision IN"),
+}
+_OUTCOME_REQUIRED_INDEXES = frozenset({
+    "idx_workspace_claims_active", "idx_observations_dispatch", "idx_reviews_dispatch", "idx_effect_events_intent",
+})
+_OUTCOME_ACTIVE_INDEX_SPEC = {
+    "table": "workspace_claims", "columns": ("workspace_id",), "unique": True, "partial": True,
+    "where_normalized": "state='active'",
+}
+_OUTCOME_REQUIRED_TRIGGERS = {
+    "observations_no_replace": "BEFORE INSERT ON observations",
+    "observations_no_update": "BEFORE UPDATE ON observations",
+    "observations_no_delete": "BEFORE DELETE ON observations",
+}
+
+
+_V11_REQUIRED_TABLE_COLUMNS = dict(_REQUIRED_TABLE_COLUMNS)
+_V11_REQUIRED_TABLE_DDL_TOKENS = dict(_REQUIRED_TABLE_DDL_TOKENS)
+_V11_REQUIRED_INDEXES = _REQUIRED_INDEXES
+_V11_REQUIRED_INDEX_SPECS = dict(_REQUIRED_INDEX_SPECS)
+_REQUIRED_TABLE_COLUMNS.update(
+    (table, frozenset(cols.split())) for table, cols in _OUTCOME_REQUIRED_COLUMNS.items()
+)
+_REQUIRED_TABLE_COLUMNS["dispatches"] |= frozenset((*_DISPATCH_BINDING_COLUMNS, "launch_spec_json"))
+_REQUIRED_TABLE_COLUMNS["receipts"] |= frozenset({"launch_token_sha"})
+for _table, _tokens in _OUTCOME_REQUIRED_CONSTRAINTS.items():
+    _REQUIRED_TABLE_DDL_TOKENS[_table] = _REQUIRED_TABLE_DDL_TOKENS.get(_table, ()) + _tokens
+_REQUIRED_INDEXES |= _OUTCOME_REQUIRED_INDEXES
+_REQUIRED_INDEX_SPECS["idx_workspace_claims_active"] = _OUTCOME_ACTIVE_INDEX_SPEC
+
+
 def _normalize_index_where(sql: str) -> str | None:
     """Extract and canonicalize the WHERE predicate from a CREATE INDEX DDL string."""
     if not sql:
@@ -1549,13 +1792,16 @@ def _table_columns_conn(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(r["name"]) for r in rows}
 
 
-def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+def _inspect_schema_gaps_conn(
+    conn: sqlite3.Connection, *, include_outcome: bool = True
+) -> dict[str, Any]:
     """Read-only check of the required tables, columns, CHECK constraints, and indexes."""
     master_rows = conn.execute(
-        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')"
     ).fetchall()
     existing_tables: dict[str, str] = {}
     existing_indexes: dict[str, tuple[str, str]] = {}
+    existing_triggers: dict[str, str] = {}
     for r in master_rows:
         obj_type = str(r["type"])
         name = str(r["name"])
@@ -1567,11 +1813,26 @@ def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
                 str(r["sql"]) if r["sql"] is not None else "",
             )
 
-    missing_tables = sorted(t for t in _REQUIRED_TABLE_COLUMNS if t not in existing_tables)
-    missing_indexes = sorted(idx for idx in _REQUIRED_INDEXES if idx not in existing_indexes)
+        elif obj_type == "trigger":
+            existing_triggers[name] = str(r["sql"] or "")
+
+    required_columns = _REQUIRED_TABLE_COLUMNS if include_outcome else _V11_REQUIRED_TABLE_COLUMNS
+    required_constraints = _REQUIRED_TABLE_DDL_TOKENS if include_outcome else _V11_REQUIRED_TABLE_DDL_TOKENS
+    required_indexes = _REQUIRED_INDEXES if include_outcome else _V11_REQUIRED_INDEXES
+    index_specs = _REQUIRED_INDEX_SPECS if include_outcome else _V11_REQUIRED_INDEX_SPECS
+    missing_triggers = []
+    if include_outcome:
+        missing_triggers = sorted(
+            name for name, clause in _OUTCOME_REQUIRED_TRIGGERS.items()
+            if clause not in existing_triggers.get(name, "")
+            or "RAISE(ABORT, 'observations are append-only')" not in existing_triggers[name]
+        )
+
+    missing_tables = sorted(t for t in required_columns if t not in existing_tables)
+    missing_indexes = sorted(idx for idx in required_indexes if idx not in existing_indexes)
 
     invalid_indexes: dict[str, list[str]] = {}
-    for idx_name, spec in _REQUIRED_INDEX_SPECS.items():
+    for idx_name, spec in index_specs.items():
         if idx_name not in existing_indexes:
             continue
         actual_table, actual_sql = existing_indexes[idx_name]
@@ -1582,7 +1843,7 @@ def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
             invalid_indexes[idx_name] = mismatches
 
     missing_columns: dict[str, list[str]] = {}
-    for table, required_cols in _REQUIRED_TABLE_COLUMNS.items():
+    for table, required_cols in required_columns.items():
         if table not in existing_tables:
             continue
         actual_cols = _table_columns_conn(conn, table)
@@ -1591,7 +1852,7 @@ def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
             missing_columns[table] = diff
 
     missing_constraints: dict[str, list[str]] = {}
-    for table, required_tokens in _REQUIRED_TABLE_DDL_TOKENS.items():
+    for table, required_tokens in required_constraints.items():
         if table not in existing_tables:
             continue
         ddl = existing_tables[table]
@@ -1605,6 +1866,7 @@ def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
         or missing_indexes
         or invalid_indexes
         or missing_constraints
+        or missing_triggers
     )
     return {
         "is_complete": is_complete,
@@ -1613,6 +1875,7 @@ def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
         "missing_indexes": missing_indexes,
         "invalid_indexes": invalid_indexes,
         "missing_constraints": missing_constraints,
+        "missing_triggers": missing_triggers,
     }
 
 
@@ -2442,22 +2705,55 @@ class MaoStore:
             bool(pre_worker_cols) and "exit_confirmed_at" not in pre_worker_cols
         )
 
-        if repair_schema or version < 2:
+        repair_legacy = repair_schema and not _inspect_schema_gaps_conn(
+            conn, include_outcome=False
+        )["is_complete"]
+        if repair_legacy or version < 2:
             self._migrate_v0_to_v2(conn)
-        if repair_schema or version < 3:
+        if repair_legacy or version < 3:
             self._migrate_v2_to_v3(
                 conn, backfill_created_at=need_created_at_backfill
             )
-        if repair_schema or version < 4:
+        if repair_legacy or version < 4:
             self._migrate_v3_to_v4(conn)
-        if repair_schema or version < 5:
+        if repair_legacy or version < 5:
             self._migrate_v4_to_v5(conn)
-        if repair_schema or version < 6:
+        if repair_legacy or version < 6:
             self._migrate_v5_to_v6(
                 conn, backfill_confirmed_exits=need_exit_confirmed_backfill
             )
-        if repair_schema or version < 11:
+        if repair_legacy or version < 11:
             self._migrate_v10_to_v11(conn, version=version)
+
+        if repair_schema or version < 12:
+            self._migrate_v11_to_v12(conn)
+        if self._table_exists(conn, "dispatches") and "launch_spec_json" not in self._table_columns(conn, "dispatches"):
+            conn.execute("ALTER TABLE dispatches ADD COLUMN launch_spec_json TEXT")
+        if self._table_exists(conn, "effect_events") and "'confirmed'" not in self._table_ddl(conn, "effect_events"):
+            self._rebuild_table_preserving_columns(conn, "effect_events", _EFFECT_EVENTS_TABLE_SQL)
+
+    def _migrate_v11_to_v12(self, conn: sqlite3.Connection) -> None:
+        if self._table_exists(conn, "receipts") and "launch_token_sha" not in self._table_columns(conn, "receipts"):
+            conn.execute(
+                "ALTER TABLE receipts ADD COLUMN launch_token_sha TEXT CHECK(length(launch_token_sha) = 64)"
+            )
+        for table, ddl in (("dispatches", _DISPATCHES_TABLE_SQL), ("workers", _WORKERS_TABLE_SQL)):
+            if not self._table_exists(conn, table):
+                continue
+            current = self._table_ddl(conn, table)
+            if all(token in current for token in _OUTCOME_REQUIRED_CONSTRAINTS[table]) and (
+                table != "dispatches"
+                or set(_DISPATCH_BINDING_COLUMNS) <= self._table_columns(conn, table)
+            ):
+                continue
+            definitions = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE tbl_name = ? "
+                "AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, name",
+                (table,),
+            ).fetchall()
+            self._rebuild_table_preserving_columns(conn, table, ddl)
+            for definition in definitions:
+                conn.execute(definition["sql"])
 
     @classmethod
     def inspect_upgrade_conflicts(
@@ -2542,6 +2838,7 @@ class MaoStore:
             "missing_indexes": schema_gaps["missing_indexes"],
             "invalid_indexes": schema_gaps["invalid_indexes"],
             "missing_constraints": schema_gaps["missing_constraints"],
+            "missing_triggers": schema_gaps["missing_triggers"],
             "needs_upgrade": version < SCHEMA_VERSION or not has_active_index or not schema_complete,
             "already_current": (
                 version == SCHEMA_VERSION
@@ -3088,7 +3385,14 @@ class MaoStore:
             row["prior_worker_override_json"] if "prior_worker_override_json" in keys else None
         )
         override_details = json.loads(override_raw) if override_raw is not None else None
+        binding = (
+            {column: row[column] for column in _DISPATCH_BINDING_COLUMNS}
+            if "protocol" in keys and row["protocol"] == "outcome-v2" else {}
+        )
+        if row["launch_spec_json"] is not None:
+            binding["launch_spec_hash"] = row["launch_spec_hash"]
         return {
+            **binding,
             "dispatch_id": dispatch_id,
             "task_id": row["task_id"],
             "run_id": row["run_id"],
@@ -3215,11 +3519,15 @@ class MaoStore:
             return disp_row
         return None
 
-    def _open_gate_ids(self, conn: sqlite3.Connection, task_id: str) -> list[str]:
+    def _open_gate_ids(
+        self, conn: sqlite3.Connection, task_id: str, *, exclude_effects_for: str | None = None,
+    ) -> list[str]:
         rows = conn.execute(
-            "SELECT gate_id FROM gates "
-            "WHERE task_id = ? AND status = 'open' ORDER BY created_at ASC, gate_id ASC",
-            (task_id,),
+            "SELECT gate_id FROM gates WHERE task_id = ? AND status = 'open' "
+            "AND NOT EXISTS (SELECT 1 FROM effect_intents WHERE dispatch_id = ? "
+            "AND json_extract(intent_json, '$.gate_id') = gates.gate_id) "
+            "ORDER BY created_at ASC, gate_id ASC",
+            (task_id, exclude_effects_for),
         ).fetchall()
         return [r["gate_id"] for r in rows]
 
@@ -3489,7 +3797,9 @@ class MaoStore:
         reason = _require_non_empty_str(reason, "reason")
         with self._connect(write=True) as conn:
             if dispatch_id is not None:
-                self._get_dispatch_row(conn, dispatch_id)
+                dispatch = self._get_dispatch_row(conn, dispatch_id)
+                if dispatch["protocol"] == "outcome-v2":
+                    self._outcome_coordinator()
             return self._insert_failure_conn(conn, dispatch_id, failure_class, "manual", reason)
 
     def list_failures(
@@ -3816,6 +4126,11 @@ class MaoStore:
                     "stop or settle them first.",
                     details={"active_workers": int(active_workers)},
                 )
+            if conn.execute(
+                "SELECT 1 FROM workspace_claims c JOIN dispatches d ON d.dispatch_id = c.dispatch_id "
+                "WHERE d.run_id = ? AND c.state = 'active' LIMIT 1", (run_id,),
+            ).fetchone():
+                raise ConflictError("Cannot complete a run with an active outcome-v2 workspace claim")
             if not force:
                 unfinished = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM tasks "
@@ -4135,6 +4450,15 @@ class MaoStore:
             task_row = self._get_task_row(conn, task_id)
             target_dispatch_id = task_row["current_dispatch_id"]
 
+            if target_dispatch_id is not None and self._get_dispatch_row(conn, target_dispatch_id)[
+                "protocol"
+            ] == "outcome-v2":
+                raise ConflictError("Use dispatch finish to verify an outcome-v2 task")
+            if target_dispatch_id is None and conn.execute(
+                "SELECT 1 FROM task_specs WHERE task_id = ? LIMIT 1", (task_id,),
+            ).fetchone():
+                raise ConflictError("Use dispatch finish to verify a task with a TaskSpec")
+
             receipt_row = None
             if target_dispatch_id is not None:
                 receipt_row = conn.execute(
@@ -4179,6 +4503,11 @@ class MaoStore:
                     f"Cannot reopen task {task_id!r} in {run_row['status']} run {run_row['run_id']!r}",
                     details={"run_id": run_row["run_id"], "run_status": run_row["status"]},
                 )
+            if conn.execute(
+                "SELECT 1 FROM workspace_claims c JOIN dispatches d ON d.dispatch_id = c.dispatch_id "
+                "WHERE d.task_id = ? AND c.state = 'active'", (task_id,),
+            ).fetchone():
+                raise ConflictError("Settle the active outcome-v2 dispatch and release its workspace before reopening")
             active_worker = conn.execute(
                 "SELECT worker_id, status, termination_pending FROM workers "
                 "WHERE task_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1) LIMIT 1",
@@ -4231,12 +4560,20 @@ class MaoStore:
                         tuple(downstream_ids),
                     ).fetchall()
                 }
+                claimed_tasks = {
+                    r["task_id"] for r in conn.execute(
+                        f"SELECT d.task_id FROM dispatches d JOIN workspace_claims c ON c.dispatch_id = d.dispatch_id "
+                        f"WHERE d.task_id IN ({placeholders}) AND c.state = 'active'",
+                        tuple(downstream_ids),
+                    )
+                }
                 active_dependents = [
                     did
                     for did in downstream_ids
                     if dep_status.get(did) in ("dispatched", "running")
                     or did in active_worker_tasks
                     or did in nonterminal_dispatch_tasks
+                    or did in claimed_tasks
                 ]
                 if active_dependents:
                     raise ConflictError(
@@ -4484,6 +4821,475 @@ class MaoStore:
     # Dispatches
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Frozen TaskSpecs and workspace ownership
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _outcome_coordinator() -> None:
+        from mao.contracts import _coordinator_only
+
+        _coordinator_only("This outcome-v2 operation requires a coordinator process")
+
+    def set_task_spec(
+        self, task_id: str, spec: Any, *, version: int | None = None,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        if version is not None:
+            _require_positive_int(version, "version")
+        raw, sha = outcome_v2.canonical_task_spec(spec)
+        parsed = json.loads(raw)
+        for item in parsed["required_outcomes"]:
+            outcome_providers.collector_for(item)
+        with self._connect(write=True) as conn:
+            self._get_task_row(conn, task_id)
+            latest = conn.execute(
+                "SELECT * FROM task_specs WHERE task_id = ? ORDER BY version DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if version is None:
+                if latest is not None and latest["spec_sha"] == sha:
+                    return self._task_spec_dict(latest)
+                version = 1 if latest is None else latest["version"] + 1
+            existing = conn.execute(
+                "SELECT * FROM task_specs WHERE task_id = ? AND version = ?", (task_id, version)
+            ).fetchone()
+            if existing is not None:
+                if existing["spec_sha"] != sha:
+                    raise ConflictError("TaskSpec version is immutable")
+                return self._task_spec_dict(existing)
+            task_profiles.validate_profile(parsed)
+            conn.execute(
+                "INSERT INTO task_specs (task_id, version, spec_json, spec_sha, created_at) VALUES (?, ?, ?, ?, ?)",
+                (task_id, version, raw, sha, utc_now_iso()),
+            )
+            return self._task_spec_dict(self._task_spec_row(conn, task_id, version))
+
+    @staticmethod
+    def _task_spec_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["spec"] = json.loads(row["spec_json"])
+        return result
+
+    def _task_spec_row(
+        self, conn: sqlite3.Connection, task_id: str, version: int | None,
+    ) -> sqlite3.Row:
+        if version is None:
+            row = conn.execute(
+                "SELECT * FROM task_specs WHERE task_id = ? ORDER BY version DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM task_specs WHERE task_id = ? AND version = ?", (task_id, version)
+            ).fetchone()
+        if row is None:
+            raise NotFoundError(f"TaskSpec not found for task {task_id!r} (version={version!r})")
+        return row
+
+    def get_task_spec(self, task_id: str, version: int | None = None) -> dict[str, Any]:
+        if version is not None:
+            _require_positive_int(version, "version")
+        with self._connect() as conn:
+            return self._task_spec_dict(self._task_spec_row(conn, task_id, version))
+
+    def _workspace_row(self, conn: sqlite3.Connection, workspace_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Workspace not found: {workspace_id!r}")
+        return row
+
+    @staticmethod
+    def _workspace_identity(root: str, host: str, identity: dict[str, Any]) -> str:
+        value = dict(identity)
+        if host == "local":
+            value["filesystem"] = outcome_v2.local_workspace_identity(root)
+        elif not value:
+            raise ValidationError("Non-local workspace registration requires provider identity")
+        return outcome_v2.canonical_json(value)
+
+    def register_workspace(
+        self, workspace_id: str, kind: str, root: str, *, host: str = "local",
+        identity: dict[str, Any] | None = None, provider: str | None = None,
+        provider_version: str = "1", rebind: bool = False, generation: int | None = None,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        workspace_id = validate_safe_id(workspace_id, "workspace_id")
+        _validate_enum(kind, outcome_v2.WORKSPACE_KINDS, "workspace kind")
+        host = _require_non_empty_str(host, "host").lower()
+        root = _require_non_empty_str(root, "root")
+        if host == "local":
+            root = os.path.realpath(canonicalize_local_path(root, "root"))
+        else:
+            path = PurePosixPath(root)
+            if path.anchor != "/" or ".." in path.parts:
+                raise ValidationError("Non-local workspace root must be an absolute POSIX path")
+            root = str(path)
+        if rebind or generation is not None:
+            _require_positive_int(generation, "generation")
+        provider = validate_safe_id(provider if provider is not None else kind, "provider")
+        provider_version = _require_non_empty_str(provider_version, "provider_version")
+        identity_json = self._workspace_identity(root, host, _validate_dict(identity, "identity"))
+        binding = (kind, host, root, identity_json, provider, provider_version)
+        now = utc_now_iso()
+        with self._connect(write=True) as conn:
+            row = conn.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+            if row is None:
+                if rebind or generation is not None:
+                    raise ConflictError("Cannot rebind an unregistered workspace")
+                conn.execute(
+                    "INSERT INTO workspaces (id, kind, host, root, identity_json, provider, "
+                    "provider_version, created_at, updated_at, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (workspace_id, *binding, now, now),
+                )
+            else:
+                if generation is not None and generation != row["generation"]:
+                    raise ConflictError("Workspace generation changed")
+                previous = tuple(row[k] for k in (
+                    "kind", "host", "root", "identity_json", "provider", "provider_version",
+                ))
+                if binding != previous:
+                    if not rebind or conn.execute(
+                        "SELECT 1 FROM workspace_claims WHERE workspace_id = ? AND state = 'active'",
+                        (workspace_id,),
+                    ).fetchone():
+                        raise ConflictError("Workspace rebind requires its current generation and no active claim")
+                    conn.execute(
+                        "UPDATE workspaces SET kind = ?, host = ?, root = ?, identity_json = ?, provider = ?, "
+                        "provider_version = ?, updated_at = ?, generation = generation + 1 "
+                        "WHERE id = ? AND generation = ?",
+                        (*binding, now, workspace_id, generation),
+                    )
+            return self._workspace_dict(conn, self._workspace_row(conn, workspace_id))
+
+    @staticmethod
+    def _workspace_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["identity"] = json.loads(result.pop("identity_json"))
+        result["claims"] = []
+        for claim in conn.execute(
+            "SELECT c.*, s.spec_json FROM workspace_claims c JOIN dispatches d USING (dispatch_id) "
+            "JOIN task_specs s ON s.task_id = d.task_id AND s.version = d.spec_version "
+            "WHERE c.workspace_id = ? ORDER BY c.generation", (row["id"],)
+        ):
+            value = dict(claim)
+            value["access"] = json.loads(value.pop("spec_json"))["workspace"]["access"]
+            result["claims"].append(value)
+        return result
+
+    def get_workspace(self, workspace_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            return self._workspace_dict(conn, self._workspace_row(conn, workspace_id))
+
+    def _assert_workspace_identity(self, workspace: sqlite3.Row) -> None:
+        if workspace["host"] == "local":
+            root = workspace["root"]
+            stored = json.loads(workspace["identity_json"])
+            if os.path.realpath(root) != root or self._workspace_identity(
+                root, "local", stored,
+            ) != workspace["identity_json"]:
+                raise ConflictError("Registered workspace identity changed")
+
+    def _assert_no_workspace_overlap_conn(
+        self, conn: sqlite3.Connection, host: str, root: str, identity: dict[str, Any] | None = None,
+    ) -> None:
+        for other in conn.execute(
+            "SELECT w.* FROM workspaces w JOIN workspace_claims c ON c.workspace_id = w.id "
+            "WHERE c.state = 'active' AND w.host = ?", (host,),
+        ):
+            other_identity = json.loads(other["identity_json"])
+            if outcome_v2.roots_overlap(root, other["root"]) or (
+                identity is not None and (
+                    identity == other_identity or
+                    ("filesystem" in identity and identity["filesystem"] == other_identity.get("filesystem"))
+                )
+            ):
+                raise ConflictError(f"Workspace overlaps active claim on {other['id']!r}")
+        if host == "local":
+            for row in conn.execute(
+                "SELECT d.*, w.workdir FROM workers w JOIN dispatches d USING (dispatch_id) "
+                "WHERE d.protocol = 'outcome-v2' AND w.host = 'local' AND ("
+                "w.status IN ('starting','running','stalled') OR w.termination_pending = 1 "
+                "OR (w.pid IS NOT NULL AND w.exit_confirmed_at IS NULL))",
+            ):
+                launch = self._stored_launch_spec(row)
+                if launch is None or "workspace-write" not in launch["descriptor"]["capabilities"]:
+                    continue
+                task_root = Path(launch["receipt_file"]).parent.resolve()
+                if not task_root.is_relative_to(row["workdir"]) and outcome_v2.roots_overlap(root, str(task_root)):
+                    raise ConflictError("Workspace overlaps an active worker's protocol directory")
+
+    def _claim_workspace_conn(
+        self, conn: sqlite3.Connection, workspace: sqlite3.Row, dispatch_id: str, generation: int,
+    ) -> dict[str, Any]:
+        workspace_id = workspace["id"]
+        if generation != workspace["generation"]:
+            raise ConflictError("Workspace generation changed")
+        previous = conn.execute(
+            "SELECT * FROM workspace_claims WHERE dispatch_id = ?", (dispatch_id,),
+        ).fetchone()
+        if previous is not None:
+            if previous["state"] == "active" and previous["generation"] == generation and (
+                previous["workspace_id"] == workspace_id
+            ):
+                dispatch = self._get_dispatch_row(conn, dispatch_id)
+                access = self._outcome_spec_conn(conn, dispatch)["workspace"]["access"]
+                return dict(previous, access=access)
+            raise ConflictError("Dispatch already has a different or released workspace claim")
+        self._assert_workspace_identity(workspace)
+        self._assert_no_workspace_overlap_conn(
+            conn, workspace["host"], workspace["root"], json.loads(workspace["identity_json"]),
+        )
+        for worker in conn.execute(
+            "SELECT workdir FROM workers WHERE host = ? AND ("
+            "status IN ('starting','running','stalled') OR termination_pending = 1 "
+            "OR (pid IS NOT NULL AND exit_confirmed_at IS NULL))",
+            (workspace["host"],),
+        ):
+            workdir = worker["workdir"]
+            if workspace["host"] == "local":
+                workdir = os.path.realpath(workdir)
+            if outcome_v2.roots_overlap(workspace["root"], workdir):
+                raise ConflictError("Workspace overlaps an active or unconfirmed worker directory")
+        if workspace["host"] == "local":
+            for legacy in conn.execute(
+                "SELECT w.worktree_path FROM worktrees w WHERE w.status IN ('creating','removing','reconcile_needed') "
+                "OR EXISTS (SELECT 1 FROM worktree_claims c WHERE c.worktree_id = w.worktree_id "
+                "AND c.status IN ('active','stale'))",
+            ):
+                if outcome_v2.roots_overlap(workspace["root"], legacy["worktree_path"]):
+                    raise ConflictError("Workspace overlaps an active or stale worktree claim")
+        dispatch = self._get_dispatch_row(conn, dispatch_id)
+        ctx = self._collector_context_conn(conn, dispatch, workspace)
+        prior = self._collector_baseline_conn(conn, dispatch["retry_of"])
+        ctx["prior"] = prior.get("git") if prior else None
+        try:
+            baseline = outcome_providers.capture(ctx)
+        except CollectionError as exc:
+            raise ConflictError(str(exc), details={"reason": "workspace_baseline_failed"}) from exc
+        self._assert_workspace_identity(workspace)
+        conn.execute(
+            "INSERT INTO workspace_claims (workspace_id, dispatch_id, generation, state, claimed_at) "
+            "VALUES (?, ?, ?, 'active', ?)", (workspace_id, dispatch_id, generation, utc_now_iso()),
+        )
+        if baseline is not None:
+            conn.execute(
+                "INSERT INTO workspace_baselines (dispatch_id, root, payload_json) VALUES (?, ?, ?)",
+                (dispatch_id, workspace["root"], outcome_v2.canonical_json(baseline)),
+            )
+        claim = conn.execute("SELECT * FROM workspace_claims WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+        return dict(claim, access=ctx["access"])
+
+    def claim_workspace(self, workspace_id: str, dispatch_id: str, generation: int) -> dict[str, Any]:
+        self._outcome_coordinator()
+        _require_positive_int(generation, "generation")
+        with self._connect(write=True) as conn:
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            if (workspace_id, generation) != (dispatch["workspace_id"], dispatch["generation"]):
+                raise ConflictError("Workspace claim does not match the dispatch binding")
+            return self._claim_workspace_conn(conn, workspace, dispatch_id, generation)
+
+    def _release_workspace_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, now: str,
+    ) -> dict[str, Any]:
+        keys = (dispatch["workspace_id"], dispatch["dispatch_id"], dispatch["generation"])
+        released = conn.execute(
+            "UPDATE workspace_claims SET state = 'released', released_at = ? "
+            "WHERE workspace_id = ? AND dispatch_id = ? AND generation = ? AND state = 'active'",
+            (now, *keys),
+        )
+        advanced = conn.execute(
+            "UPDATE workspaces SET generation = generation + 1, updated_at = ? WHERE id = ? AND generation = ?",
+            (now, keys[0], keys[2]),
+        )
+        if released.rowcount != 1 or advanced.rowcount != 1:
+            raise ConflictError("Workspace release lost its generation or claim")
+        return dict(conn.execute("SELECT * FROM workspace_claims WHERE dispatch_id = ?", (keys[1],)).fetchone())
+
+    def release_workspace(self, workspace_id: str, dispatch_id: str, generation: int) -> dict[str, Any]:
+        self._outcome_coordinator()
+        _require_positive_int(generation, "generation")
+        with self._connect(write=True) as conn:
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            if (workspace_id, generation) != (dispatch["workspace_id"], dispatch["generation"]):
+                raise ConflictError("Workspace release does not match the dispatch binding")
+            claim = conn.execute(
+                "SELECT * FROM workspace_claims WHERE dispatch_id = ?", (dispatch_id,),
+            ).fetchone()
+            if claim is not None and claim["state"] == "released":
+                if (
+                    self._workspace_row(conn, workspace_id)["generation"] == generation + 1
+                    and self._get_task_row(conn, dispatch["task_id"])["current_dispatch_id"] == dispatch_id
+                    and not conn.execute(
+                        "SELECT 1 FROM workspace_claims WHERE workspace_id = ? AND state = 'active'",
+                        (workspace_id,),
+                    ).fetchone()
+                ):
+                    return dict(claim)
+                raise ConflictError("Workspace release is stale")
+            settlement = conn.execute(
+                "SELECT decision FROM outcome_settlements WHERE dispatch_id = ?", (dispatch_id,),
+            ).fetchone()
+            if settlement is None or settlement["decision"] != "rejected":
+                raise ConflictError("Workspace release requires a rejected dispatch or successful finish")
+            worker = self._outcome_worker_row(conn, dispatch_id)
+            if worker is not None:
+                self._require_outcome_worker_exit(worker)
+            if any(
+                row["intent"].get("mode") == "managed" and self._effect_ledger_status(conn, row) == "unknown"
+                for row in self._list_effects_conn(conn, dispatch_id)
+            ):
+                raise BlockedError("Reconcile unresolved effects before releasing the workspace")
+            if worker is not None and worker["status"] != "released":
+                self.release_worker(worker["worker_id"], update_worktree_claim=True)
+            return self._release_workspace_conn(conn, dispatch, utc_now_iso())
+
+    def _active_outcome_dispatch(
+        self, conn: sqlite3.Connection, dispatch_id: str, *, launch_token: str | None = None,
+        authenticate_worker: bool = False,
+    ) -> tuple[sqlite3.Row, sqlite3.Row]:
+        dispatch = self._get_dispatch_row(conn, dispatch_id)
+        if dispatch["protocol"] != "outcome-v2":
+            raise ConflictError("Operation requires an outcome-v2 dispatch")
+        if authenticate_worker:
+            self._require_outcome_token(dispatch, launch_token)
+        task = self._get_task_row(conn, dispatch["task_id"])
+        if task["current_dispatch_id"] != dispatch_id or dispatch["status"] in (
+            "completed", "failed", "stopped", "circuit_broken",
+        ):
+            raise ConflictError("Dispatch is stale or settled")
+        workspace = self._workspace_row(conn, dispatch["workspace_id"])
+        if workspace["generation"] != dispatch["generation"] or not conn.execute(
+            "SELECT 1 FROM workspace_claims WHERE dispatch_id = ? AND workspace_id = ? "
+            "AND generation = ? AND state = 'active'",
+            (dispatch_id, workspace["id"], dispatch["generation"]),
+        ).fetchone():
+            raise ConflictError("Dispatch has no active workspace claim in the current generation")
+        return dispatch, workspace
+
+    @staticmethod
+    def _require_outcome_token(dispatch: sqlite3.Row, launch_token: str | None) -> None:
+        if (
+            not isinstance(launch_token, str) or not launch_token.isascii()
+            or not secrets.compare_digest(launch_token, dispatch["launch_token"])
+        ):
+            raise ValidationError("A matching launch_token is required for outcome-v2")
+
+    def _outcome_binding_conn(
+        self, conn: sqlite3.Connection, task: sqlite3.Row, protocol: str, spec_version: int | None,
+        workspace_id: str | None, override_prior_worker: bool,
+    ) -> tuple[sqlite3.Row | None, sqlite3.Row | None, str | None]:
+        task_id = task["task_id"]
+        if protocol == "one-v1":
+            if spec_version is not None or workspace_id is not None or conn.execute(
+                "SELECT 1 FROM task_specs WHERE task_id = ? LIMIT 1", (task_id,),
+            ).fetchone():
+                raise ConflictError("A task with a TaskSpec or workspace binding requires outcome-v2")
+            return None, None, None
+        self._outcome_coordinator()
+        if override_prior_worker:
+            raise ValidationError("outcome-v2 requires confirmed prior worker exit")
+        if conn.execute(
+            "SELECT 1 FROM workspace_claims c JOIN dispatches d ON d.dispatch_id = c.dispatch_id "
+            "WHERE d.task_id = ? AND c.state = 'active'", (task_id,),
+        ).fetchone():
+            raise ConflictError("Task already has a dispatch with an active workspace claim")
+        workspace = self._workspace_row(conn, _require_non_empty_str(workspace_id, "workspace_id"))
+        spec = self._task_spec_row(conn, task_id, spec_version)
+        frozen = json.loads(spec["spec_json"])
+        self._assert_effect_retry_conn(conn, task, frozen)
+        expected = frozen["workspace"]
+        if workspace["kind"] != expected["kind"] or expected["ref"] not in (workspace["id"], workspace["root"]):
+            raise ConflictError("Workspace registration does not match the TaskSpec workspace")
+        if workspace["kind"] == "task_dir" and workspace["root"] != (
+            os.path.realpath(task["task_dir"]) if workspace["host"] == "local" else task["task_dir"]
+        ):
+            raise ConflictError("task_dir workspace must match the task directory")
+        return spec, workspace, outcome_v2.brief_sha(task["brief_path"])
+
+    @staticmethod
+    def _outcome_upstream_conn(
+        conn: sqlite3.Connection, task_id: str,
+    ) -> dict[str, dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT t.task_id, t.current_dispatch_id, r.receipt_id, r.outcome, r.summary, "
+            "r.files_changed_json, r.remaining_work, o.seal "
+            "FROM task_dependencies td JOIN tasks t ON t.task_id = td.depends_on_task_id "
+            "LEFT JOIN receipts r ON r.dispatch_id = t.current_dispatch_id "
+            "LEFT JOIN outcomes o ON o.dispatch_id = t.current_dispatch_id "
+            "WHERE td.task_id = ?", (task_id,),
+        )
+        return {row["task_id"]: dict(row) for row in rows}
+
+    @staticmethod
+    def _outcome_launch_hash(
+        dispatch_id: str, spec_sha: str, task_md_sha: str,
+        workspace: sqlite3.Row, upstream: dict[str, Any],
+    ) -> str:
+        return outcome_v2.digest({
+            "dispatch_id": dispatch_id,
+            "protocol": "outcome-v2",
+            "spec_sha": spec_sha,
+            "task_md_sha": task_md_sha,
+            "workspace": {k: workspace[k] for k in (
+                "id", "kind", "host", "root", "identity_json", "generation", "provider", "provider_version",
+            )},
+            "upstream": upstream,
+        })
+
+    def _assert_outcome_launch_binding(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, workspace: sqlite3.Row,
+    ) -> None:
+        brief_sha = outcome_v2.brief_sha(dispatch["brief_path"])
+        manifest = self._stored_launch_spec(dispatch)
+        binding_hash = manifest["outcome_binding_hash"] if manifest else dispatch["launch_spec_hash"]
+        if brief_sha != dispatch["task_md_sha"] or binding_hash != self._outcome_launch_hash(
+            dispatch["dispatch_id"], dispatch["spec_sha"], brief_sha, workspace,
+            self._outcome_upstream_conn(conn, dispatch["task_id"]),
+        ):
+            raise ConflictError("Frozen task brief or launch specification changed")
+
+    @staticmethod
+    def _stored_launch_spec(dispatch: sqlite3.Row) -> dict[str, Any] | None:
+        raw = dispatch["launch_spec_json"]
+        if raw is None:
+            return None
+        spec = outcome_v2.parse_json(raw)
+        if not isinstance(spec, dict) or outcome_v2.digest(spec) != dispatch["launch_spec_hash"]:
+            raise ConflictError("Frozen LaunchSpec hash mismatch")
+        return dict(spec, launch_spec_hash=dispatch["launch_spec_hash"])
+
+    def get_worker_launch_spec(self, worker_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            worker = self._get_worker_row(conn, worker_id)
+            return self._stored_launch_spec(self._get_dispatch_row(conn, worker["dispatch_id"]))
+
+    def _active_launch_paths_conn(self, conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+        rows = conn.execute(
+            "SELECT d.*, w.worker_id, w.host, w.result_file, w.log_file FROM workers w "
+            "JOIN dispatches d USING (dispatch_id) "
+            "WHERE w.status IN ('starting', 'running', 'stalled') OR w.termination_pending = 1"
+        )
+        occupied = []
+        for row in rows:
+            manifest = self._stored_launch_spec(row)
+            if manifest is not None:
+                paths = launch_paths(manifest)
+            else:
+                path_type = Path if row["host"] == "local" else PurePosixPath
+                paths = [
+                    ("log", "local", row["log_file"]),
+                    ("receipt", row["host"], str(path_type(row["task_dir"]) / f"{row['dispatch_id']}.receipt.json")),
+                    ("manifest", "local", str(self.state_dir.absolute() / "specs" / f"{row['worker_id']}.json")),
+                ]
+                if row["result_file"]:
+                    paths.append(("result", row["host"], row["result_file"]))
+            occupied.extend(
+                (f"{row['worker_id']} {role}", host, path)
+                for role, host, path in paths if role != "brief"
+            )
+        return occupied
+
     def create_dispatch(
         self,
         task_id: str,
@@ -4493,7 +5299,13 @@ class MaoStore:
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
         override_prior_worker: bool = False,
+        protocol: str = "one-v1",
+        spec_version: int | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
+        _validate_enum(protocol, outcome_v2.PROTOCOLS, "protocol")
+        if spec_version is not None:
+            _require_positive_int(spec_version, "spec_version")
         if not isinstance(change_summary, str):
             raise ValidationError("change_summary must be a string")
         explicit_id = (
@@ -4528,6 +5340,10 @@ class MaoStore:
                     f"Task {task_id!r} has unmet dependencies",
                     details={"unmet_dependencies": unmet},
                 )
+
+            spec, workspace, task_md_sha = self._outcome_binding_conn(
+                conn, task_row, protocol, spec_version, workspace_id, override_prior_worker,
+            )
 
             active_worker = conn.execute(
                 "SELECT worker_id, dispatch_id, status FROM workers "
@@ -4773,6 +5589,13 @@ class MaoStore:
             launch_token = secrets.token_hex(16)
             upstream_snapshot = self._upstream_dispatch_snapshot_conn(conn, task_id)
             upstream_snapshot_json = json.dumps(upstream_snapshot, sort_keys=True)
+            launch_spec_hash = (
+                self._outcome_launch_hash(
+                    final_dispatch_id, spec["spec_sha"], task_md_sha, workspace,
+                    self._outcome_upstream_conn(conn, task_id),
+                )
+                if spec is not None else None
+            )
 
             # Retire any prior unstarted 'created' dispatch on this task when superseding it.
             retired_rows = conn.execute(
@@ -4794,8 +5617,9 @@ class MaoStore:
                     "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
                     "task_dir, brief_path, status, failure_count, launch_token, "
                     "upstream_dispatches_json, prior_worker_override, prior_worker_override_json, "
-                    "created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?)",
+                    "created_at, protocol, spec_version, spec_sha, task_md_sha, workspace_id, generation, "
+                    "launch_spec_hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         final_dispatch_id,
                         task_id,
@@ -4811,6 +5635,13 @@ class MaoStore:
                         override_flag,
                         override_json,
                         dispatch_timestamp(),
+                        protocol,
+                        spec["version"] if spec is not None else None,
+                        spec["spec_sha"] if spec is not None else None,
+                        task_md_sha,
+                        workspace_id,
+                        workspace["generation"] if workspace is not None else None,
+                        launch_spec_hash,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -4821,6 +5652,12 @@ class MaoStore:
                 "updated_at = ? WHERE task_id = ?",
                 (final_dispatch_id, now, task_id),
             )
+            if workspace is not None:
+                self._claim_workspace_conn(conn, workspace, final_dispatch_id, workspace["generation"])
+                conn.execute(
+                    "UPDATE tasks SET verification_status = 'unverified', verification_notes = NULL WHERE task_id = ?",
+                    (task_id,),
+                )
             if override_flag:
                 ov_desc = ", ".join(
                     f"{bw['worker_id']} ({bw['status']}/{bw['liveness']}@{bw['host']})"
@@ -4887,6 +5724,10 @@ class MaoStore:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
             row = self._get_dispatch_row(conn, dispatch_id)
+            if row["protocol"] == "outcome-v2":
+                self._active_outcome_dispatch(conn, dispatch_id)
+                if status not in ("running", "stalled", "unverified"):
+                    raise ConflictError("Use dispatch finish or reject to settle outcome-v2")
             current_status = row["status"]
             allowed = _LEGAL_DISPATCH_TRANSITIONS.get(current_status, frozenset())
             if status not in allowed:
@@ -4957,6 +5798,10 @@ class MaoStore:
         now = ended_at or dispatch_timestamp()
         with self._connect(write=True) as conn:
             row = self._get_dispatch_row(conn, dispatch_id)
+            if row["protocol"] == "outcome-v2":
+                if status == "completed":
+                    raise ConflictError("Use dispatch finish to settle outcome-v2")
+                return False, self._hydrate_dispatch(conn, row)
             if row["status"] in TERMINAL_DISPATCH_STATUSES:
                 return False, self._hydrate_dispatch(conn, row)
             failure_count = int(row["failure_count"])
@@ -4992,6 +5837,21 @@ class MaoStore:
                 self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
             return claimed, self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
 
+    def mark_outcome_worker_ended(self, dispatch_id: str, ended_at: str) -> None:
+        """Close process tracking while leaving the outcome and claim open for settlement."""
+        with self._connect(write=True) as conn:
+            updated = conn.execute(
+                "UPDATE dispatches SET status = 'unverified', ended_at = COALESCE(ended_at, ?), "
+                "progress_note = NULL, progress_updated_at = NULL "
+                "WHERE dispatch_id = ? AND protocol = 'outcome-v2' "
+                "AND status IN ('created', 'running', 'stalled') "
+                "AND EXISTS (SELECT 1 FROM workers WHERE dispatch_id = dispatches.dispatch_id "
+                "AND status IN ('exited', 'stopped', 'timed_out', 'abandoned', 'released'))",
+                (ended_at, dispatch_id),
+            )
+            if updated.rowcount:
+                self._close_questions_for_dispatch_conn(conn, dispatch_id, now=ended_at)
+
     # ------------------------------------------------------------------
     # Workers
     # ------------------------------------------------------------------
@@ -5023,9 +5883,12 @@ class MaoStore:
         termination_pending: bool = False,
         exit_confirmed_at: str | None = None,
         process_start_token: str | None = None,
+        launch_spec: LaunchSpec | None = None,
     ) -> dict[str, Any]:
         _validate_enum(adapter, ADAPTER_NAMES, "adapter")
         _validate_enum(status, WORKER_STATUSES, "worker status")
+        if adapter == "codex" and status == "starting" and launch_spec is None:
+            raise ValidationError("Starting a Codex worker requires a rendered LaunchSpec")
         host_clean = _require_non_empty_str(host, "host")
         if host_clean == "local":
             workdir_clean = canonicalize_local_path(workdir, "workdir")
@@ -5070,6 +5933,33 @@ class MaoStore:
             dispatch_row = self._get_dispatch_row(conn, dispatch_id)
             task_row = self._get_task_row(conn, dispatch_row["task_id"])
 
+            if dispatch_row["protocol"] == "outcome-v2":
+                _, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+                self._assert_workspace_identity(workspace)
+                if host_clean == "local":
+                    workdir_clean = os.path.realpath(workdir_clean)
+                if (host_clean, workdir_clean) != (workspace["host"], workspace["root"]):
+                    raise ConflictError("Worker directory does not match the frozen workspace")
+                if skip_permissions:
+                    raise ValidationError("outcome-v2 does not allow skipping worker permissions")
+                spec = self._outcome_spec_conn(conn, dispatch_row)
+                if launch_spec is not None:
+                    validate_launch_requirements(launch_spec.descriptor, spec)
+                elif adapter in ("generic", "claude", "agy"):
+                    validate_launch_requirements(
+                        describe_adapter(adapter, host=host_clean, permission_mode=permission_mode), spec,
+                    )
+                if self._unmet_dependencies(conn, task_row["task_id"]) or (
+                    self._upstream_dispatch_snapshot_conn(conn, task_row["task_id"])
+                    != json.loads(dispatch_row["upstream_dispatches_json"])
+                ):
+                    raise BlockedError("Worker start requires unchanged, completed upstream dependencies")
+                self._assert_outcome_launch_binding(conn, dispatch_row, workspace)
+            else:
+                self._assert_no_workspace_overlap_conn(
+                    conn, host_clean.lower(), os.path.realpath(workdir_clean) if host_clean == "local" else workdir_clean,
+                )
+
             if dispatch_row["status"] != "created":
                 raise ConflictError(
                     f"Cannot register worker for dispatch {dispatch_id!r} in status "
@@ -5096,7 +5986,10 @@ class MaoStore:
                 )
 
             if status in _ACTIVE_WORKER_STATUSES:
-                open_gates = self._open_gate_ids(conn, dispatch_row["task_id"])
+                open_gates = self._open_gate_ids(
+                    conn, dispatch_row["task_id"],
+                    exclude_effects_for=dispatch_id if dispatch_row["protocol"] == "outcome-v2" else None,
+                )
                 if open_gates or task_row["status"] == "blocked":
                     raise BlockedError(
                         f"Cannot register active worker for task {dispatch_row['task_id']!r} "
@@ -5121,6 +6014,41 @@ class MaoStore:
                             "worker_id": existing_active["worker_id"],
                         },
                     )
+
+            if launch_spec is not None:
+                manifest = launch_spec.to_dict()
+                spec_hash = manifest.pop("launch_spec_hash")
+                expected = {
+                    "worker_id": final_worker_id, "dispatch_id": dispatch_id, "adapter": adapter,
+                    "task_id": task_row["task_id"], "run_id": task_row["run_id"], "host": host_clean,
+                    "workdir": workdir_clean, "exec_command": cmd_list, "log_file": log_file_clean,
+                    "result_file": result_file, "launch_token": dispatch_row["launch_token"],
+                    "protocol": dispatch_row["protocol"], "outcome_binding_hash": dispatch_row["launch_spec_hash"],
+                    "timeout_sec": timeout_sec, "stall_timeout_sec": stall_timeout_sec,
+                    "skip_permissions": skip_permissions,
+                }
+                if any(manifest[key] != value for key, value in expected.items()):
+                    raise ConflictError("Worker registration does not match the rendered LaunchSpec")
+                if dispatch_row["launch_spec_json"] is not None:
+                    raise ConflictError("LaunchSpec is already frozen")
+                if dispatch_row["protocol"] == "outcome-v2" and "workspace-write" in launch_spec.descriptor.capabilities:
+                    task_root = Path(manifest["receipt_file"]).parent.resolve()
+                    if not task_root.is_relative_to(workdir_clean):
+                        self._assert_no_workspace_overlap_conn(conn, host_clean, str(task_root))
+                        for occupied_worker in conn.execute(
+                            "SELECT workdir FROM workers WHERE host = 'local' AND ("
+                            "status IN ('starting','running','stalled') OR termination_pending = 1 "
+                            "OR (pid IS NOT NULL AND exit_confirmed_at IS NULL))",
+                        ):
+                            if outcome_v2.roots_overlap(str(task_root), os.path.realpath(occupied_worker["workdir"])):
+                                raise ConflictError("Protocol directory overlaps an active worker's workspace")
+                assert_distinct_launch_paths(
+                    launch_paths(manifest), occupied=self._active_launch_paths_conn(conn),
+                )
+                conn.execute(
+                    "UPDATE dispatches SET launch_spec_hash = ?, launch_spec_json = ? WHERE dispatch_id = ?",
+                    (spec_hash, outcome_v2.canonical_json(manifest), dispatch_id),
+                )
 
             try:
                 conn.execute(
@@ -5192,20 +6120,41 @@ class MaoStore:
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
         override_prior_worker: bool = False,
+        protocol: str = "one-v1",
+        spec_version: int | None = None,
+        workspace_id: str | None = None,
         on_before_commit: Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically create a dispatch and register its worker in one write transaction."""
         with self._connect(write=True) as conn:
-            dispatch = self.create_dispatch(
-                task_id=task_id,
-                retry_of=retry_of,
-                change_summary=change_summary,
-                dispatch_id=dispatch_id,
-                allow_supersede_created=allow_supersede_created,
-                override_prior_worker=override_prior_worker,
-            )
+            existing = None
+            if protocol == "outcome-v2" and dispatch_id is not None:
+                self._outcome_coordinator()
+                existing = conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+            if existing is not None:
+                if (
+                    existing["task_id"] != task_id or existing["protocol"] != protocol
+                    or (spec_version is not None and existing["spec_version"] != spec_version)
+                    or (workspace_id is not None and existing["workspace_id"] != workspace_id)
+                    or retry_of is not None or change_summary or override_prior_worker
+                ):
+                    raise ConflictError("Worker start options conflict with the existing dispatch binding")
+                dispatch = self._hydrate_dispatch(conn, existing)
+            else:
+                dispatch = self.create_dispatch(
+                    task_id=task_id,
+                    retry_of=retry_of,
+                    change_summary=change_summary,
+                    dispatch_id=dispatch_id,
+                    allow_supersede_created=allow_supersede_created,
+                    override_prior_worker=override_prior_worker,
+                    protocol=protocol,
+                    spec_version=spec_version,
+                    workspace_id=workspace_id,
+                )
             worker_kwargs = build_worker_kwargs(dispatch)
             worker = self.register_worker(dispatch["dispatch_id"], **worker_kwargs)
+            dispatch = self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch["dispatch_id"]))
             if on_before_commit is not None:
                 on_before_commit(conn, dispatch, worker)
             return dispatch, worker
@@ -5399,6 +6348,10 @@ class MaoStore:
                     (now, supervisor_pid, actual_worker_id),
                 )
                 return False, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
+            if disp_row["protocol"] == "outcome-v2" and disp_row["launch_spec_json"] is not None:
+                _, workspace = self._active_outcome_dispatch(conn, row["dispatch_id"])
+                self._assert_workspace_identity(workspace)
+                self._assert_outcome_launch_binding(conn, disp_row, workspace)
             cur = conn.execute(
                 "UPDATE workers SET status = 'running', pid = ?, pgid = ?, "
                 "supervisor_pid = COALESCE(supervisor_pid, ?), "
@@ -5448,7 +6401,7 @@ class MaoStore:
                 ).fetchone()
                 is not None
             )
-            if has_rcpt:
+            if has_rcpt and disp_row["protocol"] == "one-v1":
                 return False, _deserialize_worker(row)
             cur = conn.execute(
                 "UPDATE workers SET status = 'stalled', stalled_alerted = 1 "
@@ -5697,6 +6650,15 @@ class MaoStore:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
             row = self._get_worker_row(conn, worker_or_dispatch_id)
+            dispatch = self._get_dispatch_row(conn, row["dispatch_id"])
+            if dispatch["protocol"] == "outcome-v2" and dispatch["status"] != "completed":
+                self._outcome_coordinator()
+                if not conn.execute(
+                    "SELECT 1 FROM outcome_settlements WHERE dispatch_id = ? AND decision = 'rejected'",
+                    (dispatch["dispatch_id"],),
+                ).fetchone():
+                    raise ConflictError("Release outcome-v2 through dispatch finish or after rejection")
+                self._require_outcome_worker_exit(row)
             if row["status"] in _ACTIVE_WORKER_STATUSES or bool(row["termination_pending"]):
                 raise ConflictError(
                     f"Cannot release active or terminating worker {row['worker_id']!r} "
@@ -6117,6 +7079,18 @@ class MaoStore:
         category: str = "direction",
         gate_id: str | None = None,
     ) -> dict[str, Any]:
+        return self._create_gate(task_id, question, options=options, category=category, gate_id=gate_id)
+
+    def _create_gate(
+        self,
+        task_id: str,
+        question: str,
+        *,
+        options: list[str] | None = None,
+        category: str = "direction",
+        gate_id: str | None = None,
+        effect_dispatch_id: str | None = None,
+    ) -> dict[str, Any]:
         question_clean = _require_non_empty_str(question, "question")
         _validate_enum(category, GATE_CATEGORIES, "gate category")
         options_list = _validate_str_list(options, "options")
@@ -6130,11 +7104,13 @@ class MaoStore:
             if task_row["status"] == "completed":
                 raise ConflictError("Cannot create gate on a completed task")
             active_worker = conn.execute(
-                "SELECT worker_id, status, termination_pending FROM workers "
+                "SELECT worker_id, dispatch_id, status, termination_pending FROM workers "
                 "WHERE task_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1) LIMIT 1",
                 (task_id,),
             ).fetchone()
-            if active_worker is not None:
+            if active_worker is not None and (
+                active_worker["dispatch_id"] != effect_dispatch_id or active_worker["termination_pending"]
+            ):
                 raise ConflictError(
                     f"Cannot create gate on task {task_id!r} while worker {active_worker['worker_id']!r} "
                     f"is active or terminating (status={active_worker['status']!r}, "
@@ -6184,13 +7160,13 @@ class MaoStore:
             except sqlite3.IntegrityError as exc:
                 raise ConflictError(f"Gate already exists: {final_gate_id}") from exc
 
-            if task_row["status"] != "blocked":
+            if effect_dispatch_id is None and task_row["status"] != "blocked":
                 conn.execute(
                     "UPDATE tasks SET pre_block_status = ?, status = 'blocked', "
                     "updated_at = ? WHERE task_id = ?",
                     (task_row["status"], now, task_id),
                 )
-            else:
+            elif effect_dispatch_id is None:
                 conn.execute(
                     "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
                     (now, task_id),
@@ -6267,6 +7243,11 @@ class MaoStore:
             if gate_row["status"] != "open":
                 raise ConflictError(f"Gate is already resolved: {gate_id}")
 
+            if conn.execute(
+                "SELECT 1 FROM task_specs WHERE task_id = ? LIMIT 1", (gate_row["task_id"],),
+            ).fetchone():
+                self._outcome_coordinator()
+
             options = json.loads(gate_row["options_json"])
             if options and not allow_custom and resolution_clean not in options:
                 raise ValidationError(
@@ -6296,7 +7277,7 @@ class MaoStore:
                         (curr_disp_id,),
                     ).fetchone()
                     disp_row = conn.execute(
-                        "SELECT status, upstream_dispatches_json FROM dispatches WHERE dispatch_id = ?",
+                        "SELECT status, upstream_dispatches_json, protocol FROM dispatches WHERE dispatch_id = ?",
                         (curr_disp_id,),
                     ).fetchone()
                     provenance_stale = False
@@ -6305,7 +7286,9 @@ class MaoStore:
                         actual_up = self._upstream_dispatch_snapshot_conn(conn, task_id)
                         if actual_up != expected_up:
                             provenance_stale = True
-                    if worker_row is not None and worker_row["status"] in ("running", "stalled"):
+                    if disp_row is not None and disp_row["protocol"] == "outcome-v2":
+                        new_task_status = task_row["pre_block_status"] or "dispatched"
+                    elif worker_row is not None and worker_row["status"] in ("running", "stalled"):
                         new_task_status = "running"
                     elif worker_row is not None and worker_row["status"] == "starting":
                         new_task_status = "pending" if unmet_deps else "dispatched"
@@ -6384,6 +7367,1166 @@ class MaoStore:
     # Receipts
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _outcome_worker_row(conn: sqlite3.Connection, dispatch_id: str) -> sqlite3.Row | None:
+        return conn.execute("SELECT * FROM workers WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+
+    @staticmethod
+    def _require_outcome_worker_exit(row: sqlite3.Row) -> None:
+        worker = _deserialize_worker(row)
+        process = inspect_worker_process(
+            worker["pid"], worker["pgid"], expected_start_token=worker["process_start_token"],
+        )
+        liveness = compute_worker_liveness(
+            worker, pid_alive=process["leader_alive"], pgid_alive=process["pgid_alive"],
+            sup_alive=is_pid_alive(worker["supervisor_pid"]),
+        )
+        if (
+            worker["status"] in ACTIVE_WORKER_STATUSES or worker["termination_pending"]
+            or liveness != "exited" or not worker["exit_confirmed_at"]
+        ):
+            raise ConflictError("Outcome settlement requires a worker with confirmed exit")
+
+    def _outcome_spec_conn(self, conn: sqlite3.Connection, dispatch: sqlite3.Row) -> dict[str, Any]:
+        row = self._task_spec_row(conn, dispatch["task_id"], dispatch["spec_version"])
+        spec = json.loads(row["spec_json"])
+        if (
+            row["spec_sha"] != dispatch["spec_sha"]
+            or outcome_v2.digest(spec) != dispatch["spec_sha"]
+        ):
+            raise ConflictError("Frozen TaskSpec digest changed")
+        return spec
+
+    @staticmethod
+    def _outcome_row(conn: sqlite3.Connection, dispatch_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM outcomes WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+        if row is None:
+            raise BlockedError("Outcome declaration is required")
+        return row
+
+    @staticmethod
+    def _outcome_json_row(row: sqlite3.Row, field: str) -> dict[str, Any]:
+        value = dict(row)
+        value[field.removesuffix("_json")] = json.loads(value.pop(field))
+        return value
+
+    def declare_outcome(
+        self, dispatch_id: str, completion: str, declaration: dict[str, Any], *, launch_token: str,
+    ) -> dict[str, Any]:
+        _validate_enum(completion, outcome_v2.COMPLETIONS, "completion")
+        with self._connect(write=True) as conn:
+            dispatch, _ = self._active_outcome_dispatch(
+                conn, dispatch_id, launch_token=launch_token, authenticate_worker=True,
+            )
+            worker = self._outcome_worker_row(conn, dispatch_id)
+            if worker is not None and worker["status"] in ("stopped", "timed_out", "abandoned", "released"):
+                raise ConflictError("Worker can no longer declare an outcome")
+            spec = self._outcome_spec_conn(conn, dispatch)
+            raw = outcome_v2.canonical_declaration(declaration, spec)
+            previous = conn.execute(
+                "SELECT completion FROM outcomes WHERE dispatch_id = ?", (dispatch_id,),
+            ).fetchone()
+            if previous is not None and previous["completion"] == "partial" and completion != "partial":
+                raise ConflictError("A partial outcome requires rejection and a new dispatch")
+            now = utc_now_iso()
+            conn.execute(
+                "INSERT INTO outcomes (dispatch_id, completion, declared_json, state, revision, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'pending', 1, ?, ?) ON CONFLICT(dispatch_id) DO UPDATE SET "
+                "completion = excluded.completion, declared_json = excluded.declared_json, state = 'pending', "
+                "revision = outcomes.revision + 1, updated_at = excluded.updated_at "
+                "WHERE outcomes.completion != excluded.completion OR outcomes.declared_json != excluded.declared_json",
+                (dispatch_id, completion, raw, now, now),
+            )
+            result = self._outcome_json_row(self._outcome_row(conn, dispatch_id), "declared_json")
+            if completion == "partial":
+                result["effect_disposition"] = self._effect_disposition(self._effect_results_conn(conn, dispatch))
+            return result
+
+    def ingest_outcome(self, dispatch_id: str) -> dict[str, Any]:
+        """Ingest an authenticated worker declaration from its local workspace."""
+        self._outcome_coordinator()
+        with self._connect(write=True) as conn:
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            if workspace["host"] != "local":
+                raise ValidationError("Outcome file ingestion requires a local workspace")
+            worker = self._outcome_worker_row(conn, dispatch_id)
+            if worker is None:
+                raise ConflictError("Outcome ingestion requires a worker with confirmed exit")
+            self._require_outcome_worker_exit(worker)
+            self._assert_workspace_identity(workspace)
+            path = outcome_v2.declaration_path(workspace["root"], dispatch_id)
+            try:
+                payload = read_structured(
+                    workspace["root"], json.loads(workspace["identity_json"])["filesystem"],
+                    path.name, set(), {"max_bytes": MAX_RECEIPT_FILE_BYTES},
+                )
+            except CollectionError as exc:
+                raise ValidationError(f"Invalid outcome declaration file: {exc}") from exc
+            envelope = outcome_v2._object(
+                payload["value"], "outcome file", "dispatch_id launch_token completion declaration",
+            )
+            if envelope["dispatch_id"] != dispatch["dispatch_id"]:
+                raise ValidationError("Outcome file dispatch_id does not match the current dispatch")
+            return self.declare_outcome(
+                dispatch_id, envelope["completion"], envelope["declaration"], launch_token=envelope["launch_token"],
+            )
+
+    @staticmethod
+    def _collector_baseline_conn(conn: sqlite3.Connection, dispatch_id: str | None) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT payload_json FROM workspace_baselines WHERE dispatch_id = ?", (dispatch_id,),
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row else None
+
+    def _collector_scope(self) -> str:
+        return outcome_v2.digest(str(self.state_dir.resolve()))
+
+    def _collector_context_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, workspace: sqlite3.Row,
+    ) -> dict[str, Any]:
+        dispatch_id, root = dispatch["dispatch_id"], workspace["root"]
+        spec = self._outcome_spec_conn(conn, dispatch)
+        paths = {str(self.db_path.absolute()) + suffix for suffix in ("", "-wal", "-shm", "-journal")}
+        paths.add(dispatch["brief_path"])
+        for row in conn.execute(
+            "SELECT d.*, w.log_file FROM dispatches d LEFT JOIN workers w USING(dispatch_id) "
+            "WHERE d.workspace_id = ? OR d.task_id = ?",
+            (workspace["id"], dispatch["task_id"]),
+        ):
+            identifier = row["dispatch_id"]
+            task_dir = Path(row["task_dir"])
+            paths.add(str(task_dir / f"{identifier}.receipt.json"))
+            if row["workspace_id"] == workspace["id"]:
+                paths.add(str(outcome_v2.declaration_path(root, identifier)))
+            if row["log_file"]:
+                paths.add(row["log_file"])
+            manifest = self._stored_launch_spec(row)
+            if manifest:
+                paths.update(
+                    path for role, host, path in launch_paths(manifest)
+                    if host == "local" and role in ("brief", "receipt", "manifest", "last_message", "log")
+                )
+        receipt = conn.execute("SELECT files_changed_json FROM receipts WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+        return {
+            "dispatch_id": dispatch_id, "retry_of": dispatch["retry_of"], "scope": self._collector_scope(),
+            "root": root, "host": workspace["host"], "workspace_kind": workspace["kind"],
+            "identity": json.loads(workspace["identity_json"]).get("filesystem"),
+            "provider": workspace["provider"], "provider_version": workspace["provider_version"],
+            "access": spec["workspace"]["access"], "baseline": self._collector_baseline_conn(conn, dispatch_id),
+            "excluded": relative_paths(root, paths), "reported_paths": set(json.loads(receipt[0])) if receipt else set(),
+        }
+
+    def observe_outcome(
+        self, dispatch_id: str, item_id: str, collector: str, collector_version: str,
+        payload: Any, *, error: str | None = None, digest: str | None = None,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        item_id = validate_safe_id(item_id, "item_id")
+        collector = validate_safe_id(collector, "collector")
+        collector_version = _require_non_empty_str(collector_version, "collector_version")
+        if error is not None:
+            error = _require_non_empty_str(error, "error")
+        actual = outcome_v2.digest(payload)
+        if digest is not None and outcome_v2.require_digest(digest, "digest") != actual:
+            raise ValidationError("Observation digest does not match its payload")
+        with self._connect(write=True) as conn:
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            self._assert_workspace_identity(workspace)
+            declared = self._outcome_row(conn, dispatch_id)
+            items = {item["id"]: item for item in json.loads(declared["declared_json"])["items"]}
+            if item_id not in items:
+                raise ValidationError(f"Observation item {item_id!r} was not declared")
+            spec = self._outcome_spec_conn(conn, dispatch)
+            item = next(item for item in spec["required_outcomes"] if item["id"] == item_id)
+            if (outcome_providers.collector_for(item, items[item_id]) is not None
+                    or collector in outcome_providers.COLLECTORS or collector == effects.READBACK_COLLECTOR):
+                raise ValidationError("Builtin collectors must observe the workspace directly")
+            return self._append_observation_conn(conn, declared, spec, item_id, collector, collector_version, payload, error)
+
+    def collect_outcome(
+        self, dispatch_id: str, item_id: str | None = None, collector: str | None = None,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        with self._connect(write=True) as conn:
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            worker = self._outcome_worker_row(conn, dispatch_id)
+            if worker is None:
+                raise ConflictError("Collection requires a worker with confirmed exit")
+            self._require_outcome_worker_exit(worker)
+            declared = self._outcome_row(conn, dispatch_id)
+            spec = self._outcome_spec_conn(conn, dispatch)
+            declared_items = {item["id"]: item for item in json.loads(declared["declared_json"])["items"]}
+            ctx = self._collector_context_conn(conn, dispatch, workspace)
+            try:
+                self._assert_workspace_identity(workspace)
+            except (ConflictError, ValidationError) as exc:
+                ctx["identity_error"] = str(exc)
+            observations = []
+            for item in spec["required_outcomes"]:
+                key = item["id"]
+                if item_id is not None and key != item_id:
+                    continue
+                provider = outcome_providers.collector_for(item, declared_items.get(key))
+                if provider is None or (collector is not None and collector != provider.kind):
+                    if item_id is not None:
+                        raise ValidationError(f"No matching built-in collector for {item_id!r}")
+                    continue
+                payload, error = {}, None
+                try:
+                    if key not in declared_items:
+                        raise CollectionError(f"Required outcome {key!r} was omitted from the worker declaration")
+                    payload = outcome_providers.observe(ctx, {**item, **declared_items[key]}, provider, dry=False)
+                except (CollectionError, ValidationError) as exc:
+                    error = str(exc)
+                observations.append(self._append_observation_conn(
+                    conn, declared, spec, key, provider.kind, provider.version, payload, error, deduplicate=True,
+                ))
+            if not observations:
+                raise ValidationError("No matching built-in collector in the frozen TaskSpec")
+            state = self._outcome_row(conn, dispatch_id)["state"]
+            return {"dispatch_id": dispatch_id, "state": state, "observations": observations}
+
+    def _append_observation_conn(
+        self, conn: sqlite3.Connection, declared: sqlite3.Row, spec: dict[str, Any],
+        item_id: str, collector: str, version: str, payload: Any, error: str | None, *, deduplicate: bool = False,
+    ) -> dict[str, Any]:
+        dispatch_id = declared["dispatch_id"]
+        raw = outcome_v2.canonical_json(payload)
+        actual = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        now = utc_now_iso()
+        latest = self._latest_observations_conn(conn, declared)
+        previous = latest.get(item_id)
+        if deduplicate and previous is not None and (previous["collector"], previous["collector_version"], previous["digest"],
+                                     previous["error"]) == (collector, version, actual, error):
+            return self._outcome_json_row(previous, "payload_json")
+        cur = conn.execute(
+            "INSERT INTO observations (dispatch_id, item_id, revision, collector, collector_version, "
+            "digest, payload_json, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (dispatch_id, item_id, declared["revision"], collector, version, actual, raw, error, now),
+        )
+        latest = self._latest_observations_conn(conn, declared)
+        items = {item["id"]: item for item in json.loads(declared["declared_json"])["items"]}
+        required = {item["id"] for item in spec["required_outcomes"]}
+        if any(row["error"] is not None for row in latest.values()):
+            state = "collection_error"
+        elif required <= latest.keys() and all(
+            item.get("digest", latest[key]["digest"]) == latest[key]["digest"]
+            for key, item in items.items() if key in latest
+        ):
+            state = "observed"
+        else:
+            state = "collecting"
+        conn.execute("UPDATE outcomes SET state = ?, updated_at = ? WHERE dispatch_id = ?", (state, now, dispatch_id))
+        row = conn.execute("SELECT * FROM observations WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._outcome_json_row(row, "payload_json")
+
+    def _assert_collector_drift_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, workspace: sqlite3.Row,
+        declared: sqlite3.Row, spec: dict[str, Any],
+    ) -> None:
+        claims = {item["id"]: item for item in json.loads(declared["declared_json"])["items"]}
+        bound = [(item, outcome_providers.collector_for(item, claims.get(item["id"]))) for item in spec["required_outcomes"]]
+        if not any(provider for _, provider in bound):
+            return
+        ctx = self._collector_context_conn(conn, dispatch, workspace)
+        latest = self._latest_observations_conn(conn, declared)
+        for item, provider in bound:
+            if provider is None:
+                continue
+            key = item["id"]
+            row = latest.get(key)
+            if row is None or row["error"] or key not in claims or (
+                row["collector"], row["collector_version"]
+            ) != (provider.kind, provider.version):
+                raise BlockedError(f"Required outcome {key!r} needs a successful built-in observation")
+            try:
+                current = outcome_providers.observe(ctx, {**item, **claims[key]}, provider, dry=True)
+            except (CollectionError, ValidationError) as exc:
+                raise ConflictError(f"Outcome collection drift for {key!r}: {exc}") from exc
+            if outcome_v2.digest(current) != row["digest"]:
+                raise ConflictError(f"Outcome collection drift for {key!r}")
+
+    def _merge_deliveries_conn(
+        self, conn: sqlite3.Connection, dispatch_ids: list[str], *, integrate: bool,
+    ) -> tuple[outcome_git.Git, list[dict[str, str]]]:
+        if not dispatch_ids or len(set(dispatch_ids)) != len(dispatch_ids):
+            raise ValidationError("Merge check requires distinct dispatch IDs in merge order")
+        common = None
+        deliveries = []
+        for dispatch_id in dispatch_ids:
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            if dispatch["protocol"] != "outcome-v2":
+                raise ValidationError("Merge check requires outcome-v2 Git deliveries")
+            if integrate:
+                task = self._get_task_row(conn, dispatch["task_id"])
+                if self._open_gate_ids(conn, dispatch["task_id"]):
+                    raise BlockedError(f"Integration requires resolved gates for {dispatch_id!r}")
+                if task["current_dispatch_id"] != dispatch_id or dispatch["status"] != "completed":
+                    raise BlockedError(f"Integration requires a current accepted outcome for {dispatch_id!r}")
+            baseline = self._collector_baseline_conn(conn, dispatch_id)
+            if not baseline or "git" not in baseline:
+                raise BlockedError(f"No Git workspace baseline for {dispatch_id!r}")
+            identity = baseline["git"]["identity"]
+            binding = (identity["common_dir"], identity["common_identity"])
+            if common is not None and common != binding:
+                raise ValidationError("Merge check requires deliveries from the same Git repository")
+            common = binding
+            declared = self._outcome_row(conn, dispatch_id)
+            if integrate and declared["state"] != "sealed":
+                raise BlockedError(f"Integration requires a sealed outcome for {dispatch_id!r}")
+            observations = self._latest_observations_conn(conn, declared)
+            snapshots = {
+                json.loads(row["payload_json"])["snapshot"] for row in observations.values()
+                if row["collector"] == "git_diff" and row["collector_version"] == outcome_providers.COLLECTORS["git_diff"].version
+                and row["error"] is None
+            }
+            if len(snapshots) != 1:
+                raise BlockedError(f"Merge check needs a single observed Git snapshot for {dispatch_id!r}")
+            deliveries.append({
+                "dispatch_id": dispatch_id, "ref": outcome_git.delivery_ref(dispatch_id), "snapshot": snapshots.pop(),
+            })
+        common_dir, filesystem = common
+        if outcome_v2.local_workspace_identity(common_dir) != filesystem:
+            raise ConflictError("Git common directory identity changed")
+        return outcome_git.Git(common_dir, common=True), deliveries
+
+    def merge_check_outcomes(self, dispatch_ids: list[str], *, target: str, integrate: bool = False) -> dict[str, Any]:
+        self._outcome_coordinator()
+        target = _require_non_empty_str(target, "target")
+        with self._connect(write=True) as conn:
+            git, deliveries = self._merge_deliveries_conn(conn, dispatch_ids, integrate=integrate)
+            target_ref, _ = outcome_git.target_commit(git, target)
+            key = outcome_v2.digest({"repository": git.path, "target_ref": target_ref, "dispatch_ids": dispatch_ids})
+            expected = None
+            if integrate:
+                prior = conn.execute("SELECT payload_json FROM outcome_merge_checks WHERE plan_key = ?", (key,)).fetchone()
+                expected = json.loads(prior[0]) if prior else None
+                if not expected or not expected["clean"]:
+                    raise BlockedError("Integration requires a clean merge-check for this target and delivery order")
+            result = outcome_git.merge_preview(git, target, deliveries, expected=expected)
+            if result["target_ref"] != target_ref:
+                raise ConflictError("Merge target changed during preflight")
+            if integrate:
+                if not result["clean"] or result != expected:
+                    raise ConflictError("Integration preflight no longer matches the checked result")
+                return {**result, "integration_gate": "passed"}
+            conn.execute(
+                "INSERT INTO outcome_merge_checks (plan_key, payload_json) VALUES (?, ?) "
+                "ON CONFLICT(plan_key) DO UPDATE SET payload_json = excluded.payload_json",
+                (key, outcome_v2.canonical_json(result)),
+            )
+            return result
+
+    def cleanup_workspace_deliveries(self, root: str, common_dir: str | None = None) -> list[str]:
+        """Remove refs for a checkout whose removal has been verified by Git and the filesystem."""
+        removed = []
+        with self._connect(write=True) as conn:
+            self._assert_no_workspace_overlap_conn(conn, "local", root)
+            if os.path.lexists(root):
+                raise ConflictError("Delivery cleanup requires a removed workspace path")
+            for row in conn.execute("SELECT * FROM workspace_baselines WHERE root = ?", (root,)):
+                baseline = json.loads(row["payload_json"])
+                if "git" not in baseline:
+                    continue
+                identity = baseline["git"]["identity"]
+                directory = identity["common_dir"]
+                if common_dir is not None and common_dir != directory:
+                    continue
+                if outcome_v2.local_workspace_identity(directory) != identity["common_identity"]:
+                    raise ConflictError("Cannot clean delivery refs from a replaced Git repository")
+                git = outcome_git.Git(directory, common=True)
+                if os.fsencode(root) in git.worktree_roots():
+                    raise ConflictError("Delivery cleanup requires Git to unregister the worktree")
+                ref = outcome_git.remove_delivery(git, self._collector_scope(), row["dispatch_id"])
+                if ref:
+                    removed.append(ref)
+        return removed
+
+    def reconcile_workspace(self, workspace_id: str) -> dict[str, Any]:
+        self._outcome_coordinator()
+        with self._connect(write=True) as conn:
+            workspace = self._workspace_row(conn, workspace_id)
+            if workspace["provider"] != "git_worktree" or workspace["host"] != "local":
+                raise ValidationError("Workspace reconcile requires a local git_worktree provider")
+            root = workspace["root"]
+            if os.path.lexists(root):
+                self._assert_workspace_identity(workspace)
+                return {"workspace_id": workspace_id, "removed_delivery_refs": [], "workspace_present": True}
+            return {
+                "workspace_id": workspace_id, "removed_delivery_refs": self.cleanup_workspace_deliveries(root),
+                "workspace_present": False,
+            }
+
+    @staticmethod
+    def _latest_observations_conn(conn: sqlite3.Connection, declared: sqlite3.Row) -> dict[str, sqlite3.Row]:
+        rows = conn.execute(
+            "SELECT * FROM observations WHERE dispatch_id = ? AND revision = ? AND id IN "
+            "(SELECT MAX(id) FROM observations WHERE dispatch_id = ? AND revision = ? GROUP BY item_id) "
+            "ORDER BY item_id",
+            (declared["dispatch_id"], declared["revision"], declared["dispatch_id"], declared["revision"]),
+        )
+        return {row["item_id"]: row for row in rows}
+
+    @classmethod
+    def _outcome_receipt_optional(cls, dispatch: sqlite3.Row) -> bool:
+        launch = cls._stored_launch_spec(dispatch)
+        return bool(launch and launch["adapter"] == "codex" and launch["descriptor"]["sandbox"] == "read-only")
+
+    def _outcome_evidence_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, declared: sqlite3.Row,
+    ) -> dict[str, Any]:
+        dispatch_id = dispatch["dispatch_id"]
+        observations = [
+            self._outcome_json_row(row, "payload_json") for row in conn.execute(
+                "SELECT * FROM observations WHERE dispatch_id = ? ORDER BY id", (dispatch_id,),
+            )
+        ]
+        reviews = [dict(row) for row in conn.execute(
+            "SELECT * FROM reviews WHERE dispatch_id = ? ORDER BY id", (dispatch_id,),
+        )]
+        effects = self._list_effects_conn(conn, dispatch_id)
+        effect_results = self._effect_results_conn(conn, dispatch)
+        disposition = self._effect_disposition(effect_results)
+        subject = outcome_v2.digest({
+            "dispatch_id": dispatch_id,
+            "launch_spec_hash": dispatch["launch_spec_hash"],
+            "spec_sha": dispatch["spec_sha"],
+            "generation": dispatch["generation"],
+            "declaration": json.loads(declared["declared_json"]),
+            "completion": declared["completion"],
+            "revision": declared["revision"],
+            "observations": observations,
+            "effects": effects,
+            "effect_disposition": disposition,
+        })
+        receipt = conn.execute("SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+        seal = None
+        if receipt is not None or self._outcome_receipt_optional(dispatch):
+            receipt_evidence = None if receipt is None else {k: receipt[k] for k in (
+                "receipt_id", "outcome", "summary", "files_changed_json", "remaining_work",
+                "launch_token_sha", "created_at",
+            )}
+            seal = outcome_v2.settlement_seal(
+                subject, [review for review in reviews if review["subject_digest"] == subject], receipt_evidence,
+            )
+        return {
+            "observations": observations, "reviews": reviews, "effects": effects,
+            "effect_disposition": disposition, "subject_digest": subject, "candidate_seal": seal,
+        }
+
+    def get_outcome(self, dispatch_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            declared = self._outcome_row(conn, dispatch_id)
+            return {
+                **self._outcome_json_row(declared, "declared_json"),
+                **self._outcome_evidence_conn(conn, dispatch, declared),
+            }
+
+    def _assert_independent_actor_conn(
+        self, conn: sqlite3.Connection, dispatch_id: str, actor: str,
+    ) -> None:
+        worker = self._outcome_worker_row(conn, dispatch_id)
+        if actor == dispatch_id or (worker is not None and actor == worker["worker_id"]):
+            raise ValidationError("The author dispatch or worker cannot supply independent evidence")
+
+    def review_outcome(
+        self, dispatch_id: str, check_id: str, subject_digest: str,
+        reviewer: str, verdict: str, *, notes: str,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        check_id = validate_safe_id(check_id, "check_id")
+        reviewer = _require_non_empty_str(reviewer, "reviewer")
+        _validate_enum(verdict, outcome_v2.REVIEW_VERDICTS, "verdict")
+        outcome_v2.require_digest(subject_digest, "subject_digest")
+        notes = _require_non_empty_str(notes, "notes")
+        with self._connect(write=True) as conn:
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            self._assert_workspace_identity(workspace)
+            self._assert_independent_actor_conn(conn, dispatch_id, reviewer)
+            spec = self._outcome_spec_conn(conn, dispatch)
+            check = next((check for check in spec["checks"] if check["id"] == check_id), None)
+            if check is None:
+                raise ValidationError(f"Review check {check_id!r} is not in the frozen TaskSpec")
+            verdict, notes = outcome_providers.check(check["kind"], verdict, notes)
+            declared = self._outcome_row(conn, dispatch_id)
+            evidence = self._outcome_evidence_conn(conn, dispatch, declared)
+            if subject_digest != evidence["subject_digest"]:
+                raise ConflictError("Review subject digest is stale")
+            if verdict == "pass":
+                if declared["state"] != "observed":
+                    raise BlockedError("Passing review requires all required outcomes to be observed")
+                self._assert_collector_drift_conn(conn, dispatch, workspace, declared, spec)
+            cur = conn.execute(
+                "INSERT INTO reviews (dispatch_id, check_id, subject_digest, reviewer, verdict, notes, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (dispatch_id, check_id, subject_digest, reviewer, verdict, notes, utc_now_iso()),
+            )
+            return dict(conn.execute("SELECT * FROM reviews WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    @staticmethod
+    def _frozen_effect(spec: dict[str, Any], effect_id: str) -> dict[str, Any]:
+        for effect in spec["effects"]:
+            if effect["id"] == effect_id:
+                return effect
+        raise ValidationError("Effect is missing from the frozen TaskSpec")
+
+    def _effect_ledger_status(self, conn: sqlite3.Connection, ledger: dict[str, Any]) -> str:
+        events = ledger["events"]
+        binding = ledger["intent"]
+        if binding.get("mode") == "unmediated":
+            return "unknown"
+        start = next((event for event in events if event["state"] == "in_flight"), None)
+        if start is None:
+            return "not_applied"
+        last = events[-1]
+        result = {"confirmed": "applied", "failed": "not_applied"}.get(last["state"])
+        if binding.get("mode") != "managed" or result is None or last["observation_id"] is None:
+            return "unknown"
+        observation = conn.execute(
+            "SELECT * FROM observations WHERE id = ? AND dispatch_id = ? AND item_id = ? "
+            "AND collector = ? AND error IS NULL AND id > ?",
+            (last["observation_id"], ledger["dispatch_id"], f"$effect:{ledger['effect_id']}",
+             effects.READBACK_COLLECTOR, start["observation_floor"]),
+        ).fetchone()
+        expected = {
+            "idempotency_key": ledger["idempotency_key"], "intent_sha": ledger["intent_sha"],
+            "args_digest": binding["args_digest"], "target": binding["target"], "action": binding["action"],
+            "effect_id": ledger["effect_id"], "result": result,
+            "audit_id_digest": last["event"].get("audit_id_digest"),
+        }
+        if (observation is not None and observation["digest"] == outcome_v2.digest(expected)
+                and json.loads(observation["payload_json"]) == expected):
+            return result
+        return "unknown"
+
+    def _effect_results_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, earlier: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if earlier is None:
+            earlier = self._prior_effect_results_conn(conn, dispatch["task_id"], dispatch["attempt"])
+        results = dict(earlier)
+        spec = self._outcome_spec_conn(conn, dispatch)
+        ledgers = {row["effect_id"]: row for row in self._list_effects_conn(conn, dispatch["dispatch_id"])}
+        for effect in spec["effects"]:
+            effect_id = effect["id"]
+            ledger = ledgers.pop(effect_id, None)
+            if effect_id in earlier and earlier[effect_id]["status"] != "not_applied":
+                continue
+            results[effect_id] = {
+                "status": self._effect_ledger_status(conn, ledger) if ledger else "not_applied",
+                "dispatch_id": dispatch["dispatch_id"], "definition_sha": outcome_v2.digest(effect),
+                "compensates": effect.get("params", {}).get("compensates"),
+            }
+        for effect_id, row in ledgers.items():
+            results[effect_id] = {
+                "status": "unknown", "dispatch_id": dispatch["dispatch_id"],
+                "reported_effect_id": row["intent"].get("effect_id", effect_id),
+            }
+        return results
+
+    def _prior_effect_results_conn(
+        self, conn: sqlite3.Connection, task_id: str, attempt: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        results: dict[str, dict[str, Any]] = {}
+        for prior in conn.execute(
+            "SELECT * FROM dispatches WHERE task_id = ? AND protocol = 'outcome-v2' "
+            "AND (? IS NULL OR attempt < ?) ORDER BY attempt", (task_id, attempt, attempt),
+        ):
+            results = self._effect_results_conn(conn, prior, results)
+            # Only carry outstanding effects across attempts. The original application
+            # and compensation remain independently visible in the prior attempt's ledger.
+            for effect_id, result in tuple(results.items()):
+                if result.get("compensates") and result["status"] == "applied":
+                    results.pop(result["compensates"], None)
+                    del results[effect_id]
+        return results
+
+    @staticmethod
+    def _effect_disposition(results: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+        disposition: dict[str, list[str]] = {state: [] for state in effects.READBACK_STATES}
+        for effect_id, result in sorted(results.items()):
+            disposition[result["status"]].append(effect_id)
+        return disposition
+
+    def _assert_effect_retry_conn(
+        self, conn: sqlite3.Connection, task: sqlite3.Row, spec: dict[str, Any],
+    ) -> None:
+        earlier = self._prior_effect_results_conn(conn, task["task_id"])
+        if not earlier:
+            return
+        if any(result["status"] == "unknown" for result in earlier.values()):
+            raise BlockedError("Prior effects have an unknown disposition; reconcile before retrying")
+        current = {effect["id"]: effect for effect in spec["effects"]}
+        for effect_id, result in earlier.items():
+            if result["status"] == "applied" and not result["compensates"] and (
+                effect_id not in current or outcome_v2.digest(current[effect_id]) != result["definition_sha"]
+            ):
+                raise BlockedError("Retry must preserve the definitions of already applied effects")
+        partial = conn.execute(
+            "SELECT d.* FROM dispatches d JOIN outcomes o USING (dispatch_id) "
+            "WHERE d.task_id = ? AND o.completion = 'partial' ORDER BY d.attempt DESC LIMIT 1", (task["task_id"],),
+        ).fetchone()
+        if partial is not None:
+            original = self._outcome_spec_conn(conn, partial)
+            if not original["effects"]:
+                return
+            original_ids = {effect["id"] for effect in original["effects"] if not effect.get("params", {}).get("compensates")}
+            current_ids = {effect["id"] for effect in current.values() if not effect.get("params", {}).get("compensates")}
+            if original_ids != current_ids:
+                raise BlockedError("Partial retry must preserve the original forward effect IDs")
+
+    @staticmethod
+    def _effect_rows_conn(
+        conn: sqlite3.Connection, dispatch_id: str, effect_id: str,
+    ) -> tuple[sqlite3.Row, sqlite3.Row | None]:
+        keys = (dispatch_id, effect_id)
+        intent = conn.execute(
+            "SELECT * FROM effect_intents WHERE dispatch_id = ? AND effect_id = ?", keys,
+        ).fetchone()
+        if intent is None:
+            raise NotFoundError("Effect intent not found")
+        last = conn.execute(
+            "SELECT * FROM effect_events WHERE dispatch_id = ? AND effect_id = ? ORDER BY id DESC LIMIT 1", keys,
+        ).fetchone()
+        return intent, last
+
+    def _append_effect_event_conn(
+        self, conn: sqlite3.Connection, intent: sqlite3.Row, state: str, actor: str,
+        payload: dict[str, Any], *, observation_id: int | None = None, observation_floor: int | None = None,
+    ) -> dict[str, Any]:
+        cur = conn.execute(
+            "INSERT INTO effect_events (dispatch_id, effect_id, state, actor, event_json, observation_id, "
+            "observation_floor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (intent["dispatch_id"], intent["effect_id"], state, actor, outcome_v2.canonical_json(payload),
+             observation_id, observation_floor, utc_now_iso()),
+        )
+        return self._outcome_json_row(conn.execute(
+            "SELECT * FROM effect_events WHERE id = ?", (cur.lastrowid,),
+        ).fetchone(), "event_json")
+
+    def _insert_effect_intent_conn(
+        self, conn: sqlite3.Connection, dispatch_id: str, effect_id: str, key: str, binding: dict[str, Any],
+    ) -> sqlite3.Row:
+        conn.execute(
+            "INSERT INTO effect_intents (dispatch_id, effect_id, intent_json, intent_sha, idempotency_key, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (dispatch_id, effect_id, outcome_v2.canonical_json(binding), outcome_v2.digest(binding), key,
+             utc_now_iso()),
+        )
+        return self._effect_rows_conn(conn, dispatch_id, effect_id)[0]
+
+    def record_effect_intent(
+        self, dispatch_id: str, effect_id: str, idempotency_key: str, *, expires_at: str | None = None,
+        max_calls: int = 1, args_digest: str | None = None, compensates: str | None = None,
+        launch_token: str | None = None,
+    ) -> dict[str, Any]:
+        if launch_token is None or compensates is not None:
+            self._outcome_coordinator()
+        effect_id = validate_safe_id(effect_id, "effect_id")
+        key = effects.effect_key(idempotency_key)
+        _require_positive_int(max_calls, "max_calls")
+        expiry = self._effect_expiry({"expires_at": expires_at}) if expires_at is not None else None
+        with self._connect(write=True) as conn:
+            existing = conn.execute(
+                "SELECT * FROM effect_intents WHERE idempotency_key = ? OR (dispatch_id = ? AND effect_id = ?)",
+                (key, dispatch_id, effect_id),
+            ).fetchall()
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            if dispatch["protocol"] != "outcome-v2":
+                raise ConflictError("Effect intents require an outcome-v2 dispatch")
+            if launch_token is not None:
+                self._active_outcome_dispatch(
+                    conn, dispatch_id, launch_token=launch_token, authenticate_worker=True,
+                )
+                worker = self._outcome_worker_row(conn, dispatch_id)
+                if worker is None or worker["status"] not in _ACTIVE_WORKER_STATUSES or worker["termination_pending"]:
+                    raise ConflictError("A worker can propose effects only while its dispatch is active")
+            spec = self._outcome_spec_conn(conn, dispatch)
+            effect = self._frozen_effect(spec, effect_id)
+            params = effect.get("params", {})
+            binding = {
+                "mode": "managed", "dispatch_id": dispatch_id, "effect_id": effect_id,
+                "spec_sha": dispatch["spec_sha"], "generation": dispatch["generation"],
+                "args_digest": outcome_v2.digest(params), "definition_sha": outcome_v2.digest(effect),
+                "target": effect["target"], "action": effect["action"], "risk": effect["risk"], "kind": effect["kind"],
+                "idempotency_key": key, "max_calls": max_calls, "compensates": compensates,
+                "credential_ref": effects.credential_reference(params.get("credential_ref")),
+            }
+            if args_digest is not None and outcome_v2.require_digest(args_digest, "args_digest") != binding["args_digest"]:
+                raise ConflictError("Effect arguments changed. A fresh intent and gate are required")
+            if existing:
+                saved = json.loads(existing[0]["intent_json"])
+                if (
+                    len(existing) != 1 or any(saved.get(name) != value for name, value in binding.items())
+                    or (expiry is not None and self._effect_expiry(saved) != expiry)
+                ):
+                    raise ConflictError("Effect intent or idempotency key already has a different binding")
+                return self._outcome_json_row(existing[0], "intent_json")
+            if effect["kind"] not in effects.KINDS or params.get("compensates") != compensates:
+                raise ValidationError("Effect provider or compensation does not match the frozen TaskSpec")
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            self._assert_workspace_identity(workspace)
+            self._assert_effect_action_conn(conn, dispatch, workspace, binding)
+            now = datetime.now(timezone.utc)
+            expiry = expiry or now + timedelta(hours=1)
+            if expiry <= now:
+                raise ValidationError("Effect approval must expire in the future")
+            binding.update(expires_at=expiry.astimezone(timezone.utc).isoformat(), gate_id=f"gate-effect-{secrets.token_hex(8)}")
+            gate_question = (
+                f"Approve effect {effect_id} ({binding['risk']}) to {binding['action']} at {binding['target']} "
+                f"with key {key}, argument digest {binding['args_digest']}, expiry {binding['expires_at']}, "
+                f"and call limit {max_calls}? Intent digest {outcome_v2.digest(binding)}."
+            )
+            self._create_gate(
+                dispatch["task_id"], gate_question, category=effects.gate_category(binding["action"]),
+                options=["approve", "deny"], gate_id=binding["gate_id"], effect_dispatch_id=dispatch_id,
+            )
+            intent = self._insert_effect_intent_conn(conn, dispatch_id, effect_id, key, binding)
+            actor = dispatch_id if launch_token is not None else "coordinator"
+            self._append_effect_event_conn(conn, intent, "planned", actor, {"intent_sha": intent["intent_sha"]})
+            return self._outcome_json_row(intent, "intent_json")
+
+    def _assert_effect_action_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, workspace: sqlite3.Row, binding: dict[str, Any],
+    ) -> None:
+        latest = self._task_spec_row(conn, dispatch["task_id"], None)
+        if latest["spec_sha"] != dispatch["spec_sha"]:
+            raise ConflictError("TaskSpec changed. A fresh dispatch, intent and gate are required")
+        self._assert_outcome_launch_binding(conn, dispatch, workspace)
+        if (self._get_run_row(conn, dispatch["run_id"])["status"] != "active"
+                or self._unmet_dependencies(conn, dispatch["task_id"])):
+            raise BlockedError("Effect requires an active run and completed upstream dependencies")
+
+        earlier = self._prior_effect_results_conn(conn, dispatch["task_id"], dispatch["attempt"])
+        current = self._effect_results_conn(conn, dispatch, earlier)
+        target = binding["compensates"] or binding["effect_id"]
+        result = current.get(target)
+        if any(item.get("reported_effect_id") in (target, binding["effect_id"]) for item in current.values()):
+            raise BlockedError("The effect has a direct write report with unknown disposition")
+        if binding["compensates"]:
+            if not result or result["status"] != "applied":
+                raise BlockedError("Compensation requires a confirmed applied effect")
+            if any(
+                item.get("compensates") == target and item["status"] != "not_applied"
+                for item in current.values()
+            ):
+                raise BlockedError("Another compensation may already have taken effect")
+        elif result and result["status"] != "not_applied":
+            raise BlockedError("The effect is already applied or its disposition is unknown")
+        elif conn.execute(
+            "SELECT 1 FROM outcomes WHERE dispatch_id = ? AND completion = 'partial'", (dispatch["dispatch_id"],),
+        ).fetchone():
+            raise BlockedError("A partial dispatch requires a new attempt for remaining forward effects")
+
+    def _effect_readback_dispatch_conn(
+        self, conn: sqlite3.Connection, dispatch_id: str,
+    ) -> tuple[sqlite3.Row, sqlite3.Row]:
+        dispatch = self._get_dispatch_row(conn, dispatch_id)
+        if self._get_task_row(conn, dispatch["task_id"])["current_dispatch_id"] != dispatch_id:
+            raise ConflictError("Effect readback requires the current dispatch")
+        if not conn.execute(
+            "SELECT 1 FROM workspace_claims WHERE dispatch_id = ? AND generation = ? AND state = 'active'",
+            (dispatch_id, dispatch["generation"]),
+        ).fetchone():
+            raise ConflictError("Effect readback requires an active workspace claim")
+        workspace = self._workspace_row(conn, dispatch["workspace_id"])
+        if workspace["generation"] != dispatch["generation"]:
+            raise ConflictError("Effect readback requires the current workspace generation")
+        return dispatch, workspace
+
+    def effect_request(
+        self, dispatch_id: str, effect_id: str, key: str, *, args_digest: str | None = None, readback: bool = False,
+    ) -> tuple[effects.EffectRequest, dict[str, Any]]:
+        self._outcome_coordinator()
+        effect_id = validate_safe_id(effect_id, "effect_id")
+        key = effects.effect_key(key)
+        with self._connect() as conn:
+            intent, last = self._effect_rows_conn(conn, dispatch_id, effect_id)
+            binding = json.loads(intent["intent_json"])
+            if binding.get("mode") != "managed":
+                raise BlockedError("A broker-managed effect intent is required")
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            effect = self._frozen_effect(self._outcome_spec_conn(conn, dispatch), effect_id)
+            params = effect.get("params", {})
+            if (
+                intent["idempotency_key"] != key or outcome_v2.digest(binding) != intent["intent_sha"]
+                or binding["definition_sha"] != outcome_v2.digest(effect)
+                or binding["args_digest"] != outcome_v2.digest(params)
+                or binding["spec_sha"] != dispatch["spec_sha"] or binding["generation"] != dispatch["generation"]
+                or (args_digest is not None and outcome_v2.require_digest(args_digest, "args_digest") != binding["args_digest"])
+            ):
+                raise ConflictError("Effect request has a different binding")
+            if readback and last["state"] not in ("confirmed", "failed"):
+                self._effect_readback_dispatch_conn(conn, dispatch_id)
+            return effects.EffectRequest(
+                dispatch_id, effect_id, intent["intent_sha"], key, effect["kind"], effect["target"],
+                effect["action"], effect["risk"], params,
+            ), self._outcome_json_row(last, "event_json")
+
+    def _begin_effect(self, request: effects.EffectRequest) -> tuple[dict[str, Any], bool]:
+        self._outcome_coordinator()
+        if getattr(self._tx_local, "conn", None) is not None:
+            raise ConflictError("Effect execution requires a standalone transaction")
+        dispatch_id, effect_id = request.dispatch_id, request.effect_id
+        with self._connect(write=True) as conn:
+            current_request, last = self.effect_request(dispatch_id, effect_id, request.idempotency_key)
+            if request != current_request:
+                raise ConflictError("Effect request has a different binding")
+            if last["state"] not in ("planned", "approved"):
+                return last, False
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            self._assert_workspace_identity(workspace)
+            intent, _ = self._effect_rows_conn(conn, dispatch_id, effect_id)
+            binding = json.loads(intent["intent_json"])
+            self._assert_effect_action_conn(conn, dispatch, workspace, binding)
+            gate = self._get_gate_row(conn, binding["gate_id"])
+            if (
+                gate["task_id"] != dispatch["task_id"] or gate["status"] != "resolved"
+                or gate["resolution"] != "approve" or self._open_gate_ids(conn, dispatch["task_id"])
+            ):
+                raise BlockedError("Effect requires its own resolved approval gate and no open task gates")
+            self._assert_independent_actor_conn(conn, dispatch_id, gate["resolved_by"])
+            if self._effect_expiry(binding) <= datetime.now(timezone.utc):
+                raise BlockedError("Effect approval expired")
+            calls = conn.execute(
+                "SELECT COUNT(*) FROM effect_events WHERE dispatch_id = ? AND effect_id = ? "
+                "AND state = 'in_flight' AND observation_floor IS NOT NULL",
+                (dispatch_id, effect_id),
+            ).fetchone()[0]
+            if calls >= binding["max_calls"]:
+                raise BlockedError("Effect call limit exhausted")
+            if last["state"] == "planned":
+                self._append_effect_event_conn(conn, intent, "approved", gate["resolved_by"], {
+                    "intent_sha": intent["intent_sha"], "gate_id": gate["gate_id"],
+                    "expires_at": binding["expires_at"], "max_calls": binding["max_calls"],
+                })
+            floor = conn.execute("SELECT COALESCE(MAX(id), 0) FROM observations").fetchone()[0]
+            return self._append_effect_event_conn(conn, intent, "in_flight", request.kind, {
+                "intent_sha": request.intent_sha, "call": calls + 1,
+            }, observation_floor=floor), True
+
+    def _note_effect_response(
+        self, request: effects.EffectRequest, start_id: int, reason: str, audit_sha: str | None,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        with self._connect(write=True) as conn:
+            intent, last = self._effect_rows_conn(conn, request.dispatch_id, request.effect_id)
+            if last["id"] != start_id or last["state"] != "in_flight":
+                raise ConflictError("Effect invocation changed before recording its response")
+            state = "unknown" if reason == "response_lost" else "in_flight"
+            return self._append_effect_event_conn(conn, intent, state, request.kind, {
+                "intent_sha": request.intent_sha, "reason": reason, "audit_id_digest": audit_sha,
+            })
+
+    def _replay_effect_readback(self, last: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as conn:
+            observation = conn.execute("SELECT * FROM observations WHERE id = ?", (last["observation_id"],)).fetchone()
+            return dict(last, replayed=True, observation=self._outcome_json_row(observation, "payload_json"))
+
+    def _record_effect_readback(
+        self, request: effects.EffectRequest, expected_event_id: int, state: str, audit_sha: str | None, *,
+        reconcile: bool,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        with self._connect(write=True) as conn:
+            dispatch, _ = self._effect_readback_dispatch_conn(conn, request.dispatch_id)
+            intent, last = self._effect_rows_conn(conn, request.dispatch_id, request.effect_id)
+            if last["id"] != expected_event_id or last["state"] not in ("in_flight", "unknown"):
+                raise ConflictError("Effect invocation changed before recording readback")
+            now = utc_now_iso()
+            conn.execute(
+                "INSERT INTO outcomes (dispatch_id, completion, declared_json, state, revision, created_at, updated_at) "
+                "VALUES (?, 'unknown', ?, 'pending', 1, ?, ?) ON CONFLICT(dispatch_id) DO NOTHING",
+                (request.dispatch_id, '{"items":[]}', now, now),
+            )
+            spec = self._outcome_spec_conn(conn, dispatch)
+            declared = self._outcome_row(conn, request.dispatch_id)
+            payload = {
+                **request.binding(), "effect_id": request.effect_id, "result": state, "audit_id_digest": audit_sha,
+            }
+            observation = self._append_observation_conn(
+                conn, declared, spec, f"$effect:{request.effect_id}", effects.READBACK_COLLECTOR, "1", payload, None,
+                deduplicate=True,
+            )
+            event = self._outcome_json_row(last, "event_json")
+            if reconcile:
+                next_state = {"applied": "confirmed", "not_applied": "failed", "unknown": "unknown"}[state]
+                if next_state != last["state"] or last["observation_id"] != observation["id"]:
+                    event = self._append_effect_event_conn(
+                        conn, intent, next_state, effects.READBACK_COLLECTOR,
+                        {"intent_sha": request.intent_sha, "audit_id_digest": audit_sha},
+                        observation_id=observation["id"],
+                    )
+            return {**event, "observation": observation}
+
+    def report_unmediated_effect(
+        self, dispatch_id: str, effect_id: str, *, launch_token: str | None = None,
+    ) -> dict[str, Any]:
+        if launch_token is None:
+            self._outcome_coordinator()
+        effect_id = validate_safe_id(effect_id, "effect_id")
+        with self._connect(write=True) as conn:
+            dispatch, _ = self._active_outcome_dispatch(
+                conn, dispatch_id, authenticate_worker=launch_token is not None, launch_token=launch_token,
+            )
+            spec = self._outcome_spec_conn(conn, dispatch)
+            frozen = next((item for item in spec["effects"] if item["id"] == effect_id), {})
+            row_id = f"$unmediated:{effect_id}"
+            try:
+                _, event = self._effect_rows_conn(conn, dispatch_id, row_id)
+            except NotFoundError:
+                intent = self._insert_effect_intent_conn(
+                    conn, dispatch_id, row_id, f"$unmediated:{outcome_v2.digest([dispatch_id, effect_id])}", {
+                        "mode": "unmediated", "effect_id": effect_id, "risk": frozen.get("risk", "high"),
+                        "target": frozen.get("target"), "action": frozen.get("action"),
+                        "spec_sha": dispatch["spec_sha"], "generation": dispatch["generation"],
+                    },
+                )
+                return self._append_effect_event_conn(
+                    conn, intent, "unmediated", dispatch_id if launch_token is not None else "coordinator", {},
+                )
+            return self._outcome_json_row(event, "event_json")
+
+    @staticmethod
+    def _effect_expiry(payload: dict[str, Any]) -> datetime:
+        raw = payload.get("expires_at")
+        if not isinstance(raw, str):
+            raise ValidationError("Effect approval requires an expires_at timestamp")
+        try:
+            expiry = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValidationError("Invalid effect approval expiry") from exc
+        if expiry.tzinfo is None:
+            raise ValidationError("Effect approval expiry requires a timezone")
+        return expiry
+
+    def record_effect_event(
+        self, dispatch_id: str, effect_id: str, state: str, actor: str, *,
+        payload: dict[str, Any] | None = None, observation_id: int | None = None, launch_token: str | None = None,
+    ) -> dict[str, Any]:
+        if state != "unmediated":
+            raise ConflictError("Managed effect transitions require the broker and independent readback")
+        if payload or observation_id is not None:
+            raise ValidationError("Direct effect reports accept only the effect ID")
+        return self.report_unmediated_effect(dispatch_id, effect_id, launch_token=launch_token)
+
+    def _list_effects_conn(self, conn: sqlite3.Connection, dispatch_id: str) -> list[dict[str, Any]]:
+        return [
+            {
+                **self._outcome_json_row(intent, "intent_json"),
+                "events": [
+                    self._outcome_json_row(event, "event_json") for event in conn.execute(
+                        "SELECT * FROM effect_events WHERE dispatch_id = ? AND effect_id = ? ORDER BY id",
+                        (dispatch_id, intent["effect_id"]),
+                    )
+                ],
+            }
+            for intent in conn.execute(
+                "SELECT * FROM effect_intents WHERE dispatch_id = ? ORDER BY effect_id", (dispatch_id,),
+            )
+        ]
+
+    def list_effects(self, dispatch_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            self._get_dispatch_row(conn, dispatch_id)
+            return self._list_effects_conn(conn, dispatch_id)
+
+    def _settlement_replay_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, decision: str, input_sha: str,
+    ) -> dict[str, Any] | None:
+        if dispatch["protocol"] != "outcome-v2":
+            raise ConflictError("Operation requires an outcome-v2 dispatch")
+        if self._get_task_row(conn, dispatch["task_id"])["current_dispatch_id"] != dispatch["dispatch_id"]:
+            raise ConflictError("Settlement requires the current dispatch")
+        existing = conn.execute(
+            "SELECT * FROM outcome_settlements WHERE dispatch_id = ?", (dispatch["dispatch_id"],),
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["decision"] != decision or existing["input_sha"] != input_sha:
+            raise ConflictError("Dispatch already settled with a different decision or input")
+        return json.loads(existing["result_json"])
+
+    @staticmethod
+    def _store_outcome_settlement(
+        conn: sqlite3.Connection, dispatch_id: str, decision: str, input_sha: str,
+        result: dict[str, Any], now: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO outcome_settlements (dispatch_id, decision, input_sha, result_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?)", (dispatch_id, decision, input_sha, outcome_v2.canonical_json(result), now),
+        )
+
+    def _require_outcome_evidence_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, declared: sqlite3.Row,
+        spec: dict[str, Any], evidence: dict[str, Any],
+    ) -> None:
+        completion = declared["completion"]
+        if completion != "complete" and not (completion == "no_op" and spec["allow_no_op"]):
+            raise BlockedError(f"Completion {completion!r} is not eligible for finish")
+        declared_items = {item["id"]: item for item in json.loads(declared["declared_json"])["items"]}
+        observations = self._latest_observations_conn(conn, declared)
+        for item in spec["required_outcomes"]:
+            item_id = item["id"]
+            observed = observations.get(item_id)
+            if item_id not in declared_items or observed is None or observed["error"] is not None:
+                raise BlockedError(f"Required outcome {item_id!r} needs a successful observation")
+            if declared_items[item_id].get("digest", observed["digest"]) != observed["digest"]:
+                raise BlockedError(f"Observation digest does not match declared outcome {item_id!r}")
+        if completion == "no_op":
+            if not observations:
+                raise BlockedError("no_op requires independent observation of zero change")
+            for observed in observations.values():
+                payload = json.loads(observed["payload_json"])
+                if observed["error"] is not None or not isinstance(payload, dict) or payload.get("no_change") is not True:
+                    raise BlockedError("no_op requires independent observation of zero change for every outcome")
+        latest_reviews = {
+            review["check_id"]: review for review in evidence["reviews"]
+            if review["subject_digest"] == evidence["subject_digest"]
+        }
+        for check in spec["checks"]:
+            if not check["required"]:
+                continue
+            review = latest_reviews.get(check["id"])
+            if review is None or review["verdict"] != "pass":
+                raise BlockedError(f"Required check {check['id']!r} needs a current passing review")
+            self._assert_independent_actor_conn(conn, dispatch["dispatch_id"], review["reviewer"])
+        disposition = evidence["effect_disposition"]
+        if disposition["unknown"]:
+            raise BlockedError("Effects with unknown or in-flight disposition require independent reconciliation")
+        if completion == "no_op" and (evidence["effects"] or disposition["applied"]):
+            raise BlockedError("no_op cannot settle recorded effects")
+        if completion == "complete":
+            results = self._effect_results_conn(conn, dispatch)
+            if any(result.get("compensates") and result["status"] == "applied" for result in results.values()):
+                raise BlockedError("Confirmed compensation requires partial or rejected settlement")
+            for effect in spec["effects"]:
+                if effect.get("params", {}).get("compensates"):
+                    continue
+                result = results[effect["id"]]
+                if result["status"] != "applied" or result["definition_sha"] != outcome_v2.digest(effect):
+                    raise BlockedError(f"Effect {effect['id']!r} lacks confirmed independent readback")
+
+    def finish_outcome_dispatch(self, dispatch_id: str, *, seal: str, notes: str) -> dict[str, Any]:
+        self._outcome_coordinator()
+        notes = _require_non_empty_str(notes, "notes")
+        outcome_v2.require_digest(seal, "seal")
+        input_sha = outcome_v2.digest({"seal": seal, "notes": notes})
+        with self._connect(write=True) as conn:
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            replay = self._settlement_replay_conn(conn, dispatch, "accepted", input_sha)
+            if replay is not None:
+                return replay
+            dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            task_id, run_id = dispatch["task_id"], dispatch["run_id"]
+            if self._get_run_row(conn, run_id)["status"] != "active":
+                raise ConflictError("Finish requires an active run")
+            worker = self._outcome_worker_row(conn, dispatch_id)
+            if worker is None or worker["status"] != "exited" or (
+                worker["exit_code"] != 0 or worker["termination_reason"] != "normal_exit"
+            ):
+                raise ConflictError("Finish requires a worker with a normal zero exit")
+            self._require_outcome_worker_exit(worker)
+            receipt = conn.execute("SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+            if receipt is None:
+                if not self._outcome_receipt_optional(dispatch):
+                    raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
+            elif receipt["outcome"] != "succeeded" or receipt["launch_token_sha"] != outcome_v2.digest(dispatch["launch_token"]):
+                raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
+            if self._open_gate_ids(conn, task_id):
+                raise BlockedError("Finish requires all task gates resolved")
+            upstream = self._upstream_dispatch_snapshot_conn(conn, task_id)
+            if self._unmet_dependencies(conn, task_id) or upstream != json.loads(dispatch["upstream_dispatches_json"]):
+                raise BlockedError("Finish requires unchanged, completed upstream dependencies")
+            self._assert_workspace_identity(workspace)
+            spec = self._outcome_spec_conn(conn, dispatch)
+            self._assert_outcome_launch_binding(conn, dispatch, workspace)
+            declared = self._outcome_row(conn, dispatch_id)
+            evidence = self._outcome_evidence_conn(conn, dispatch, declared)
+            self._require_outcome_evidence_conn(conn, dispatch, declared, spec, evidence)
+            if evidence["candidate_seal"] != seal:
+                raise ConflictError("Finish seal does not match the current evidence")
+            self._assert_collector_drift_conn(conn, dispatch, workspace, declared, spec)
+
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE outcomes SET state = 'sealed', seal = ?, updated_at = ? WHERE dispatch_id = ?",
+                (seal, now, dispatch_id),
+            )
+            conn.execute(
+                "UPDATE dispatches SET status = 'completed', ended_at = COALESCE(ended_at, ?), "
+                "progress_note = NULL, progress_updated_at = NULL WHERE dispatch_id = ?", (now, dispatch_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'completed', verification_status = 'verified', verification_notes = ?, "
+                "pre_block_status = NULL, updated_at = ? WHERE task_id = ? AND current_dispatch_id = ?",
+                (notes, now, task_id, dispatch_id),
+            )
+            conn.execute(
+                "UPDATE receipts SET verification_status = 'verified', verification_notes = ?, "
+                "verified_at = ? WHERE dispatch_id = ?", (notes, now, dispatch_id),
+            )
+            self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
+            self.release_worker(worker["worker_id"], update_worktree_claim=True)
+            claim = self._release_workspace_conn(conn, dispatch, now)
+            unblocked = self._recompute_readiness_conn(conn, run_id)
+            message = self._send_message_conn(
+                conn, run_id, "worker_done", task_id=task_id, dispatch_id=dispatch_id,
+                subject="Accepted outcome", body=notes, payload={"decision": "accepted", "seal": seal},
+            )
+            result = {
+                "dispatch_id": dispatch_id, "task_id": task_id, "run_id": run_id,
+                "decision": "accepted", "seal": seal, "verification_status": "verified",
+                "workspace_claim": claim, "worker_released": True,
+                "unblocked_tasks": unblocked, "message": message,
+            }
+            self._store_outcome_settlement(conn, dispatch_id, "accepted", input_sha, result, now)
+            return result
+
+    def reject_dispatch(
+        self, dispatch_id: str, *, reason: str, actor: str = DEFAULT_COORDINATOR_RECIPIENT,
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        reason = _require_non_empty_str(reason, "reason")
+        actor = _require_non_empty_str(actor, "actor")
+        input_sha = outcome_v2.digest({"reason": reason, "actor": actor})
+        with self._connect(write=True) as conn:
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            replay = self._settlement_replay_conn(conn, dispatch, "rejected", input_sha)
+            if replay is not None:
+                return replay
+            self._active_outcome_dispatch(conn, dispatch_id)
+            self._assert_independent_actor_conn(conn, dispatch_id, actor)
+            task_id, run_id = dispatch["task_id"], dispatch["run_id"]
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE dispatches SET status = 'failed', ended_at = COALESCE(ended_at, ?), last_failure = ?, "
+                "progress_note = NULL, progress_updated_at = NULL WHERE dispatch_id = ?",
+                (now, reason, dispatch_id),
+            )
+            # Keep an open gate effective while recording the rejection as the task's restored status.
+            conn.execute(
+                "UPDATE tasks SET status = CASE WHEN status = 'blocked' THEN 'blocked' ELSE 'failed' END, "
+                "pre_block_status = CASE WHEN status = 'blocked' THEN 'failed' ELSE NULL END, "
+                "verification_status = 'unverified', verification_notes = NULL, updated_at = ? "
+                "WHERE task_id = ? AND current_dispatch_id = ?",
+                (now, task_id, dispatch_id),
+            )
+            self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
+            message = self._send_message_conn(
+                conn, run_id, "info", sender=actor, task_id=task_id, dispatch_id=dispatch_id,
+                subject="Rejected outcome", body=reason,
+                payload={"decision": "rejected", "reason": reason, "generation": dispatch["generation"]},
+            )
+            result = {
+                "dispatch_id": dispatch_id, "decision": "rejected", "reason": reason,
+                "actor": actor, "message": message,
+                "effect_disposition": self._effect_disposition(self._effect_results_conn(conn, dispatch)),
+            }
+            self._store_outcome_settlement(conn, dispatch_id, "rejected", input_sha, result, now)
+            return result
+
     def record_receipt(
         self,
         dispatch_id: str,
@@ -6410,7 +8553,13 @@ class MaoStore:
             run_id = dispatch_row["run_id"]
             task_row = self._get_task_row(conn, task_id)
 
-            if token_clean is not None:
+            is_outcome_v2 = dispatch_row["protocol"] == "outcome-v2"
+            if is_outcome_v2:
+                self._active_outcome_dispatch(
+                    conn, dispatch_id, launch_token=token_clean, authenticate_worker=True,
+                )
+
+            elif token_clean is not None:
                 expected_token = (
                     dispatch_row["launch_token"]
                     if "launch_token" in dispatch_row.keys()
@@ -6475,7 +8624,7 @@ class MaoStore:
                     },
                 )
 
-            if outcome == "succeeded":
+            if outcome == "succeeded" and not is_outcome_v2:
                 open_gates = self._open_gate_ids(conn, task_id)
                 if open_gates:
                     raise BlockedError(
@@ -6531,8 +8680,8 @@ class MaoStore:
                 conn.execute(
                     "INSERT INTO receipts "
                     "(receipt_id, dispatch_id, task_id, run_id, outcome, summary, "
-                    "files_changed_json, remaining_work, verification_status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?)",
+                    "files_changed_json, remaining_work, verification_status, created_at, launch_token_sha) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, ?)",
                     (
                         receipt_id,
                         dispatch_id,
@@ -6543,10 +8692,18 @@ class MaoStore:
                         json.dumps(files_list),
                         remaining_work,
                         now,
+                        outcome_v2.digest(token_clean) if is_outcome_v2 else None,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ConflictError("Receipt already recorded for dispatch") from exc
+
+            if is_outcome_v2:
+                return {
+                    "receipt": _deserialize_receipt(self._get_receipt_row(conn, dispatch_id)),
+                    "unblocked_tasks": [],
+                    "message": None,
+                }
 
             settled_status = "completed" if outcome == "succeeded" else "failed"
             if outcome == "failed":
@@ -6687,6 +8844,8 @@ class MaoStore:
 
         now = utc_now_iso()
         with self._connect(write=True) as conn:
+            if self._get_dispatch_row(conn, dispatch_id)["protocol"] == "outcome-v2":
+                raise ConflictError("Use dispatch finish to verify an outcome-v2 receipt")
             receipt_row = self._get_receipt_row(conn, dispatch_id)
             self._update_receipt_verification_conn(conn, receipt_row, status, notes, now)
             conn.execute(
@@ -6724,6 +8883,8 @@ class MaoStore:
             if row is None:
                 return False
             if row["current_dispatch_id"] != dispatch_id:
+                return False
+            if self._get_dispatch_row(conn, dispatch_id)["protocol"] == "outcome-v2":
                 return False
             if row["status"] == "completed":
                 return False

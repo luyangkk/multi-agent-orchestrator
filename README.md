@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/luyangkk/multi-agent-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/luyangkk/multi-agent-orchestrator/actions/workflows/ci.yml) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-A zero-dependency Python 3 headless orchestration CLI and coordinator skill for dispatching coding and research agents (**Claude Code**, **Antigravity CLI `agy`**, and **`generic`/Codex** templates) across local and SSH-connected macOS/Ubuntu machines — with DAG tasks, decision gates, acceptance contracts, evidence-based agent routing, and verifiable receipts.
+A zero-dependency Python 3 CLI and coordinator skill for headless agent orchestration. It supports Claude Code, Antigravity CLI (`agy`), local Codex, and caller-owned `generic` commands, with DAG tasks, decision gates, and independent acceptance.
 
 ## Start here: offline demo (L0)
 
@@ -20,9 +20,9 @@ mao --version --json
 /path/to/multi-agent-orchestrator/bin/mao --version --json
 ```
 
-The `capabilities` array must include `one-v1`. If `mao` is missing, use a source `bin/mao` where available or the approval-gated bootstrap below. If an existing `mao` or source entry point responds but lacks `one-v1`, **stop** and use a matching source checkout/entry point that provides it; do not auto-upgrade or replace it. `--version --json` does not open the state database.
+The demo requires `one-v1` in the `capabilities` array. Use a matching source checkout if the installed command lacks the capability. `--version --json` works before a state database exists.
 
-## One real dispatch, then independent finish
+## One real dispatch with one-v1
 
 Use `mao` below; without installation, substitute `/path/to/multi-agent-orchestrator/bin/mao`. After the agent binary is installed and logged in and the task scope and write/tool permissions are approved, a real local dispatch is one command:
 
@@ -41,6 +41,35 @@ mao dispatch finish <dispatch_id> --notes "Read <result_file>; independently che
 ```
 
 `--notes` is required; the default verification status is `verified`, and `--status internal-only` is available for honest internal-only acceptance. `finish` rejects a wrong ID, failed or missing receipt, missing/empty result, unconfirmed worker exit, and worker self-signing (`MAO_DISPATCH_ID`/`MAO_LAUNCH_TOKEN`/`MAO_TASK_ID`). On success it verifies the receipt/task, releases the worker, and completes a single-task run when possible; repeating `finish` after success is idempotent.
+
+## One task with outcome-v2
+
+Check for `one-v2` in `mao --version --json` and select the `outcome-v2` protocol explicitly.
+
+```bash
+mao dispatch one --protocol outcome-v2 --agent codex --profile report \
+  --text-file task.txt --request-id report-01 --wait --json
+```
+
+This local entry point creates a task directory, registers a workspace, and freezes a TaskSpec. The default profile is `report`. The worker writes the result, a token-bound receipt, and the separate `outcome_file` described in `TASK.md`. After the worker exits, the coordinator uses the same state directory for each step.
+
+```bash
+mao outcome ingest "$DISPATCH_ID" --json
+mao outcome observe "$DISPATCH_ID" --json
+mao outcome show "$DISPATCH_ID" --json
+mao outcome review "$DISPATCH_ID" --check review --subject-digest "$SUBJECT_DIGEST" \
+  --reviewer "$REVIEWER_ID" --verdict pass --notes "Compared the report against the source data" --json
+mao outcome show "$DISPATCH_ID" --json
+mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "Accepted after independent review" --json
+```
+
+Use `subject_digest` from the first `outcome show` and `candidate_seal` from the second. A succeeded receipt records the worker's claim. Only `finish` accepts the v2 outcome and unlocks downstream tasks. It releases the accepted workspace claim and attempts to complete an eligible single-task run. If `run_completed` is false after acceptance, resolve the run blocker and replay `finish` with the same seal and notes, or use `mao run complete`. Use `mao run complete` for eligible multi-task runs. `--demo` continues to use one-v1.
+
+`mao task profile list` shows the eight portable templates. Render a TaskSpec with `mao task profile render coding --workspace-id "$WORKSPACE_ID"`, register the matching `git_worktree` workspace, and save the rendered JSON with `mao task spec set "$TASK_ID" --file spec.json`. Keep the brief in the task directory and write the deliverable and outcome declaration inside the checkout. Start with `mao worker start --protocol outcome-v2 --workspace-id "$WORKSPACE_ID" --task "$TASK_ID" --agent codex`. For writable local launches with Codex, Claude, or agy, MAO creates `<state_dir>/protocols/<dispatch_id>/` for the token-bound receipt. The launch output reports `receipt_file`. Use this explicit workspace flow for coding and for tasks that need additional checks or effects. `mao outcome providers --json` shows the available providers.
+
+For a read-access TaskSpec launched with Codex `--sandbox read-only`, the coordinator records the declared outcome using the worker's final report and verifies it independently. A confirmed normal zero exit, the token-bound declaration, and independent outcome evidence allow `finish` without a receipt. Write-access launches use the token-bound JSON receipt.
+
+For a TaskSpec effect, a live worker with authorized state access can propose an `effect intent` using its launch token. A sandboxed worker can send the proposed effect ID and idempotency key to the coordinator to record. The coordinator resolves the approval gate and calls `effect execute` with the same idempotency key. `effect readback` gathers independent evidence and `effect reconcile` records the disposition when conclusive. Partial completion and unknown or in-flight effects block `finish`. The built-ins cover local mock, numeric-loopback HTTP, and a sandboxed fixture command. A Python caller can configure its own broker. See the [outcome-v2 lifecycle](docs/architecture.md#310-outcome-v2-settlement).
 
 ## Install or run from source
 
@@ -87,16 +116,17 @@ The L0 and `one` paths above cover a single local task. The following capabiliti
 - **Safe headless adapters + `--prompt-prefix`**:
   - `claude`: `claude -p` with `--permission-mode dontAsk`, conservative `--allowedTools Read,Glob,Grep,Edit,Write`, interactive/shell tools (`Bash`, `AskUserQuestion`, `NotebookEdit`) disallowed by default; `--dangerously-skip-permissions` is never added unless passed deliberately (`bypassPermissions` rejected without it).
   - `agy`: `agy -p` with `--mode accept-edits` and `--sandbox`; optional `--model`, `--effort`, `--print-timeout`, `--add-dir`; `--dangerously-skip-permissions` only when passed deliberately.
-  - `generic`: custom executable/script template with `{brief}`, `{dispatch_id}`, `{task_dir}`, `{result_file}`, `{receipt_file}`, `{prompt}` substitution and `MAO_*` env vars (ready for Codex CLI or test harnesses).
+  - `codex`: local `codex exec` with typed launch options and separate final-message output.
+  - `generic`: caller-owned executable/script template with `{brief}`, `{dispatch_id}`, `{task_dir}`, `{result_file}`, `{receipt_file}`, `{prompt}` substitution and `MAO_*` env vars.
   - `--prompt-prefix <text>`: prepends a slash command (e.g., `/boost`, `/spawn`) as the literal first token on line 1 (or separated by a blank line for multi-line prefixes) across all adapters so slash-command dispatches stay on standard adapters.
 - **Non-interactive SSH placement**: `--host <alias>` wraps remote calls with `ssh -o BatchMode=yes -o ConnectTimeout=15`, explicit `PATH` export, `MAO_*` env vars, `cd <workdir>`, and remote + local hard timeouts (without erroneously `stat()`-ing remote result paths on the local host).
 - **Atomic supervision, crash recovery & passive progress**: Persists `supervisor_pid` and enforces terminal-state immutability; recovers crashed supervisors and orphaned children past `timeout_sec`; tracks log/result growth, `mao task/dispatch note` passive progress updates (without inbox spam), and explicit `heartbeat` messages; supports cursor-based `mao worker read --cursor <bytes> --max-bytes <N>`.
-- **No receipt = unverified**: Exiting without a completion receipt marks the dispatch `unverified` (counting toward the 3-failure circuit breaker), fails the task, and emits an `escalation`. Tasks cannot be marked `verified` without a receipt.
+- **Receipts and settlement**. one-v1 marks an attempt without a receipt unverified and raises an escalation. For outcome-v2, coordinator `finish` checks the token-bound declaration, the receipt required by the launch policy, and the observations and reviews required by the frozen TaskSpec.
 - **Independent acceptance contracts**: Hash-sealed, immutable contracts (`mao contract create|show|list|verify|recheck`) bind argv-only checks (no shell, timeout, scrubbed environment) and protected-path hashes to a task/dispatch. Verdicts are three-state (`verified`/`refuted`/`unverified`) with hash-sealed evidence, vacuous-baseline detection, and Tree Drift downgrade if the tree changes after verification. The verified agent cannot sign off its own work.
 - **Evidence-based routing**: A three-entity registry (CapabilityProfile × QuotaPool × RuntimeNode; `mao registry create|update|show|list|delete|import|validate|export|snapshot`) declares capabilities, quota pools, and nodes as validated data — no vendor rankings in code — and `mao plan` is a pure, deterministic selector (hard-filter SKIP reasons, Beta evidence thresholds, unique lead-reviewer reservation, honest `frozen` when no plan qualifies). It never dispatches by itself; the coordinator decides.
 - **Machine-first CLI**: Every command accepts `--json` (before or after the subcommand), `--state-dir <path>` (defaults to `$MAO_STATE_DIR` or `./.mao`, gitignored), `--request-id` on key mutations, `--body-file`/`--summary-file`/`--note-file`/`--question-file` multiline file inputs, and `$MAO_RUN_ID`/`$MAO_TASK_ID`/`$MAO_DISPATCH_ID` fallbacks for worker calls.
 
-## Advanced Coordinator Workflow
+## Advanced one-v1 Coordinator Workflow
 
 The short `one` flow is enough for one local task. The run/task/worker workflow below adds DAG dependencies, decision gates, SSH placement, retries, and lower-level lifecycle control.
 
@@ -185,20 +215,23 @@ Global options (valid before or after any subcommand): `--json`, `--state-dir <p
 | **`run`** | `mao run create\|list\|show\|stop\|complete\|resume` | Manage orchestration runs (`--name`, `--objective`, `--request-id`; `show` reports DAG convergence; `stop --stop-workers`, `complete [--force]`, `resume`). |
 | **`task`** | `mao task create\|add-dep\|list\|show\|ready\|dag\|verify\|reopen\|note` | Manage brief-backed tasks, DAG dependencies (cycles rejected), readiness queries, coordinator verification (`verified` \| `internal-only` \| `unverified`), explicit `reopen` (resets circuit breaker), and passive progress `note`. |
 | **`dispatch`** | `mao dispatch create\|list\|show\|note` | Create or inspect dispatches (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, `--retry-of`, `--changes`, `--request-id`) and record passive non-mailed progress `note`s. |
-| **`dispatch one`** | `mao dispatch one --demo [--request-id ID] [--timeout SEC] --json`; `mao dispatch one --agent <claude\|agy\|generic> (--text TEXT \| --text-file PATH) [--wait] --json` | Start one local low-risk task with an independent task directory, brief, receipt instructions, and optional wait; `--demo` is offline and uses a fixed local Python worker. |
-| **`dispatch finish`** | `mao dispatch finish <dispatch_id> --notes TEXT [--status verified\|internal-only] --json` | Coordinator-only independent verification after a succeeded receipt, non-empty result, and exited worker; verifies/releases/closes as appropriate. |
+| **`dispatch one`** | `mao dispatch one --demo`; `mao dispatch one --agent <adapter> --text-file PATH [--protocol outcome-v2] [--profile NAME] [--wait]` | Start one local task. one-v2 uses an owned adapter and a task-directory profile. |
+| **`dispatch finish`** | `mao dispatch finish <dispatch_id> --notes TEXT [--seal SHA]` | Coordinator-only acceptance. For v2, pass the current seal after observation and review. |
+| **`task spec` / `task profile`** | `mao task spec set\|show`, `mao task profile list\|render` | Manage immutable TaskSpec versions and render portable templates. |
+| **`workspace` / `outcome`** | `mao workspace register\|show\|claim\|release\|reconcile`, `mao outcome declare\|ingest\|observe\|review\|show\|providers\|merge-check\|integrate` | Bind workspace identity and collect or inspect outcome-v2 evidence. |
+| **`effect`** | `mao effect intent\|execute\|readback\|reconcile\|compensate\|event\|list` | Gate, execute, and independently reconcile effects declared in a frozen TaskSpec. |
 | **`worker`** | `mao worker start\|list\|status\|read\|stop\|abandon\|release` | Start headless `claude`/`agy`/`generic` workers locally or over SSH (`--agent`, `--host`, `--workdir`, `--worktree <id>` (local-only; mutually exclusive with a non-empty `--workdir`), `--prompt-prefix`, `--model`, `--effort`, `--timeout`, `--stall-timeout`, `--request-id`, `--dry-run`, `--wait`), inspect `liveness`/`next_action`, tail/cursor-read logs (`--cursor`, `--max-bytes`), `stop`, `abandon` (fence without killing), and `release`. |
 | **`msg`** | `mao msg send\|list\|ack\|ask\|reply\|questions` | Send/list/ack typed messages (`worker_done`, `escalation`, `question`, `heartbeat`, `info`; `--body-file`, `--thread-id`, `--reply-to`, `--limit`, `--request-id`) and manage threaded Q&A (`ask --wait/--resume`, `reply`, `questions`; auto-closed on dispatch settlement). |
 | **`check`** | `mao check` | Refresh active worker liveness/stalls and read unacked messages (heartbeats excluded unless `--include-heartbeats` or `--types`; supports `--ack`, `--auto-ack`, `--limit` + `has_more`, `--wait --timeout`). |
 | **`gate`** | `mao gate create\|list\|show\|resolve` | Create blocking decision gates (`spending`, `sending`, `deleting`, `permissions`, `direction`, `other`; `--request-id`) that emit an `escalation`, and resolve them to unblock tasks back into DAG readiness. |
-| **`receipt`** | `mao receipt record\|ingest\|show\|list\|verify` | Record (`--summary`/`--summary-file`, `--request-id`, `$MAO_DISPATCH_ID` fallback) or ingest `<task_dir>/<dispatch_id>.receipt.json` completion receipts, list/show receipts, and verify receipt sign-off. |
+| **`receipt`** | `mao receipt record\|ingest\|show\|list\|verify` | Record (`--summary`/`--summary-file`, `--request-id`, `$MAO_DISPATCH_ID` fallback) or ingest completion receipts from the launch path, list/show receipts, and verify receipt sign-off. |
 | **`request`** | `mao request show\|list` | Inspect durable idempotency receipts recorded by `--request-id` across mutating commands. |
 | **`db`** | `mao db recover-upgrade` | Inspect and recover legacy SQLite schema-upgrade conflicts (duplicate active worker rows). |
 
 ## Architecture & Skills
 
 - [General routing](docs/general-routing.md) — capability/quota/node model, preflight, failure ledger, quota pools, acceptance contracts, registry and selector design; see the [scarce-senior profile](profiles/scarce-senior.json) (an example site profile) and [example site settings](profiles/site-config.example.json).
-- [Architecture (`docs/architecture.md`)](docs/architecture.md) — Orca concept mapping, lifecycle state machines, SQLite schema v11 (additive, verified migrations), adapter safety model, SSH wrapper, and deliberate omissions.
+- [Architecture](docs/architecture.md) — Protocol lifecycles, SQLite schema v15 and migration, the provider registry, and adapter safety boundaries.
 - [Orca Gap Analysis (`docs/orca-gap-analysis.md`)](docs/orca-gap-analysis.md) — Source-level comparison against `stablyai/orca`, Tier-1 correctness fixes, Tier-2 orchestration semantics, and deliberate exclusions.
 - [`docs/agents-snippet.md`](docs/agents-snippet.md) — Copyable `AGENTS.md` rules for the L0 `one`/`finish` path, including capability checks, approval boundaries, and the prohibition on worker self-signing.
 - [`skills/dispatch-local-agents`](skills/dispatch-local-agents/SKILL.md) — Coordinator operating discipline for an agent driving `mao`: per-task directories, written briefs with section budgets, least-privilege headless runs, `--prompt-prefix`, dispatch IDs and retry chains, circuit breakers, completion receipts, decision gates, Q&A threads, stall recovery, and verification before reporting.

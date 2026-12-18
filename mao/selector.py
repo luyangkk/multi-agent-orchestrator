@@ -7,9 +7,10 @@ import json
 import math
 from typing import Any
 
+from mao import outcome, task_profiles
 from mao.models import FAILURE_CLASSES, wave_block
 from mao.routing_data import (
-    ACCESS, DIMS, DIRECT, ENFORCEMENT, PATCH, SENSITIVITY, _reject_secrets, choices, effective_nodes,
+    ACCESS, DIMS, DIRECT, ENFORCEMENT, PATCH, SENSITIVITY, _reject_secret_values, _reject_secrets, choices, effective_nodes,
     fields, identifier, identifiers,
     integer, number, require, timestamp, tools, validate_site,
 )
@@ -51,7 +52,7 @@ def beta_lower(n: int, s: int) -> float:
 
 def _requirement(req: dict) -> None:
     fields(req, ("task_family", "risk", "sensitivity", "paths", "roles"),
-           ("independence", "named", "deadline_seconds", "flags", "require_delivery"))
+           ("independence", "named", "deadline_seconds", "flags", "require_delivery", "task_spec"))
     identifier(req["task_family"], "task_family")
     require(req["risk"] in tuple(BASE_GATES), "Expected low, normal or high risk")
     require(req["sensitivity"] in SENSITIVITY, "Invalid sensitivity")
@@ -404,6 +405,18 @@ def plan(requirement: dict, strategy_version: str, snapshot: dict) -> dict:
     """Evaluate a frozen input without acquiring resources or reading the clock."""
     identifier(strategy_version, "strategy_version")
     _requirement(requirement)
+    dispatch = {}
+    if "task_spec" in requirement:
+        raw, spec_sha = outcome.canonical_task_spec(requirement["task_spec"])
+        spec = json.loads(raw)
+        task_profiles.validate_profile(spec)
+        require(spec["family"] == requirement["task_family"], "TaskSpec family must match task_family")
+        min_risk = {"low": "low", "medium": "normal", "high": "high", "critical": "high"}[spec["risk"]]
+        levels = tuple(BASE_GATES)
+        require(levels.index(requirement["risk"]) >= levels.index(min_risk), "Routing risk is below the TaskSpec risk")
+        dispatch = {"dispatch": outcome.dispatch_plan(spec, spec_sha)}
+        _reject_secret_values(dispatch)
+        requirement = {**requirement, "task_spec": spec}
     index, effective = _snapshot(snapshot)
     req = requirement
     min_n, minimum = BASE_GATES[req["risk"]]
@@ -456,4 +469,5 @@ def plan(requirement: dict, strategy_version: str, snapshot: dict) -> dict:
         # named tiers or alternate paths that were explored and rejected.
         "overrides": [] if pick else [approvals[k] for k in sorted(approvals)],
         "shadow": _shadow(req, pick, shadows, snapshot, index["pool"]) if pick else None,
+        **dispatch,
     }

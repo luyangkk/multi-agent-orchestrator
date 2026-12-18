@@ -13,11 +13,13 @@ import time
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
-from mao import __version__, registry
+from mao import __version__, outcome, outcome_providers, registry, task_profiles
+from mao.adapters import CODEX_SANDBOX_MODES
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
 from mao.db import MaoStore
+from mao.effects import EffectService
 from mao.errors import MaoError, SafetyError, ValidationError
 from mao.evidence import (
     DEFAULT_WINDOW_DAYS,
@@ -312,6 +314,109 @@ def _emit_error(
         print(json.dumps(err_obj, indent=2), file=sys.stderr)
     else:
         print(f"error [{code}]: {message}", file=sys.stderr)
+
+
+def _add_outcome_parsers(
+    sub: Any, task_sub: Any, common: argparse.ArgumentParser, idempotent: argparse.ArgumentParser,
+) -> None:
+    def commands(parent: Any, group: str, help_text: str, dest: str) -> Any:
+        parser = parent.add_parser(group, parents=[common], help=help_text)
+        return parser.add_subparsers(dest=dest, required=True)
+
+    def json_input(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
+        inputs = parser.add_mutually_exclusive_group(required=required)
+        inputs.add_argument("--file", help="Read JSON from a file.")
+        inputs.add_argument("--value", help="Read inline JSON.")
+
+    specs = commands(task_sub, "spec", "Set or show a versioned TaskSpec.", "spec_action")
+    spec_set = specs.add_parser("set", parents=[common])
+    spec_show = specs.add_parser("show", parents=[common])
+    for parser in (spec_set, spec_show):
+        parser.add_argument("task_id")
+        parser.add_argument("--version", type=int)
+    json_input(spec_set)
+
+    profiles = commands(task_sub, "profile", "List or render portable TaskSpec templates.", "profile_action")
+    profiles.add_parser("list", parents=[common])
+    profile_render = profiles.add_parser("render", parents=[common])
+    profile_render.add_argument("profile")
+    profile_render.add_argument("--workspace-id", required=True)
+
+    workspace = commands(sub, "workspace", "Register and claim workspaces.", "action")
+    register = workspace.add_parser("register", parents=[common])
+    register.add_argument("workspace_id")
+    register.add_argument("--kind", choices=outcome.WORKSPACE_KINDS, required=True)
+    register.add_argument("--root", required=True)
+    register.add_argument("--host", default="local")
+    register.add_argument("--provider")
+    register.add_argument("--provider-version", default="1")
+    register.add_argument("--identity", help="Provider identity as a JSON object.")
+    register.add_argument("--rebind", action="store_true")
+    register.add_argument("--generation", type=int, help="Expected generation for rebind.")
+    workspace.add_parser("show", parents=[common]).add_argument("workspace_id")
+    workspace.add_parser("reconcile", parents=[common]).add_argument("workspace_id")
+    for action in ("claim", "release"):
+        parser = workspace.add_parser(action, parents=[common])
+        parser.add_argument("workspace_id")
+        parser.add_argument("--dispatch", dest="dispatch_id", required=True)
+        parser.add_argument("--generation", type=int, required=True)
+
+    outcomes = commands(sub, "outcome", "Declare, observe, and review outcome-v2 evidence.", "action")
+    declare = outcomes.add_parser("declare", parents=[common])
+    declare.add_argument("dispatch_id")
+    declare.add_argument("--completion", choices=outcome.COMPLETIONS, required=True)
+    declare.add_argument("--launch-token")
+    json_input(declare)
+    ingest = outcomes.add_parser("ingest", parents=[common], help="Read a local worker's outcome declaration file.")
+    ingest.add_argument("dispatch_id")
+    outcomes.add_parser("show", parents=[common]).add_argument("dispatch_id")
+    observe = outcomes.add_parser("observe", parents=[common, idempotent])
+    observe.add_argument("dispatch_id")
+    observe.add_argument("--item", help="Observe a single frozen outcome item.")
+    observe.add_argument("--collector", help="Select a built-in collector or name a manual collector.")
+    observe.add_argument("--collector-version", help="Version of a manual collector.")
+    observe.add_argument("--digest")
+    observe.add_argument("--error")
+    json_input(observe, required=False)
+    outcomes.add_parser("providers", parents=[common], help="Show the built-in provider descriptors.")
+    for action in ("merge-check", "integrate"):
+        merge = outcomes.add_parser(action, parents=[common])
+        merge.add_argument("dispatch_ids", nargs="+", help="Git deliveries in merge order.")
+        merge.add_argument("--target", required=True, help="Target Git ref.")
+    review = outcomes.add_parser("review", parents=[common, idempotent])
+    review.add_argument("dispatch_id")
+    review.add_argument("--check", required=True)
+    review.add_argument("--subject-digest", required=True)
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--verdict", choices=outcome.REVIEW_VERDICTS, required=True)
+    review.add_argument("--notes", required=True)
+
+    effects = commands(sub, "effect", "Plan, execute and reconcile outcome-v2 effects.", "action")
+    for action, help_text in (
+        ("intent", "Plan an effect and open an approval gate."),
+        ("execute", "Invoke an approved effect once."),
+        ("readback", "Collect an independent effect observation."),
+        ("reconcile", "Read provider state and settle the invocation when conclusive."),
+        ("compensate", "Plan a separate compensation and open its approval gate."),
+    ):
+        parser = effects.add_parser(action, parents=[common], help=help_text)
+        parser.add_argument("dispatch_id")
+        parser.add_argument("--effect", required=True)
+        parser.add_argument("--idempotency-key", required=True)
+        if action in ("intent", "execute", "compensate"):
+            parser.add_argument("--args-digest", help="Require this SHA-256 digest of the frozen effect params.")
+        if action in ("intent", "compensate"):
+            parser.add_argument("--expires-at", help="Approval expiry as an ISO 8601 timestamp with timezone.")
+            parser.add_argument("--max-calls", type=int, default=1)
+        if action == "compensate":
+            parser.add_argument("--compensates", required=True, help="ID of the original applied effect.")
+        if action in ("readback", "reconcile"):
+            parser.add_argument("--audit-id", help="Optional provider audit reference.")
+    event = effects.add_parser("event", parents=[common], help="Report a direct worker write.")
+    event.add_argument("dispatch_id")
+    event.add_argument("--effect", required=True)
+    event.add_argument("--state", choices=("unmediated",), default="unmediated")
+    effects.add_parser("list", parents=[common]).add_argument("dispatch_id")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -823,6 +928,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_task_note.add_argument("--note", default=None, help="Concise live progress note.")
     p_task_note.add_argument("--note-file", default=None, help="Read progress note from a UTF-8 file.")
 
+    _add_outcome_parsers(sub, task_sub, common, idempotent)
+
     # ---- dispatch ----
     p_disp = sub.add_parser("dispatch", parents=[common], help="Inspect or create task dispatches.")
     disp_sub = p_disp.add_subparsers(dest="action", required=True)
@@ -833,6 +940,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_create.add_argument("--task", dest="task_id", required=True, help="Task ID.")
     p_disp_create.add_argument("--retry-of", default=None, help="Previous dispatch ID being retried.")
     p_disp_create.add_argument("--changes", default="", help="Summary of what changed since prior attempt.")
+    p_disp_create.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
+    p_disp_create.add_argument("--spec-version", type=int, help="TaskSpec version (defaults to latest for outcome-v2).")
+    p_disp_create.add_argument("--workspace-id", help="Registered workspace ID for outcome-v2.")
     p_disp_create.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
     p_disp_create.add_argument(
         "--override-prior-worker",
@@ -875,6 +985,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_one.add_argument("--slug", help="Task slug (defaults to the adapter name).")
     p_disp_one.add_argument("--model", help="Adapter model override.")
     p_disp_one.add_argument("--effort", help="Adapter reasoning effort override.")
+    p_disp_one.add_argument("--binary", help="Executable name or path for an owned adapter.")
+    p_disp_one.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
+    p_disp_one.add_argument("--profile",
+                           help="TaskSpec profile for outcome-v2 (defaults to report).")
     p_disp_one.add_argument(
         "--cmd", action="extend", nargs="+", metavar="TOK",
         help="Caller-supplied local command and arguments for generic, with the caller's OS permissions. "
@@ -892,12 +1006,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_finish.add_argument("--notes", required=True, help="Independent verification notes.")
     p_disp_finish.add_argument("--status", choices=FINISH_STATUSES, default="verified")
 
+    p_disp_finish.add_argument("--seal", help="Current candidate_seal from outcome show for outcome-v2.")
+
+    p_disp_reject = disp_sub.add_parser(
+        "reject", parents=[common], allow_abbrev=False, help="Reject an outcome-v2 dispatch.",
+    )
+    p_disp_reject.add_argument("dispatch_id")
+    p_disp_reject.add_argument("--reason", required=True)
+    p_disp_reject.add_argument("--by", default=DEFAULT_COORDINATOR_RECIPIENT, dest="actor")
+
     # ---- worker ----
     p_wrk = sub.add_parser("worker", parents=[common], help="Launch and supervise headless agent workers.")
     wrk_sub = p_wrk.add_subparsers(dest="action", required=True)
 
     p_wrk_start = wrk_sub.add_parser(
-        "start", parents=[common, idempotent], help="Dispatch and launch a headless worker."
+        "start", parents=[common, idempotent], allow_abbrev=False,
+        help="Dispatch and launch a headless worker."
     )
     p_wrk_start.add_argument("--task", dest="task_id", required=True, help="Task ID to execute.")
     p_wrk_start.add_argument("--agent", choices=ADAPTER_NAMES, required=True, help="Agent adapter.")
@@ -912,6 +1036,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--model", default=None, help="Model override for adapter.")
     p_wrk_start.add_argument("--effort", default=None, help="Reasoning effort level for adapter.")
     p_wrk_start.add_argument("--permission-mode", default=None, help="Adapter permission/execution mode.")
+    p_wrk_start.add_argument("--sandbox", choices=CODEX_SANDBOX_MODES, help="Codex sandbox mode.")
     p_wrk_start.add_argument(
         "--allowed-tools",
         action="append",
@@ -959,7 +1084,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--retry-of", default=None, help="Prior dispatch ID being retried.")
     p_wrk_start.add_argument("--changes", default="", help="Summary of changes since prior attempt.")
     p_wrk_start.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
-    p_wrk_start.add_argument("--binary", default=None, help="Explicit binary path for claude/agy.")
+    p_wrk_start.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
+    p_wrk_start.add_argument("--spec-version", type=int, help="TaskSpec version for outcome-v2.")
+    p_wrk_start.add_argument("--workspace-id", help="Registered workspace ID for outcome-v2.")
+    p_wrk_start.add_argument("--binary", default=None, help="Executable name or path for an owned adapter.")
     p_wrk_start.add_argument("--env-path", default=None, help="Explicit PATH exported on remote SSH hosts.")
     p_wrk_start.add_argument(
         "--prompt-prefix",
@@ -2010,9 +2138,102 @@ def _handle_worktree(args: argparse.Namespace, store: MaoStore, as_json: bool) -
     raise ValidationError(f"Unsupported worktree action: {action!r}")
 
 
+def _read_outcome_json(args: argparse.Namespace, *, required: bool = True) -> Any:
+    if args.file is None and args.value is None and not required:
+        return {}
+    raw = _read_text_or_file(args.value, args.file, text_flag="--value", file_flag="--file")
+    return outcome.parse_json(raw)
+
+
+def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
+    action = args.action
+    if args.group == "task":
+        if args.spec_action == "set":
+            return store.set_task_spec(args.task_id, _read_outcome_json(args), version=args.version)
+        return store.get_task_spec(args.task_id, args.version)
+    if args.group == "workspace":
+        if action == "register":
+            identity = outcome.parse_json(args.identity) if args.identity is not None else None
+            return store.register_workspace(
+                args.workspace_id, args.kind, args.root, host=args.host, identity=identity,
+                provider=args.provider, provider_version=args.provider_version,
+                rebind=args.rebind, generation=args.generation,
+            )
+        if action == "show":
+            return store.get_workspace(args.workspace_id)
+        if action == "claim":
+            return store.claim_workspace(args.workspace_id, args.dispatch_id, args.generation)
+        if action == "reconcile":
+            return store.reconcile_workspace(args.workspace_id)
+        return store.release_workspace(args.workspace_id, args.dispatch_id, args.generation)
+    if args.group == "outcome":
+        if action == "declare":
+            token = args.launch_token
+            if token is None and os.environ.get("MAO_DISPATCH_ID") == args.dispatch_id:
+                token = os.environ.get("MAO_LAUNCH_TOKEN")
+            return store.declare_outcome(args.dispatch_id, args.completion, _read_outcome_json(args), launch_token=token)
+        if action == "show":
+            return store.get_outcome(args.dispatch_id)
+        if action == "ingest":
+            return store.ingest_outcome(args.dispatch_id)
+        if action == "providers":
+            return outcome_providers.describe()
+        if action in ("merge-check", "integrate"):
+            return store.merge_check_outcomes(args.dispatch_ids, target=args.target, integrate=action == "integrate")
+        if action == "observe":
+            params = {"dispatch_id": args.dispatch_id, "item_id": args.item, "collector": args.collector}
+            if args.file is None and args.value is None:
+                if any(value is not None for value in (args.collector_version, args.error, args.digest)):
+                    raise ValidationError("Manual observation options require --file or --value")
+                mutate = store.collect_outcome
+            else:
+                if not args.item or not args.collector or not args.collector_version:
+                    raise ValidationError("Manual observation requires --item, --collector and --collector-version")
+                mutate = store.observe_outcome
+                params.update(
+                    collector_version=args.collector_version, payload=_read_outcome_json(args),
+                    error=args.error, digest=args.digest,
+                )
+        else:
+            mutate = store.review_outcome
+            params = {
+                "dispatch_id": args.dispatch_id, "check_id": args.check, "subject_digest": args.subject_digest,
+                "reviewer": args.reviewer, "verdict": args.verdict, "notes": args.notes,
+            }
+    else:
+        if action in ("intent", "compensate"):
+            token = None
+            if action == "intent" and os.environ.get("MAO_DISPATCH_ID") == args.dispatch_id:
+                token = os.environ.get("MAO_LAUNCH_TOKEN")
+            return store.record_effect_intent(
+                args.dispatch_id, args.effect, args.idempotency_key, expires_at=args.expires_at,
+                max_calls=args.max_calls, args_digest=args.args_digest, compensates=getattr(args, "compensates", None),
+                launch_token=token,
+            )
+        if action == "list":
+            return {"effects": store.list_effects(args.dispatch_id)}
+        if action == "event":
+            token = os.environ.get("MAO_LAUNCH_TOKEN") if os.environ.get("MAO_DISPATCH_ID") == args.dispatch_id else None
+            return store.report_unmediated_effect(args.dispatch_id, args.effect, launch_token=token)
+        service = EffectService(store)
+        if action == "execute":
+            return service.execute(args.dispatch_id, args.effect, args.idempotency_key, args_digest=args.args_digest)
+        return service.readback(
+            args.dispatch_id, args.effect, args.idempotency_key, audit_id=args.audit_id, reconcile=action == "reconcile",
+        )
+    result, replayed = store.execute_idempotent(
+        args.request_id, f"{args.group}.{action}", params, lambda: mutate(**params),
+    )
+    return dict(result, replayed=True) if replayed else result
+
+
 def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, as_json: bool) -> int:
     group = args.group
     action = getattr(args, "action", None)
+
+    if group in ("workspace", "outcome", "effect") or (group == "task" and action == "spec"):
+        _print_output(_outcome_command(args, store), as_json=as_json)
+        return 0
 
     if group == "probe":
         return _handle_probe(args, store, as_json)
@@ -2301,6 +2522,12 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
 
     if group == "dispatch":
+        if action == "reject":
+            _print_output(
+                store.reject_dispatch(args.dispatch_id, reason=args.reason, actor=args.actor),
+                as_json=as_json,
+            )
+            return 0
         if action == "create":
             payload = {
                 "task_id": args.task_id,
@@ -2309,6 +2536,14 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "dispatch_id": args.dispatch_id,
                 "override_prior_worker": args.override_prior_worker,
             }
+            binding = {}
+            if args.protocol != "one-v1" or args.spec_version is not None or args.workspace_id is not None:
+                binding = {
+                    "protocol": args.protocol,
+                    "spec_version": args.spec_version,
+                    "workspace_id": args.workspace_id,
+                }
+                payload.update(binding)
             disp, replayed = store.execute_idempotent(
                 args.request_id,
                 "dispatch.create",
@@ -2319,6 +2554,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     change_summary=args.changes,
                     dispatch_id=args.dispatch_id,
                     override_prior_worker=args.override_prior_worker,
+                    **binding,
                 ),
             )
             out_disp = dict(disp, replayed=True) if replayed else disp
@@ -2439,73 +2675,20 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "prompt_prefix": args.prompt_prefix,
                 "override_prior_worker": args.override_prior_worker,
             }
-            # M2: Omit worktree_id when unused so existing v10 worker request receipts replay cleanly.
-            worker_legacy_payloads: list[dict[str, Any]] = []
-            if args.worktree_id is not None:
-                req_payload["worktree_id"] = args.worktree_id
-            else:
-                # M2: The pre-release draft v11 hashed an explicit null worktree_id. Accept that
-                # historical encoding ONLY for unbound requests; bound requests need the exact ID.
+            for key in ("worktree_id", "sandbox", "spec_version", "workspace_id"):
+                if getattr(args, key) is not None:
+                    req_payload[key] = getattr(args, key)
+            if args.protocol != "one-v1":
+                req_payload["protocol"] = args.protocol
+            # Draft v11 hashed an explicit null worktree_id for otherwise unbound requests.
+            worker_legacy_payloads = []
+            if not req_payload.keys() & {"worktree_id", "sandbox", "spec_version", "workspace_id", "protocol"}:
                 worker_legacy_payloads.append(dict(req_payload, worktree_id=None))
             if args.dry_run:
-                res = wm.start_worker(
-                    task_id=args.task_id,
-                    adapter=args.agent,
-                    host=args.host,
-                    workdir=args.workdir,
-                    worktree_id=args.worktree_id,
-                    model=args.model,
-                    effort=args.effort,
-                    permission_mode=args.permission_mode,
-                    allowed_tools=allowed,
-                    disallowed_tools=disallowed,
-                    allow_interactive_tools=args.allow_interactive_tools,
-                    dangerously_skip_permissions=args.dangerously_skip_permissions,
-                    timeout_sec=args.timeout_sec,
-                    stall_timeout_sec=args.stall_timeout_sec,
-                    log_file=args.log_file,
-                    result_file=args.result_file,
-                    retry_of=args.retry_of,
-                    change_summary=args.changes,
-                    dispatch_id=args.dispatch_id,
-                    binary=args.binary,
-                    command_template=cmd_tokens if cmd_tokens else None,
-                    env_path=args.env_path,
-                    prompt_prefix=args.prompt_prefix,
-                    wait=args.wait,
-                    dry_run=True,
-                    override_prior_worker=args.override_prior_worker,
-                )
+                res = wm.start_worker(**req_payload, wait=args.wait, dry_run=True)
                 replayed = False
             elif args.request_id is None:
-                res = wm.start_worker(
-                    task_id=args.task_id,
-                    adapter=args.agent,
-                    host=args.host,
-                    workdir=args.workdir,
-                    worktree_id=args.worktree_id,
-                    model=args.model,
-                    effort=args.effort,
-                    permission_mode=args.permission_mode,
-                    allowed_tools=allowed,
-                    disallowed_tools=disallowed,
-                    allow_interactive_tools=args.allow_interactive_tools,
-                    dangerously_skip_permissions=args.dangerously_skip_permissions,
-                    timeout_sec=args.timeout_sec,
-                    stall_timeout_sec=args.stall_timeout_sec,
-                    log_file=args.log_file,
-                    result_file=args.result_file,
-                    retry_of=args.retry_of,
-                    change_summary=args.changes,
-                    dispatch_id=args.dispatch_id,
-                    binary=args.binary,
-                    command_template=cmd_tokens if cmd_tokens else None,
-                    env_path=args.env_path,
-                    prompt_prefix=args.prompt_prefix,
-                    wait=args.wait,
-                    dry_run=False,
-                    override_prior_worker=args.override_prior_worker,
-                )
+                res = wm.start_worker(**req_payload, wait=args.wait)
                 replayed = False
             else:
                 req_state, cached_res = store.begin_mutation_receipt(
@@ -2548,35 +2731,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     try:
                         # Launch without waiting first so the mutation receipt completes
                         # immediately after spawn and survives Ctrl-C/SSH drops during --wait.
-                        res = wm.start_worker(
-                            task_id=args.task_id,
-                            adapter=args.agent,
-                            host=args.host,
-                            workdir=args.workdir,
-                            worktree_id=args.worktree_id,
-                            model=args.model,
-                            effort=args.effort,
-                            permission_mode=args.permission_mode,
-                            allowed_tools=allowed,
-                            disallowed_tools=disallowed,
-                            allow_interactive_tools=args.allow_interactive_tools,
-                            dangerously_skip_permissions=args.dangerously_skip_permissions,
-                            timeout_sec=args.timeout_sec,
-                            stall_timeout_sec=args.stall_timeout_sec,
-                            log_file=args.log_file,
-                            result_file=args.result_file,
-                            retry_of=args.retry_of,
-                            change_summary=args.changes,
-                            dispatch_id=args.dispatch_id,
-                            binary=args.binary,
-                            command_template=cmd_tokens if cmd_tokens else None,
-                            env_path=args.env_path,
-                            prompt_prefix=args.prompt_prefix,
-                            wait=False,
-                            dry_run=False,
-                            override_prior_worker=args.override_prior_worker,
-                            on_worker_registered=_checkpoint_worker,
-                        )
+                        res = wm.start_worker(**req_payload, on_worker_registered=_checkpoint_worker)
                     except BaseException:
                         wid_reg = registered_info.get("worker_id")
                         if wid_reg:
@@ -2658,7 +2813,8 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     w, pid_alive=pid_alive, sup_alive=sup_alive, pgid_alive=pgid_alive
                 )
                 next_action = compute_worker_next_action(
-                    w, liveness=liveness, pid_alive=pid_alive, pgid_alive=pgid_alive
+                    w, liveness=liveness, pid_alive=pid_alive, pgid_alive=pgid_alive,
+                    dispatch=store.get_dispatch(w["dispatch_id"]) if liveness == "exited" else None,
                 )
                 item = dict(w)
                 item["pid_alive"] = pid_alive
@@ -3305,9 +3461,9 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
 def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
     if args.demo:
         if any(value is not None for value in (
-            args.text, args.text_file, args.slug, args.model, args.effort, args.cmd, args.stall_timeout,
+            args.text, args.text_file, args.slug, args.model, args.effort, args.cmd, args.stall_timeout, args.binary,
         )):
-            raise ValidationError("Task text, slug, model, effort, command, and stall timeout require --agent")
+            raise ValidationError("Task text, slug, model, effort, command, binary, and stall timeout require --agent")
         text = "Run the offline MAO demo and write the fixed result and completion receipt."
     else:
         text = _read_text_or_file(
@@ -3327,9 +3483,10 @@ def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
     result = dispatch_one(
         state_dir, agent=args.agent or "generic", text=text, demo=args.demo,
         slug=args.slug if args.slug is not None else ("demo" if args.demo else args.agent),
-        model=args.model, effort=args.effort, command=args.cmd,
+        model=args.model, effort=args.effort, command=args.cmd, binary=args.binary,
         timeout=args.timeout, stall_timeout=stall_timeout,
         request_id=args.request_id, wait=args.wait or args.demo,
+        protocol=args.protocol, profile=args.profile,
     )
     _print_output(
         result, as_json=as_json,
@@ -3386,9 +3543,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_probe_suite(args, as_json=as_json)
         if args.group == "dispatch" and args.action == "one":
             return _handle_dispatch_one(args, as_json=as_json)
+        if args.group == "task" and args.action == "profile":
+            if args.profile_action == "list":
+                result = {"profiles": task_profiles.list_profiles()}
+            else:
+                result = task_profiles.render_profile(args.profile, args.workspace_id)
+            print(json.dumps(result, sort_keys=True, indent=2))
+            return 0
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
         if args.group == "dispatch" and args.action == "finish":
-            result = finish_dispatch(state_dir, args.dispatch_id, status=args.status, notes=args.notes)
+            result = finish_dispatch(
+                state_dir, args.dispatch_id, status=args.status, notes=args.notes, seal=args.seal,
+            )
             _print_output(
                 result, as_json=as_json,
                 human_text=f"Dispatch {result['dispatch_id']} [{result['verification_status']}]",

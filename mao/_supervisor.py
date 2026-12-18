@@ -16,6 +16,7 @@ import sys
 import time
 from typing import Any
 
+from mao.adapters import assert_distinct_launch_paths, launch_paths
 from mao.db import MaoStore
 from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
 from mao.models import (
@@ -287,6 +288,17 @@ def mark_task_failed_if_current(
         only_if_statuses=only_if_statuses,
         respect_open_gates=respect_open_gates,
     )
+
+
+def local_worker_receipt_file(store: MaoStore, worker: dict[str, Any], dispatch: dict[str, Any]) -> str | None:
+    if worker["host"] != "local":
+        return None
+    if dispatch.get("protocol") == "outcome-v2":
+        launch = store.get_worker_launch_spec(worker["worker_id"])
+        if launch is not None:
+            return launch["receipt_file"]
+    task_dir = Path(canonicalize_local_path(dispatch["task_dir"], "task_dir"))
+    return str(task_dir / f"{dispatch['dispatch_id']}.receipt.json")
 
 
 def ingest_receipt_file_if_present(
@@ -639,7 +651,9 @@ def settle_exited_worker(
             )
         except Exception:
             has_rcpt = store.has_receipt(dispatch_id)
-        if not has_rcpt:
+        if store.get_dispatch(dispatch_id).get("protocol") == "outcome-v2":
+            store.mark_outcome_worker_ended(dispatch_id, now)
+        elif not has_rcpt:
             process_lost = termination_reason == "process_lost"
             last_fail = (
                 "Worker process exited without completion receipt"
@@ -708,6 +722,12 @@ def reconcile_stranded_worker(
         now = worker.get("ended_at") or utc_now_iso()
         status = worker["status"]
         term_reason = worker.get("termination_reason")
+        is_outcome_v2 = disp.get("protocol") == "outcome-v2"
+
+        startup_failed = term_reason in ("spawn_failed", "supervisor_crashed", "startup_timeout")
+        if is_outcome_v2 and (status != "exited" or startup_failed):
+            store.mark_outcome_worker_ended(dispatch_id, now)
+            return {"reconciled": True, "worker": worker, "dispatch": store.get_dispatch(dispatch_id)}
 
         effective_status = status
         if status == "released":
@@ -843,7 +863,7 @@ def reconcile_stranded_worker(
                         "circuit_broken": disp_after["status"] == "circuit_broken",
                     },
                 )
-        elif term_reason in ("spawn_failed", "supervisor_crashed", "startup_timeout"):
+        elif startup_failed:
             reason_meta = {
                 "spawn_failed": ("Worker failed to spawn", "Worker failed to start"),
                 "supervisor_crashed": (
@@ -893,15 +913,9 @@ def reconcile_stranded_worker(
                     },
                 )
         else:
-            receipt_file = (
-                str(
-                    Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
-                    / f"{dispatch_id}.receipt.json"
-                )
-                if worker["host"] == "local"
-                else None
-            )
+            receipt_file = None
             try:
+                receipt_file = local_worker_receipt_file(store, worker, disp)
                 has_rcpt = ingest_receipt_file_if_present(
                     store,
                     worker_id=worker_id,
@@ -912,7 +926,9 @@ def reconcile_stranded_worker(
                 )
             except Exception:
                 has_rcpt = store.has_receipt(dispatch_id)
-            if not has_rcpt:
+            if is_outcome_v2:
+                store.mark_outcome_worker_ended(dispatch_id, now)
+            elif not has_rcpt:
                 rc = worker.get("exit_code")
                 process_lost = term_reason == "process_lost"
                 last_fail = (
@@ -951,15 +967,31 @@ def reconcile_stranded_worker(
 
 def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     """Load the launch spec, run and supervise the worker process, and settle state on exit."""
-    spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
-    with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
-        raw_spec = json.loads(spec_fh.read())
+    store = MaoStore(state_dir)
+    try:
+        spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
+        with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
+            raw_spec = json.load(spec_fh)
+        frozen = store.get_worker_launch_spec(worker_id)
+        if frozen is not None:
+            if raw_spec != frozen or str(spec_file.absolute()) != frozen["manifest_file"]:
+                raise ConflictError("Supervisor manifest does not match the frozen LaunchSpec")
+            assert_distinct_launch_paths(launch_paths(frozen))
+        elif store.get_worker(worker_id)["adapter"] == "codex":
+            raise ConflictError("Codex worker has no frozen LaunchSpec")
+    except (MaoError, OSError, ValueError) as exc:
+        now = utc_now_iso()
+        store.settle_worker_and_dispatch(
+            worker_id, "exited", dispatch_status="failed", allowed_from=("starting",),
+            exit_code=126, ended_at=now, termination_reason="spawn_failed",
+            exit_confirmed_at=now, last_failure=f"Refused launch manifest: {exc}",
+            increment_failure=True, release_worktree_reason="worker_spawn_failed",
+        )
+        return 1
     try:
         spec_file.unlink()
     except OSError:
         pass
-
-    store = MaoStore(state_dir)
     # Persist our own supervisor_pid immediately so a parent crash before recording
     # supervisor_pid never wedges the worker or disables crash/timeout recovery.
     store.record_supervisor_pid(worker_id, os.getpid())
@@ -974,6 +1006,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     log_file = str(raw_spec["log_file"])
     result_file = raw_spec.get("result_file")
     receipt_file = raw_spec.get("receipt_file")
+    last_message_file = raw_spec.get("last_message_file")
     timeout_sec = int(raw_spec["timeout_sec"])
     worktree_spec = raw_spec.get("worktree") if isinstance(raw_spec.get("worktree"), dict) else None
 
@@ -1222,6 +1255,12 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             _preflight_exec_target(
                 exec_command, cwd=workdir if host == "local" else None, env=merged_env
             )
+            if frozen is not None:
+                assert_distinct_launch_paths(launch_paths(frozen))
+            if last_message_file is not None:
+                os.close(open_regular_nofollow(
+                    Path(last_message_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                ))
             ack_r, ack_w = os.pipe()
             err_r, err_w = os.pipe()
             helper_cmd = [

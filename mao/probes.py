@@ -1874,6 +1874,8 @@ def record_probe_result(
 
         _check_or_seal_suite_conn(conn, suite, write=True)
         disp_row = store._get_dispatch_row(conn, dispatch_id)
+        if disp_row["protocol"] == "outcome-v2":
+            raise ConflictError("Probe recording requires one-v1; use outcome settlement for outcome-v2 evidence")
         site = _read_site(conn)
         index = validate_site(site)
         if unit_id not in index["unit"]:

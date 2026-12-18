@@ -18,13 +18,14 @@ from mao._supervisor import (
     _safe_getpgid,
     ingest_receipt_file_if_present,
     is_pid_alive,
+    local_worker_receipt_file,
     reconcile_stranded_worker,
     settle_exited_worker,
     terminate_process_group,
 )
-from mao.adapters import render_launch_spec
+from mao.adapters import LaunchSpec, assert_distinct_launch_paths, launch_paths, render_launch_spec, validate_launch_requirements
 from mao.db import MaoStore
-from mao.errors import ConflictError, ValidationError
+from mao.errors import ConflictError, NotFoundError, ValidationError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
     DEFAULT_COORDINATOR_RECIPIENT,
@@ -120,6 +121,7 @@ def compute_worker_next_action(
     liveness: str,
     pid_alive: bool,
     pgid_alive: bool | None = None,
+    dispatch: dict[str, Any] | None = None,
 ) -> list[str] | None:
     """Compute conditional next CLI command for a worker (or None when no action is owed)."""
     status = worker["status"]
@@ -129,6 +131,13 @@ def compute_worker_next_action(
     if status == "released":
         return None
     if status == "stalled":
+        return ["mao", "worker", "read", worker_id]
+    if (
+        status in TERMINAL_WORKER_STATUSES and liveness == "exited" and not group_alive and not term_pending
+        and dispatch and dispatch.get("protocol") == "outcome-v2" and dispatch["status"] not in ("completed", "failed")
+    ):
+        if status == "exited" and worker["exit_code"] == 0 and worker["termination_reason"] == "normal_exit":
+            return ["mao", "outcome", "show", worker["dispatch_id"]]
         return ["mao", "worker", "read", worker_id]
     if status in ("exited", "stopped", "timed_out"):
         if group_alive or term_pending:
@@ -278,6 +287,7 @@ class WorkerManager:
         model: str | None = None,
         effort: str | None = None,
         permission_mode: str | None = None,
+        sandbox: str | None = None,
         allowed_tools: list[str] | None = None,
         disallowed_tools: list[str] | None = None,
         allow_interactive_tools: bool = False,
@@ -289,6 +299,9 @@ class WorkerManager:
         retry_of: str | None = None,
         change_summary: str = "",
         dispatch_id: str | None = None,
+        protocol: str = "one-v1",
+        spec_version: int | None = None,
+        workspace_id: str | None = None,
         binary: str | None = None,
         command_template: list[str] | None = None,
         env_path: str | None = None,
@@ -316,6 +329,31 @@ class WorkerManager:
 
         if dispatch_id is not None:
             dispatch_id = validate_safe_id(dispatch_id, "dispatch_id")
+
+        binding = None
+        if protocol == "outcome-v2":
+            if worktree_id is not None:
+                raise ValidationError("outcome-v2 binds its workspace through --workspace-id")
+            if dispatch_id is not None:
+                try:
+                    binding = self.store.get_dispatch(dispatch_id)
+                except NotFoundError:
+                    pass
+                else:
+                    if binding.get("protocol") != protocol or binding["task_id"] != task_id:
+                        raise ConflictError("Existing dispatch does not match the requested task and protocol")
+            selected_workspace = workspace_id or (binding["workspace_id"] if binding else None)
+            if selected_workspace is None:
+                raise ValidationError("outcome-v2 worker start requires --workspace-id or an existing dispatch")
+            workspace = self.store.get_workspace(selected_workspace)
+            if workdir is None:
+                workdir = workspace["root"]
+            work_root = os.path.realpath(workdir) if host == "local" else workdir
+            if (host, work_root) != (workspace["host"], workspace["root"]):
+                raise ConflictError("Worker directory does not match the registered workspace")
+            workdir = work_root
+        elif protocol != "one-v1" or spec_version is not None or workspace_id is not None:
+            raise ValidationError("Workspace and spec options require outcome-v2")
 
         wt_info: dict[str, Any] | None = None
         wt_identity: dict[str, Any] | None = None
@@ -379,37 +417,42 @@ class WorkerManager:
             effective_result_file = result_file if result_file is not None else task["result_file"]
         open_gates = self.store.list_gates(task_id=task_id, status="open")
 
+        worktree_spec = None
+        if wt_info is not None and wt_identity is not None:
+            worktree_spec = {
+                **{field: wt_info[field] for field in (
+                    "worktree_id", "repo_root", "git_common_dir", "worktree_path", "branch",
+                )},
+                "dev": wt_identity["dev"], "ino": wt_identity["ino"],
+            }
+        log_override = canonicalize_local_path(log_file, "log_file") if log_file and log_file.strip() else None
+
+        def _render(disp: dict[str, Any], *, validate_brief: bool) -> LaunchSpec:
+            return render_launch_spec(
+                adapter=adapter, brief_path=effective_brief_path, dispatch_id=disp["dispatch_id"],
+                task_id=task["task_id"], run_id=task["run_id"], task_dir=effective_task_dir,
+                workdir=effective_workdir, state_dir=str(self.store.state_dir), host=host,
+                result_file=effective_result_file, log_file=log_override, retry_of=disp.get("retry_of"),
+                change_summary=disp.get("change_summary", change_summary), model=model, effort=effort,
+                permission_mode=permission_mode, sandbox=sandbox, allowed_tools=allowed_tools,
+                disallowed_tools=disallowed_tools, allow_interactive_tools=allow_interactive_tools,
+                dangerously_skip_permissions=dangerously_skip_permissions, timeout_sec=timeout_sec,
+                stall_timeout_sec=stall_timeout_sec, binary=binary, command_template=command_template,
+                env_path=env_path, validate_brief_exists=validate_brief, open_gates=open_gates,
+                prompt_prefix=prompt_prefix, launch_token=disp.get("launch_token"), protocol=protocol,
+                outcome_binding_hash=disp.get("launch_spec_hash"), worktree=worktree_spec,
+            )
+
         # Validate adapter, brief existence, SSH host safety, and permission gates BEFORE
         # mutating SQLite so rejected starts never leave orphan dispatch rows.
         preview_dispatch_id = dispatch_id or f"{utc_today_str()}-{task['slug']}-preview"
-        preview_spec = render_launch_spec(
-            adapter=adapter,
-            brief_path=effective_brief_path,
-            dispatch_id=preview_dispatch_id,
-            task_id=task["task_id"],
-            run_id=task["run_id"],
-            task_dir=effective_task_dir,
-            workdir=effective_workdir,
-            state_dir=str(self.store.state_dir),
-            host=host,
-            result_file=effective_result_file,
-            retry_of=retry_of,
-            change_summary=change_summary,
-            model=model,
-            effort=effort,
-            permission_mode=permission_mode,
-            allowed_tools=allowed_tools,
-            disallowed_tools=disallowed_tools,
-            allow_interactive_tools=allow_interactive_tools,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            timeout_sec=timeout_sec,
-            binary=binary,
-            command_template=command_template,
-            env_path=env_path,
-            validate_brief_exists=True,
-            open_gates=open_gates,
-            prompt_prefix=prompt_prefix,
+        preview_spec = _render(
+            binding or {"dispatch_id": preview_dispatch_id, "retry_of": retry_of}, validate_brief=True,
         )
+        if protocol == "outcome-v2":
+            frozen_version = binding["spec_version"] if binding else spec_version
+            task_spec = self.store.get_task_spec(task_id, frozen_version)["spec"]
+            validate_launch_requirements(preview_spec.descriptor, task_spec)
 
         if dry_run:
             dry_out: dict[str, Any] = {
@@ -443,40 +486,11 @@ class WorkerManager:
                         },
                     )
 
-        spec_holder: list[Any] = []
-        log_file_holder: list[str] = []
+        spec_holder: list[LaunchSpec] = []
 
         def _build_worker_kwargs(disp: dict[str, Any]) -> dict[str, Any]:
             real_disp_id = disp["dispatch_id"]
-            rendered = render_launch_spec(
-                adapter=adapter,
-                brief_path=effective_brief_path,
-                dispatch_id=real_disp_id,
-                task_id=task["task_id"],
-                run_id=task["run_id"],
-                task_dir=effective_task_dir,
-                workdir=effective_workdir,
-                state_dir=str(self.store.state_dir),
-                host=host,
-                result_file=effective_result_file,
-                retry_of=disp["retry_of"],
-                change_summary=change_summary,
-                model=model,
-                effort=effort,
-                permission_mode=permission_mode,
-                allowed_tools=allowed_tools,
-                disallowed_tools=disallowed_tools,
-                allow_interactive_tools=allow_interactive_tools,
-                dangerously_skip_permissions=dangerously_skip_permissions,
-                timeout_sec=timeout_sec,
-                binary=binary,
-                command_template=command_template,
-                env_path=env_path,
-                validate_brief_exists=False,
-                open_gates=open_gates,
-                prompt_prefix=prompt_prefix,
-                launch_token=disp.get("launch_token"),
-            )
+            rendered = _render(disp, validate_brief=False)
             if host == "local" and os.path.lexists(rendered.receipt_file):
                 raise ConflictError(
                     f"Refused to launch worker for dispatch {real_disp_id!r}: "
@@ -489,17 +503,9 @@ class WorkerManager:
                         "is_symlink": os.path.islink(rendered.receipt_file),
                     },
                 )
-            if log_file is not None and log_file.strip():
-                eff_log = canonicalize_local_path(log_file, "log_file")
-            elif host == "local":
-                eff_log = str(Path(effective_task_dir) / f"{real_disp_id}.log")
-            else:
-                eff_log = canonicalize_local_path(
-                    str(Path(self.store.state_dir) / "logs" / f"{real_disp_id}.log"),
-                    "log_file",
-                )
+            if rendered.last_message_file and os.path.lexists(rendered.last_message_file):
+                raise ConflictError(f"Refused pre-existing last-message file {rendered.last_message_file!r}")
             spec_holder.append(rendered)
-            log_file_holder.append(eff_log)
             return {
                 "adapter": rendered.adapter,
                 "host": rendered.host,
@@ -514,9 +520,10 @@ class WorkerManager:
                 "stall_timeout_sec": stall_timeout_sec,
                 "command": rendered.exec_command,
                 "prompt_prefix": rendered.prompt_prefix,
-                "log_file": eff_log,
+                "log_file": rendered.log_file,
                 "result_file": effective_result_file,
                 "status": "starting",
+                "launch_spec": rendered,
             }
 
         def _bind_worktree(conn: Any, disp: dict[str, Any], wrk: dict[str, Any]) -> None:
@@ -542,43 +549,20 @@ class WorkerManager:
             change_summary=change_summary,
             dispatch_id=dispatch_id,
             override_prior_worker=override_prior_worker,
+            protocol=protocol,
+            spec_version=spec_version,
+            workspace_id=workspace_id,
             on_before_commit=_bind_worktree if worktree_id is not None else None,
         )
         real_dispatch_id = dispatch["dispatch_id"]
         spec = spec_holder[0]
-        effective_log_file = log_file_holder[0]
+        effective_log_file = spec.log_file
         if on_worker_registered is not None:
             on_worker_registered(worker, dispatch, spec.to_dict())
 
-        specs_dir = Path(self.store.state_dir) / "specs"
-        spec_path = specs_dir / f"{worker['worker_id']}.json"
-
-        supervisor_payload: dict[str, Any] = {
-            "worker_id": worker["worker_id"],
-            "dispatch_id": real_dispatch_id,
-            "launch_token": dispatch.get("launch_token"),
-            "task_id": task["task_id"],
-            "run_id": task["run_id"],
-            "adapter": spec.adapter,
-            "host": spec.host,
-            "workdir": spec.workdir,
-            "exec_command": spec.exec_command,
-            "env": spec.env,
-            "log_file": effective_log_file,
-            "result_file": effective_result_file,
-            "receipt_file": spec.receipt_file,
-            "timeout_sec": timeout_sec,
-        }
-        if wt_info is not None and wt_identity is not None:
-            supervisor_payload["worktree"] = {
-                "worktree_id": wt_info["worktree_id"],
-                "repo_root": wt_info["repo_root"],
-                "git_common_dir": wt_info["git_common_dir"],
-                "worktree_path": wt_info["worktree_path"],
-                "branch": wt_info["branch"],
-                "dev": wt_identity["dev"],
-                "ino": wt_identity["ino"],
-            }
+        spec_path = Path(spec.manifest_file)
+        specs_dir = spec_path.parent
+        supervisor_payload = spec.to_dict()
 
         supervisor_cmd = [
             sys.executable,
@@ -594,7 +578,12 @@ class WorkerManager:
 
         spec_written = False
         try:
+            assert_distinct_launch_paths(launch_paths(supervisor_payload))
             ensure_private_dir(specs_dir, reject_symlink=True)
+            if spec.protocol == "outcome-v2" and "workspace-write" in spec.descriptor.capabilities:
+                protocol_dir = Path(spec.receipt_file).parent
+                ensure_private_dir(protocol_dir.parent, reject_symlink=True)
+                protocol_dir.mkdir(mode=0o700)
             managed_logs_dir = Path(canonicalize_local_path(str(self.store.state_dir), "state_dir")) / "logs"
             if Path(effective_log_file).parent == managed_logs_dir:
                 ensure_private_dir(managed_logs_dir, reject_symlink=True)
@@ -787,6 +776,9 @@ class WorkerManager:
                 worker["status"] not in ACTIVE_WORKER_STATUSES
                 and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
             )
+            finished_running = settled or (
+                dispatch.get("protocol") == "outcome-v2" and worker["status"] in TERMINAL_WORKER_STATUSES
+            )
             term_pending = bool(worker.get("termination_pending"))
             group_alive = bool(ref["pid_alive"] or ref["pgid_alive"])
             local_cleanup_pending = bool(
@@ -796,7 +788,7 @@ class WorkerManager:
                 and worker.get("pid") != os.getpid()
                 and worker.get("pgid") != os.getpgrp()
             )
-            if settled and not term_pending and not local_cleanup_pending:
+            if finished_running and not term_pending and not local_cleanup_pending:
                 break
             remaining = wait_deadline - time.monotonic()
             if remaining <= 0:
@@ -808,6 +800,7 @@ class WorkerManager:
         settled = (
             worker["status"] not in ACTIVE_WORKER_STATUSES
             and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
+            and not (dispatch.get("protocol") == "outcome-v2" and dispatch["status"] == "unverified")
         )
         term_pending = bool(worker.get("termination_pending"))
         group_alive = bool(ref["pid_alive"] or ref["pgid_alive"])
@@ -818,7 +811,7 @@ class WorkerManager:
             and worker.get("pid") != os.getpid()
             and worker.get("pgid") != os.getpgrp()
         )
-        done = settled and not term_pending and not local_cleanup_pending
+        done = finished_running and not term_pending and not local_cleanup_pending
         if done:
             self._reap_supervisor_pid(worker.get("supervisor_pid"), wait_timeout=1.0)
             self._reap_finished_supervisors()
@@ -1198,14 +1191,7 @@ class WorkerManager:
                 and (worker.get("supervisor_pid") is None or not sup_alive)
             ):
                 disp = self.store.get_dispatch(dispatch_id)
-                receipt_file = (
-                    str(
-                        Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
-                        / f"{dispatch_id}.receipt.json"
-                    )
-                    if is_local
-                    else None
-                )
+                receipt_file = local_worker_receipt_file(self.store, worker, disp)
                 now_lost = utc_now_iso()
                 exited_res = settle_exited_worker(
                     self.store,
@@ -1231,14 +1217,6 @@ class WorkerManager:
         ):
             now = utc_now_iso()
             disp = self.store.get_dispatch(dispatch_id)
-            receipt_file = (
-                str(
-                    Path(canonicalize_local_path(disp["task_dir"], "task_dir"))
-                    / f"{dispatch_id}.receipt.json"
-                )
-                if is_local
-                else None
-            )
             # Ingest any already-written receipt BEFORE claiming 'timed_out', since
             # record_receipt fences timed_out workers. Isolate parsing/recording errors
             # so mandatory timeout settlement and process termination always run.
@@ -1250,7 +1228,7 @@ class WorkerManager:
                     dispatch_id=dispatch_id,
                     task_id=worker["task_id"],
                     run_id=worker["run_id"],
-                    receipt_file=receipt_file,
+                    receipt_file=local_worker_receipt_file(self.store, worker, disp),
                 )
             except Exception:
                 try:
@@ -1347,7 +1325,7 @@ class WorkerManager:
             disp_curr = self.store.get_dispatch(dispatch_id)
             dispatch_settled = (
                 disp_curr["status"] in TERMINAL_DISPATCH_STATUSES
-                or self.store.has_receipt(dispatch_id)
+                or (disp_curr.get("protocol", "one-v1") == "one-v1" and self.store.has_receipt(dispatch_id))
             )
             if dispatch_settled:
                 stalled = False
@@ -1475,8 +1453,10 @@ class WorkerManager:
                             except ConflictError:
                                 worker = self.store.get_worker(worker_id)
 
+        dispatch = None
         if worker["status"] in TERMINAL_WORKER_STATUSES:
-            worker = reconcile_stranded_worker(self.store, worker_id)["worker"]
+            reconciled = reconcile_stranded_worker(self.store, worker_id)
+            worker, dispatch = reconciled["worker"], reconciled["dispatch"]
 
         has_receipt = self.store.has_receipt(dispatch_id)
         self._reap_finished_supervisors()
@@ -1495,6 +1475,7 @@ class WorkerManager:
             liveness=liveness,
             pid_alive=pid_alive,
             pgid_alive=pgid_alive,
+            dispatch=dispatch,
         )
         process_exited = bool(
             liveness == "exited"
