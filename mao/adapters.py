@@ -537,11 +537,25 @@ def build_worker_prompt(
             lines.append("   Include the outcome items and actual completion in your final message for coordinator declaration.")
         else:
             lines.extend([
-                f"3. Write the token-bound completion receipt to {effective_receipt} as JSON.",
-                "   Include dispatch_id, launch_token, outcome (succeeded or failed), summary, "
-                "files_changed (list of paths), and remaining_work.",
+                f"3. Write the token-bound completion receipt to {effective_receipt} as JSON, exactly "
+                "in this shape (remaining_work is a string, never a list):",
+                '   {"dispatch_id": "' + dispatch_str + '", "launch_token": "<launch token above>", '
+                '"outcome": "succeeded", "summary": "<what was done>", '
+                '"files_changed": ["<relative/path>"], "remaining_work": ""}',
+                '   outcome is "succeeded" or "failed"; summary and remaining_work are strings; '
+                "files_changed is a list of path strings.",
                 f"4. Write the separate outcome declaration to {outcome_file or declaration_path(task_dir_str, dispatch_str)} "
-                "as JSON with dispatch_id, launch_token, completion, and declaration (an object containing items).",
+                "as JSON, exactly in this shape:",
+                '   {"dispatch_id": "' + dispatch_str + '", "launch_token": "<launch token above>", '
+                '"completion": "complete", "declaration": {"summary": "<what was delivered>", '
+                '"items": [{"id": "deliverable", '
+                '"ref": "<relative/path/to/deliverable>"}]}}',
+                '   completion is one of "complete", "no_op", "partial", "failed", "unknown". '
+                "Each declaration item names a required outcome id from the TaskSpec (replace "
+                "\"deliverable\" above); the deliverable path goes in "
+                '"ref" (a relative path, never absolute or containing ".."), not "path". '
+                "declaration.summary and declaration.remaining_work are optional, but when present "
+                "must be non-empty strings (omit remaining_work when nothing remains).",
                 "   The coordinator ingests the files and reviews the outcome.",
             ])
 

@@ -315,6 +315,43 @@ class TestAdaptersAndSSH(unittest.TestCase):
         self.assertIn("mao receipt record --dispatch 2026-12-14-demo-02", prompt)
         self.assertIn(str(self.task_dir / "2026-12-14-demo-02.receipt.json"), prompt)
 
+    def test_outcome_v2_prompt_carries_ingestible_schema_examples(self) -> None:
+        """Regression: workers guessed {"path": ...} and remaining_work: [] because
+        the outcome-v2 prompt named fields without a schema example."""
+        import json
+
+        from mao.outcome import canonical_declaration
+
+        prompt = build_worker_prompt(
+            brief_path=str(self.brief_path),
+            dispatch_id="2026-12-19-demo-01",
+            task_id="run-1-demo",
+            task_dir=str(self.task_dir),
+            result_file=self.result_file,
+            protocol="outcome-v2",
+        )
+        examples = [
+            json.loads(line.strip())
+            for line in prompt.splitlines()
+            if line.strip().startswith('{"dispatch_id"')
+        ]
+        self.assertEqual(len(examples), 2)
+        receipt, envelope = examples
+        self.assertEqual(receipt["dispatch_id"], "2026-12-19-demo-01")
+        self.assertIn(receipt["outcome"], ("succeeded", "failed"))
+        self.assertIsInstance(receipt["summary"], str)
+        self.assertIsInstance(receipt["files_changed"], list)
+        self.assertIsInstance(receipt["remaining_work"], str)
+        self.assertIn(
+            envelope["completion"],
+            ("complete", "no_op", "partial", "failed", "unknown"),
+        )
+        item = envelope["declaration"]["items"][0]
+        self.assertIn("ref", item)
+        self.assertNotIn("path", item)
+        spec = {"required_outcomes": [{"id": item["id"], "kind": "file_set"}]}
+        canonical_declaration(envelope["declaration"], spec)
+
     def test_prompt_prefix_across_adapters_and_validation(self) -> None:
         # Single-line slash command becomes the literal first token on line 1 for agy
         agy_spec = render_launch_spec(
