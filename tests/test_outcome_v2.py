@@ -1037,6 +1037,19 @@ class OutcomeV2Tests(OutcomeV2Fixture):
             "rejected",
         )
 
+    def test_finish_under_system_alias(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root.resolve(), target_is_directory=True)
+        result = alias / self.b / "result.md"
+        result.write_text("output")
+        task = self.store.create_task(self.run_id, "alias", str(result.parent / "TASK.md"),
+                                      result_file=str(result))
+        dispatch = self.store.create_dispatch(task["task_id"])["dispatch_id"]
+        self.store.record_receipt(dispatch, "succeeded", "ready")
+        with patch("mao.models._SYSTEM_ALIASES", {str(alias): str(alias.resolve())}):
+            verified = finish_dispatch(self.store.state_dir, dispatch, status="verified", notes="checked")
+        self.assertEqual(verified["verification_status"], "verified")
+
     def test_one_v1_receipt_unlocks_and_finish_still_requires_result(self):
         result_file = self.root / "legacy-result.md"
         legacy = self.store.create_task(

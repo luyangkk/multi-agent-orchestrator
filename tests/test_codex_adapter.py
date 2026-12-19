@@ -143,6 +143,16 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertEqual(actual, code, stderr.getvalue() + stdout.getvalue())
         return json.loads(stdout.getvalue() if code == 0 else stderr.getvalue())
 
+    def test_worker_paths_under_system_alias(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root.resolve(), target_is_directory=True)
+        self.root = alias
+        self.state = alias / "state"
+        self.binary.write_text(f"#!{sys.executable}\n" + FAKE_CLAUDE_AGY)
+        with patch("mao.models._SYSTEM_ALIASES", {str(alias): str(alias.resolve())}):
+            spec, workspace = self.workspace_attempt("alias-worker", "existing_dir", "claude", self.binary)
+        self.assertEqual(spec["workdir"], str(workspace.resolve()))
+
     def test_worker_start_uses_isolated_output_and_preserves_report_hash(self):
         before = hashlib.sha256(self.result.read_bytes()).hexdigest()
         started = self.cli(
@@ -156,8 +166,8 @@ class CodexAdapterTests(unittest.TestCase):
         argv = json.loads((self.task_dir / "argv.json").read_text())
         self.assertEqual(argv, spec["exec_command"][1:])
         self.assertEqual(argv[:8], [
-            "exec", "--sandbox", "workspace-write", "-C", str(self.task_dir), "--json", "-o",
-            str(self.state / "specs" / "test.last-message.md"),
+            "exec", "--sandbox", "workspace-write", "-C", str(self.task_dir.resolve()), "--json", "-o",
+            str(self.state.resolve() / "specs" / "test.last-message.md"),
         ])
         self.assertEqual(argv[-2], "--")
         self.assertIn('approval_policy="never"', argv)

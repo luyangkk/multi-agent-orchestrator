@@ -322,7 +322,7 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
         self.assertEqual(d1["attempt"], 1)
         self.assertIsNone(d1["retry_of"])
         self.assertEqual(d1["retry_chain"], [d1["dispatch_id"]])
-        self.assertEqual(d1["task_dir"], str(self.task_dir))
+        self.assertEqual(d1["task_dir"], str(self.task_dir.resolve()))
 
         # Fail attempt 1
         self.store.record_receipt(d1["dispatch_id"], "failed", "Timed out on section 3")
@@ -355,7 +355,7 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
         self.assertNotEqual(d3["launch_token"], d2["launch_token"])
         self.assertEqual(d3["attempt"], 3)
         self.assertEqual(d3["retry_of"], d2["dispatch_id"])
-        self.assertEqual(d3["task_dir"], str(self.task_dir))
+        self.assertEqual(d3["task_dir"], str(self.task_dir.resolve()))
         self.assertEqual(
             d3["retry_chain"],
             [d1["dispatch_id"], d2["dispatch_id"], d3["dispatch_id"]],

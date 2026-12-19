@@ -481,13 +481,29 @@ def validate_safe_id(value: object, field_name: str) -> str:
     return cleaned
 
 
+# Only resolve OS-owned prefixes. Resolving the suffix could hide a replaced
+# task directory or result file from the no-follow checks at verification.
+_SYSTEM_ALIASES = {
+    prefix: os.path.realpath(prefix)
+    for prefix in ("/var", "/tmp", "/etc")
+    if sys.platform == "darwin"
+}
+
+
+def normalize_system_alias(path: str) -> str:
+    for prefix, target in _SYSTEM_ALIASES.items():
+        if path == prefix or path.startswith(prefix + "/"):
+            return target + path[len(prefix):]
+    return path
+
+
 def canonicalize_local_path(path_value: str, field_name: str = "path") -> str:
-    """Expand '~' and resolve relative local paths against cwd without dereferencing symlinks."""
+    """Expand '~' and resolve relative local paths against cwd preserving user symlinks."""
     if not isinstance(path_value, str) or not path_value.strip():
         raise ValidationError(f"{field_name} must be a non-empty string")
     if "\x00" in path_value:
         raise ValidationError(f"{field_name} must not contain NUL bytes")
-    return os.path.abspath(os.path.expanduser(path_value.strip()))
+    return normalize_system_alias(os.path.abspath(os.path.expanduser(path_value.strip())))
 
 
 def normalize_task_path(
@@ -501,7 +517,7 @@ def normalize_task_path(
     cleaned = path_value.strip()
     if remote or cleaned.startswith("~"):
         return cleaned
-    return os.path.abspath(cleaned)
+    return normalize_system_alias(os.path.abspath(cleaned))
 
 
 def harden_private_dir(dir_path: Path, *, reject_symlink: bool = False) -> None:

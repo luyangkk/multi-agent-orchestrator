@@ -57,6 +57,7 @@ from mao.models import (
     VERIFICATION_STATUSES,
     WORKER_STATUSES,
     canonicalize_local_path,
+    normalize_system_alias,
     compute_worker_liveness,
     ensure_private_dir,
     get_process_start_token,
@@ -2182,7 +2183,7 @@ class MaoStore:
     """SQLite-backed state store and DAG coordinator for mao."""
 
     def __init__(self, state_dir: str | Path) -> None:
-        self.state_dir = Path(state_dir)
+        self.state_dir = Path(normalize_system_alias(str(state_dir)))
         ensure_private_dir(self.state_dir)
         self.db_path = self.state_dir / "state.db"
         self._tx_local = threading.local()

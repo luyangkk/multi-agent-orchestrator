@@ -317,7 +317,7 @@ def _require_result(result_file: str | None, task_dir: str, state_dir: Path) -> 
         raise ValidationError(message, details=details)
     path = Path(result_file)
     task_path = Path(canonicalize_local_path(task_dir, "task_dir"))
-    managed = task_path.parent == state_dir.absolute() / "one"
+    managed = task_path.parent == Path(canonicalize_local_path(str(state_dir), "state_dir")) / "one"
     if managed and path != task_path / "result.md":
         raise ValidationError("Finish requires the result in its dispatch task directory", details=details)
     try:
