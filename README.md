@@ -24,7 +24,7 @@ A worker's completion receipt is only a claim—never acceptance. Workers cannot
 
 ## Installation
 
-**PyPI (recommended, v0.2.0):**
+**PyPI (recommended, v0.2.1):**
 
 ```bash
 uv tool install mao-orchestrator
@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.2.0`. Verify that `capabilities` includes `one-v1` (and `one-v2` for `outcome-v2`); `--version --json` works before any state database exists.
+To pin this release, use `mao-orchestrator==0.2.1`. Verify that `capabilities` includes `one-v1` (and `one-v2` for `outcome-v2`); `--version --json` works before any state database exists.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -49,11 +49,11 @@ For an optional `mao` command on `PATH` from source, create a virtualenv (`pytho
 **Coordinator skill (optional, Node.js >=22.20):**
 
 ```bash
-npx skills add luyangkk/multi-agent-orchestrator@v0.2.0 --skill mao
+npx skills add luyangkk/multi-agent-orchestrator@v0.2.1 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
-`npx` installs **only** the skill, not the `mao` CLI. Agents must never silently install or auto-upgrade `mao`: if the CLI is missing, ask for explicit approval first (for example `uv tool install mao-orchestrator==0.2.0`); if an existing entry point lacks `one-v1`, stop and use a matching source checkout or a separately approved upgrade. Without Node.js, sync from source via `git pull` and copy `skills/mao` into your agent's skills directory.
+`npx` installs **only** the skill, not the `mao` CLI. Agents must never silently install or auto-upgrade `mao`: if the CLI is missing, ask for explicit approval first (for example `uv tool install mao-orchestrator==0.2.1`); if an existing entry point lacks `one-v1`, stop and use a matching source checkout or a separately approved upgrade. Without Node.js, sync from source via `git pull` and copy `skills/mao` into your agent's skills directory.
 
 ## Quickstart (5 Minutes)
 
