@@ -248,7 +248,7 @@ echo "Wrote receipt to $MAO_RECEIPT_FILE"
         assert rcpt_show is not None
         self.assertEqual(rcpt_show["outcome"], "succeeded")
         self.assertEqual(rcpt_show["summary"], "Completed task A cleanly")
-        self.assertEqual(rcpt_show["files_changed"], [str(result_a)])
+        self.assertEqual(rcpt_show["files_changed"], [str(result_a.resolve())])
 
         # mao worker read returns log tail and deliverable size
         _, read_res, _, _ = self._run_mao("worker", "read", worker_id, "--tail", "50", use_bin=True)

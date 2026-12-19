@@ -315,7 +315,7 @@ def _require_result(result_file: str | None, task_dir: str, state_dir: Path) -> 
     details = {"result_file": result_file}
     if not result_file:
         raise ValidationError(message, details=details)
-    path = Path(result_file)
+    path = Path(canonicalize_local_path(result_file, "result_file"))
     task_path = Path(canonicalize_local_path(task_dir, "task_dir"))
     managed = task_path.parent == Path(canonicalize_local_path(str(state_dir), "state_dir")) / "one"
     if managed and path != task_path / "result.md":

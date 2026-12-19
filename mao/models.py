@@ -517,7 +517,7 @@ def normalize_task_path(
     cleaned = path_value.strip()
     if remote or cleaned.startswith("~"):
         return cleaned
-    return normalize_system_alias(os.path.abspath(cleaned))
+    return os.path.abspath(cleaned)
 
 
 def harden_private_dir(dir_path: Path, *, reject_symlink: bool = False) -> None:
