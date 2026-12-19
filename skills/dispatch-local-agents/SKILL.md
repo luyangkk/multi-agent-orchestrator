@@ -290,6 +290,14 @@ Run L0 on the execution node. Check `cached_at`, `from_cache`, binary path,
 version and headless flags. Directory presence alone leaves login unknown.
 Confirm actual permissions separately. Refresh after environment changes.
 
+Probe in the actual dispatch channel. Never declare a tool absent or a login
+broken from a different environment: a non-interactive SSH session may have a
+bare `PATH` (check user install dirs such as `~/.local/bin` explicitly), and
+credential stores can be session-dependent (desktop keychain locally versus
+file-based tokens over SSH). Scope every report to the channel checked. When
+the user says they are signed in, investigate logs for the mechanism instead of
+repeating the same probe.
+
 ```bash
 mao preflight --ttl 300 --json
 mao preflight --refresh --json
@@ -408,7 +416,9 @@ If no replacement qualifies, wait or split off independently verifiable work.
   ```
   Use `--prompt-prefix "/boost"` (or `/spawn`, etc.) whenever a slash command must appear as the literal first token on line 1 — this keeps slash-command dispatches on the standard `agy`/`claude` adapters with full safety defaults and receipt instructions instead of falling back to `generic`. Never enable `--dangerously-skip-permissions` (or any skip-all-permissions mode) unless the user has explicitly approved it for this task (gated via `mao gate create --category permissions`). By default `claude` runs `claude -p --permission-mode dontAsk --allowedTools Read,Glob,Grep,Edit,Write` and `agy` runs `agy -p --mode accept-edits --sandbox`.
 
-- Forbid tools that need an interactive permission prompt, such as a shell tool (`Bash`), `AskUserQuestion`, or `NotebookEdit`, unless those permissions were granted up front (`mao`'s `claude` adapter disables them via `--disallowedTools` unless explicitly overridden with `--allowed-tools` / `--allow-interactive-tools`). In headless mode an unanswerable prompt is auto-denied and can abort the whole run before any output exists.
+- Forbid tools that need an interactive permission prompt, such as a shell tool (`Bash`), `AskUserQuestion`, or `NotebookEdit`, unless those permissions were granted up front (`mao`'s `claude` adapter disables them via `--disallowedTools` unless explicitly overridden with `--allowed-tools` / `--allow-interactive-tools`). In headless mode an unanswerable prompt is auto-denied and can abort the whole run before any output exists. State the constraint at the very top of the brief as a positive allowlist, enumerate every alias of a forbidden tool, give absolute paths for all inputs, and require the skeleton and receipt before analysis.
+
+- Keep single-writer channel separation, including for hand-written wrappers outside mao: the result file is written only by the worker, the receipt only at its own path, and final-message flags (such as `-o`) only to their own file. Check the wrapper before launch and confirm the files are distinct at verification. Prefer a first-class adapter only when the installed mao advertises it.
 
 - Cap the search and fetch budget in the brief with concrete numbers, and tell the agent to stop searching once the budget is spent and write with what it has.
 
