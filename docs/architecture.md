@@ -4,7 +4,7 @@
 
 `multi-agent-orchestrator` (`mao`) is a zero-dependency, Python 3.9+ stdlib CLI for dispatching and supervising headless local coding and research agents across macOS and Ubuntu machines.
 
-It is built for **Muse** (or a human operator) acting as coordinator over local workspaces and non-interactive SSH hosts, running adapters for **Claude Code (`claude`)**, **Antigravity CLI (`agy`)**, and **`generic`** command templates (such as Codex CLI or custom harnesses).
+It is built for **Muse** (or a human operator) acting as coordinator over local workspaces and non-interactive SSH hosts, running adapters for **Claude Code (`claude`)**, **Antigravity CLI (`agy`)**, **Codex CLI (`codex`, local only)**, and **`generic`** command templates (custom harnesses).
 
 ### Architectural Principles
 
@@ -12,7 +12,7 @@ It is built for **Muse** (or a human operator) acting as coordinator over local 
 - **Zero third-party dependencies**: Runs on stock system `python3` (3.9+) on macOS and Ubuntu with SQLite (`sqlite3`) from the Python standard library.
 - **Explicit, inspectable artifacts on disk**: Each task binds to a written brief (`TASK.md`), a task directory (`task_dir`), an optional named deliverable (`result_file`), a worker log (`<dispatch_id>.log`), and a completion receipt (`<dispatch_id>.receipt.json`). Local paths are canonicalized to absolute paths at creation/launch so polls are cwd-independent; explicit IDs/slugs are validated against `[a-zA-Z0-9][a-zA-Z0-9._-]*` (no slashes or `..`).
 - **Dispatch as lifecycle authority**: Every execution attempt gets an immutable dispatch ID (`<YYYY-MM-DD>-<slug>-<attempt:02d>`). Retries link via `retry_of`; stale dispatches can never settle or overwrite a task that has moved on to a newer attempt.
-- **No receipt = unverified**: A worker exiting cleanly is not enough. Without a standardized completion receipt (`worker_done`), the dispatch is marked `unverified`, the task fails, an `escalation` is emitted, and `mao` refuses to mark the task `verified`.
+- **No required receipt = unverified**: A clean exit alone never proves success. Only an outcome-v2 Codex launch frozen as read-only may omit the receipt; it still requires a confirmed normal zero exit, an authenticated declaration, independent checks, and sealed coordinator acceptance. Any supplied receipt must validate. Otherwise (one-v1 and writable outcome-v2), a missing standardized completion receipt (`worker_done`) marks the dispatch `unverified`, fails the task, emits an `escalation`, and `mao` refuses to mark the task `verified`.
 - **Safety by default**: Least-privilege tool grants, interactive/shell tools disabled unless explicitly granted, hard timeouts, passive + active stall detection, and explicit decision gates for high-impact actions.
 
 ### Execution Topology
@@ -27,7 +27,7 @@ mao CLI  ◄──────────────────────�
   ▼
 Worker Supervisor (local Python process)
   ├── Local placement (--host local)
-  │     └── adapter cmd (claude -p / agy -p / generic) in <workdir>
+  │     └── adapter cmd (claude -p / agy -p / codex exec / generic) in <workdir>
   └── SSH placement (--host <alias>)
         └── ssh -o BatchMode=yes -o ConnectTimeout=15 -- <host> \
               "export PATH=... MAO_*=...; cd <workdir> && timeout <N> <adapter cmd>"
@@ -110,7 +110,7 @@ A **Dispatch** represents one concrete execution attempt of a task:
 ### 3.4 Worker Placement, Atomic Supervision, Abandon & Liveness
 
 A **Worker** binds a concrete headless process to a dispatch:
-- **Fields**: `adapter` (`claude`, `agy`, `generic`, selected via `--agent`), `host` (`local` or SSH host alias), `workdir`, optional `model`, `effort`, and `prompt_prefix`, `timeout_sec` (`--timeout`, default `1800`), `stall_timeout_sec` (`--stall-timeout`, default `300`), `pid`, `pgid`, `supervisor_pid`, `termination_reason`, and `log_file`.
+- **Fields**: `adapter` (`claude`, `agy`, `codex` (local only), `generic`, selected via `--agent`), `host` (`local` or SSH host alias), `workdir`, optional `model`, `effort`, and `prompt_prefix`, `timeout_sec` (`--timeout`, default `1800`), `stall_timeout_sec` (`--stall-timeout`, default `300`), `pid`, `pgid`, `supervisor_pid`, `termination_reason`, and `log_file`.
 - **Statuses**: `starting`, `running`, `stalled`, `exited`, `stopped`, `timed_out`, `abandoned`, `released`. Active statuses (`starting`, `running`, `stalled`) transition atomically via conditional `WHERE worker_id = ? AND status IN (...)` claims; terminal statuses never regress (only settling into `released` once the process has exited).
 - **Detached supervision, atomic start/settlement, crash recovery & `--wait`**: `mao worker start` atomically creates the dispatch and registers the worker in a single `BEGIN IMMEDIATE` transaction (guarded by partial unique index `idx_workers_one_active_per_task`), writes a `0o600` transient launch spec (`O_CREAT|O_EXCL|O_NOFOLLOW`) to `0o700` `<state_dir>/specs/`, and spawns a tracked detached supervisor (`supervisor_pid`, self-recorded by the supervisor on entry) that enforces `timeout_sec`, streams output to a `0o600` (`O_NOFOLLOW`) `log_file`, updates liveness, and auto-ingests `<task_dir>/<dispatch_id>.receipt.json` (`O_NOFOLLOW`) on exit (local host). Terminal worker/dispatch/task/question/message settlement commits atomically (`settle_worker_and_dispatch`) before blocking `SIGTERM`/`SIGKILL` grace sleeps, and `reconcile_stranded_worker` idempotently finishes settlement for any terminal worker whose dispatch was left nonterminal. If spawning fails, `start_worker` settles immediately; if a supervisor dies mid-run or wedges in `starting` (including missing `supervisor_pid`), `refresh_worker` recovers after startup grace (`supervisor_crashed`/`startup_timeout`) and enforces hard `timeout_sec` on orphaned live children (ingesting any valid receipt file before claiming `timed_out`). On macOS (no `/proc`), `is_pid_alive` checks BSD `ps -o stat=` to detect unreaped zombies (`Z`). Passing `--dry-run` renders and validates the full launch command without mutating state. Passing `--wait` returns `settled` and `wait_timed_out` in JSON and exits with code `1` if the wait deadline expires before both worker and dispatch reach terminal states.
 - **Dual heartbeat & stall detection**:
@@ -223,7 +223,7 @@ The default broker supplies a local mock, numeric-loopback HTTP, and a fixed Lin
 
 #### Routing and shadow comparisons
 
-For v2, `evidence record` attributes a dispatch to a routing unit and dimension in its frozen family. A frozen TaskSpec needs at least one required independent check for either a positive or a negative sample. Rejection, any failed required review, abnormal worker termination, and recorded ledger failures supply negative samples. A failed review belongs to its attempt and continues to count after re-observation, a passing review, or eventual acceptance. The latest negative event at or before the query's `as_of` determines the failure timestamp. An accepted `finish` supplies a positive sample for an eligible attempt with no observed failures. A dispatch contributes at most one decision per applicable denominator. Quality uses first attempts. Delivery also applies the deadline using the worker exit time. Compliance reports recorded contract violations separately. Worker receipts, declarations, and final reports are claims and provide no routing votes. The one-v1 evidence and probe workflow uses its existing sources.
+For v2, `evidence record` attributes a dispatch to a routing unit and dimension in its frozen family. A frozen TaskSpec needs at least one required independent check for either a positive or a negative sample. A failed required review remains evidence against that attempt even after acceptance. A rejection counts against quality only when no other cause explains it. Operational failures and contract violations are classified separately. Truncation counts against delivery. An accepted `finish` supplies a positive sample for an eligible attempt with no observed failures. A dispatch contributes at most one decision per applicable denominator. Quality uses first attempts. Delivery also applies the deadline using the worker exit time. Compliance reports recorded contract violations separately. Worker receipts, declarations, and final reports are claims and provide no routing votes. The one-v1 evidence and probe workflow uses its existing sources.
 
 An offline plan can take a `task_spec` object alongside normal routing requirements. The plan reports the dispatch protocol, canonical spec hash, family, profile, check declarations, and effect summaries. Provider parameters are represented by the spec hash. A `frozen` plan still has `PICK: null`. `shadow record` compares the planned spec against the linked dispatch's frozen spec. New shadow outcomes for linked v2 dispatches follow the settlement (`verified` when accepted, `refuted` when rejected).
 

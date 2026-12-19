@@ -23,7 +23,7 @@ Use `mao` when it is installed, otherwise invoke the matching checkout's `/path/
 mao --version --json
 ```
 
-Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.2.0, use `uv tool install mao-orchestrator==0.2.0` after its PyPI publication, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
+Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.2.0, use `uv tool install mao-orchestrator==0.2.0`, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
 
 ### Run the offline demo
 
@@ -146,7 +146,7 @@ The coordinator makes these routing decisions.
 
 ### Register the site and plan offline
 
-1. Prepare a credential-free site file using the [registry format](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/general-routing.md#batch-3-注册表与离线选择).
+1. Prepare a credential-free site file using the [registry format](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/general-routing.md#batch-3-registry-and-offline-selection).
    Give each versioned capability profile its dimensions and sourced priors.
    Bind each unit to that profile, one shared pool and one runtime node.
    Reuse the principal ID across accounts and machines. Importing identical
@@ -316,7 +316,7 @@ Only independently established **QUALITY** failures count against capability.
 | --- | --- |
 | `INFRA` | Stop dispatching to the affected node. Repair launch or permission problems, then retry at most once. Keep the same effort. |
 | `QUOTA` | Freeze the shared pool on 429 or quota exhaustion. Set `mao pool cooldown shared --seconds 900 --json` using Retry-After when available, otherwise back off 15 then 30 minutes. Stop the wave after two failed retries. |
-| `TRUNCATION` | Mark incomplete output, timeout or missing receipt unverified. Isolate late artifacts, recover only complete delimited items and avoid automatic retries. |
+| `TRUNCATION` | Mark incomplete output, timeout or missing required receipt unverified. Isolate late artifacts, recover only complete delimited items and avoid automatic retries. |
 | `CONTRACT_VIOLATION` | Record attributable tampering or scope overreach separately, reject and stop local fixes. An already-green baseline or later third-party edits need fresh evidence and stay unverified. |
 | `QUALITY` | Record independent disproof and the failing diff. Allow one implementation fix and at most two review-fix rounds. Require new evidence each round. Reselect if the same error recurs. |
 
@@ -402,7 +402,7 @@ If no replacement qualifies, wait or split off independently verifiable work.
 
 - Launch the agent non-interactively in the background via `mao worker start` with a hard timeout (`--timeout`, default `1800s`), a stall threshold (`--stall-timeout`, default `300s`), a log file in the task directory, and the least tool permissions the task needs (use `--dry-run` first when inspecting a new command):
   ```bash
-  mao worker start --task <task_id> --agent <claude|agy|generic> \
+  mao worker start --task <task_id> --agent <claude|agy|codex|generic> \
     --host <local|ssh-alias> [--prompt-prefix "/boost"] \
     --timeout 1800 --stall-timeout 300 [--request-id <req_id>] --json
   ```
@@ -457,7 +457,7 @@ If no replacement qualifies, wait or split off independently verifiable work.
 
 - Use `muse.connector_search` to find other connectors and `muse.skill_search` to find related skills.
 
-- If nothing here fits, look on the web for a maintained API or MCP server and set it up with [Custom Connectors and MCPs](/opt/muse/skills/custom-connector-setup/SKILL.md), or build a custom connector.
+- If nothing here fits, look on the web for a maintained API or MCP server and set it up with the Custom Connectors and MCPs skill, if installed, or build a custom connector.
 
 ## Alternatives for better results
 
@@ -538,7 +538,7 @@ If no replacement qualifies, wait or split off independently verifiable work.
 - Checks get a minimal environment, private temporary home, empty stdin,
   bounded combined output and a process-group timeout. They can still run
   arbitrary code with the invoking user's permissions. See the
-  [contract specification and trust boundary](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/general-routing.md#batch-2-独立验收契约).
+  [contract specification and trust boundary](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/general-routing.md#batch-2-independent-acceptance-contracts).
 
 ## mao v9 semantics (2026-12-15 routing Batch 3)
 

@@ -10,8 +10,10 @@ zero-dependency Python CLI for orchestrating headless coding/research agents.
   will not be merged.
 - **Least privilege by default.** Adapters must never enable
   skip-all-permissions modes unless the coordinator explicitly opts in.
-- **No receipt, no success.** A dispatch that exits without a completion
-  receipt is unverified; keep that invariant intact.
+- **No required receipt, no success.** A clean exit alone never proves
+  success. Only an outcome-v2 Codex launch frozen as read-only may omit the
+  receipt, and it still requires independent checks and sealed coordinator
+  acceptance; any supplied receipt must validate. Keep that invariant intact.
 - **Capability is data, not code.** Routing declarations live in the registry
   and site profiles. Do not hard-code vendor or model rankings.
 
@@ -52,7 +54,7 @@ and schema migrations.
 ## Reporting bugs and requesting features
 
 Use the issue templates. Include your OS, Python version, the agent backend
-involved (Claude Code / Antigravity `agy` / generic), and exact reproduction
+involved (Claude Code / Antigravity `agy` / Codex / generic), and exact reproduction
 steps. For security issues, see [SECURITY.md](SECURITY.md) instead of opening
 a public issue.
 

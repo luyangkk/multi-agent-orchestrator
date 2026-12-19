@@ -47,4 +47,4 @@ Complete command reference for `mao` (Multi-Agent Orchestrator). For a quick sta
 
 - [Workflows](workflows.md) — End-to-end `outcome-v2` and advanced `one-v1` coordinator examples.
 - [Architecture](architecture.md) — Error/exit codes, SQLite schema v15, and adapter flags.
-- [General Routing](general-routing.md) *(Chinese)* — Registry, failure ledger, quota pools, and selector details.
+- [General Routing](general-routing.md) — Registry, failure ledger, quota pools, and selector details.
