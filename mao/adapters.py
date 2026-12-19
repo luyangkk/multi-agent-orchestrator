@@ -12,7 +12,7 @@ import shlex
 from typing import Any, Mapping, Sequence
 
 from mao.errors import ConflictError, SafetyError, ValidationError
-from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, validate_safe_id
+from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, normalize_system_alias, validate_safe_id
 from mao.outcome import canonical_json, declaration_path, digest
 
 DEFAULT_CLAUDE_PERMISSION_MODE = "dontAsk"
@@ -1074,6 +1074,12 @@ def render_launch_spec(
     workdir_str = _require_non_empty(workdir, "workdir")
     state_dir_str = _require_non_empty(state_dir, "state_dir")
     host_str = _require_non_empty(host, "host")
+    if host_str == "local":
+        brief_str, task_dir_str, workdir_str, state_dir_str = (
+            normalize_system_alias(v) for v in (brief_str, task_dir_str, workdir_str, state_dir_str)
+        )
+        result_file = normalize_system_alias(result_file) if result_file else result_file
+        log_file = normalize_system_alias(log_file) if log_file else log_file
 
     if not isinstance(timeout_sec, int) or isinstance(timeout_sec, bool) or timeout_sec <= 0:
         raise ValidationError("timeout_sec must be a positive integer", details={"timeout_sec": timeout_sec})
