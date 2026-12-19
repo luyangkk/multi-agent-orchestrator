@@ -1,5 +1,5 @@
-name: dispatch-local-agents
-title: Dispatch Local Agents
+name: mao
+title: mao
 description: Dispatch a research or coding task to a headless agent on the user's own machine over SSH or similar so it finishes on the first attempt with a verifiable result file.
 category: Work and knowledge
 include_in_prompt: true

@@ -127,4 +127,4 @@ If a worker stalls or aborts early, inspect logs with `mao worker read`, stop it
 
 - [CLI Command Reference](cli-reference.md) — Full command table and global options.
 - [Architecture](architecture.md) — State machine transitions, [outcome-v2 settlement](architecture.md#310-outcome-v2-settlement), and adapter safety boundaries.
-- [Coordinator Skill](../skills/dispatch-local-agents/SKILL.md) — Operating discipline for coordinator agents driving `mao`.
+- [Coordinator Skill](../skills/mao/SKILL.md) — Operating discipline for coordinator agents driving `mao`.

@@ -49,11 +49,11 @@ For an optional `mao` command on `PATH` from source, create a virtualenv (`pytho
 **Coordinator skill (optional, Node.js >=22.20):**
 
 ```bash
-npx skills add luyangkk/multi-agent-orchestrator@v0.2.0 --skill dispatch-local-agents
+npx skills add luyangkk/multi-agent-orchestrator@v0.2.0 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
-`npx` installs **only** the skill, not the `mao` CLI. Agents must never silently install or auto-upgrade `mao`: if the CLI is missing, ask for explicit approval first (for example `uv tool install mao-orchestrator==0.2.0`); if an existing entry point lacks `one-v1`, stop and use a matching source checkout or a separately approved upgrade. Without Node.js, sync from source via `git pull` and copy `skills/dispatch-local-agents` into your agent's skills directory.
+`npx` installs **only** the skill, not the `mao` CLI. Agents must never silently install or auto-upgrade `mao`: if the CLI is missing, ask for explicit approval first (for example `uv tool install mao-orchestrator==0.2.0`); if an existing entry point lacks `one-v1`, stop and use a matching source checkout or a separately approved upgrade. Without Node.js, sync from source via `git pull` and copy `skills/mao` into your agent's skills directory.
 
 ## Quickstart (5 Minutes)
 
@@ -158,7 +158,7 @@ See [`docs/cli-reference.md`](docs/cli-reference.md) for all 23 top-level comman
   - [General Routing (`docs/general-routing.md`)](docs/general-routing.md) — Capability/quota/node model, failure ledger, quota pools, acceptance contracts, and selector design; see example [scarce-senior profile](profiles/scarce-senior.json) and [site config](profiles/site-config.example.json).
 - **Agent Integration**
   - [`docs/agents-snippet.md`](docs/agents-snippet.md) — Copyable `AGENTS.md` rules for capability checks, offline trials, approval boundaries, and no self-signing.
-  - [`skills/dispatch-local-agents`](skills/dispatch-local-agents/SKILL.md) — Coordinator operating discipline for an agent driving `mao`.
+  - [`skills/mao`](skills/mao/SKILL.md) — Coordinator operating discipline for an agent driving `mao`.
 
 ## Development & License
 

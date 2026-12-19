@@ -24,12 +24,12 @@ if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
 fi
 
 epoch=${SOURCE_DATE_EPOCH:-$(git -C "$repo_root" log -1 --format=%ct)}
-skill_archive="dispatch-local-agents-skill-$version.tar.gz"
+skill_archive="mao-skill-$version.tar.gz"
 temp_dir=$(mktemp -d .release-assets.XXXXXXXX)
 trap 'rm -f -- "$temp_dir/$skill_archive" "$temp_dir/SHA256SUMS"; rmdir -- "$temp_dir"' EXIT
 
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" --mode='u=rwX,go=rX' \
-    -C "$repo_root/skills" -cf - dispatch-local-agents |
+    -C "$repo_root/skills" -cf - mao |
     gzip -n > "$temp_dir/$skill_archive"
 
 {

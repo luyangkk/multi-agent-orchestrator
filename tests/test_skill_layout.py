@@ -3,7 +3,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_DIR = ROOT / "skills" / "dispatch-local-agents"
+SKILL_DIR = ROOT / "skills" / "mao"
 
 
 class SkillLayoutTest(unittest.TestCase):

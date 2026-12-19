@@ -1,5 +1,5 @@
 ---
-name: dispatch-local-agents
+name: mao
 description: Dispatch a task to a headless agent using mao. Covers one-v1 and outcome-v2, portable TaskSpec profiles, DAG tasks, decision gates, effect readback, and independent settlement. Use for least-privilege orchestration and verifiable delivery.
 license: MIT
 metadata:
@@ -7,7 +7,7 @@ metadata:
   outcome_capability: one-v2
 ---
 
-# Dispatch Local Agents
+# mao
 
 Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`, `python3 -m mao`, or `mao` if installed). Pass `--json` on every command for machine-readable output, and `--state-dir <path>` (or `$MAO_STATE_DIR`) when not using the default `./.mao` state directory.
 
