@@ -42,7 +42,7 @@ Worker Supervisor (local Python process)
 
 ## 2. Orca Concept Mapping
 
-`mao` adapts Orca's multi-agent orchestration primitives to a headless, CLI-driven, SSH-first runtime without a desktop app or resident daemon. See [`docs/orca-gap-analysis.md`](orca-gap-analysis.md) for the full source-level comparison against `stablyai/orca`.
+`mao` adapts Orca's multi-agent orchestration primitives to a headless, CLI-driven, SSH-first runtime without a desktop app or resident daemon..
 
 | Orca Concept | MAO Equivalent | Deliberate Differences & Why |
 | :--- | :--- | :--- |
