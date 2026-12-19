@@ -33,7 +33,7 @@ class TestAdaptersAndSSH(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="mao-test-adapters-")
-        self.tmp_dir = Path(self._tmp.name)
+        self.tmp_dir = Path(self._tmp.name).resolve()
         self.state_dir = self.tmp_dir / "state"
         self.task_dir = self.tmp_dir / "tasks" / "demo"
         self.task_dir.mkdir(parents=True, exist_ok=True)
