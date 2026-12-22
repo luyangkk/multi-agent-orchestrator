@@ -16,7 +16,7 @@ mao --version --json
 /path/to/multi-agent-orchestrator/bin/mao --version --json
 ```
 
-Continue only when the `capabilities` array contains `one-v1` (`--version --json` does not open the state database). If `mao` is missing and no source `bin/mao` entry point is available, ask for explicit approval before installing the matching CLI. For the 0.2.1 release, the install command is `uv tool install mao-orchestrator==0.2.1`; never install silently. **If an existing entry point lacks `one-v1`, stop.** Tell the user that this mao entry point does not support the one-command flow and point them to a matching source checkout or `bin/mao` entry that provides it. Do not automatically upgrade, replace it, or fetch a different version.
+Continue only when the `capabilities` array contains `one-v1` (`--version --json` does not open the state database). If `mao` is missing and no source `bin/mao` entry point is available, ask for explicit approval before installing the matching CLI. For the 0.2.2 release, the install command is `uv tool install mao-orchestrator==0.2.2`; never install silently. **If an existing entry point lacks `one-v1`, stop.** Tell the user that this mao entry point does not support the one-command flow and point them to a matching source checkout or `bin/mao` entry that provides it. Do not automatically upgrade, replace it, or fetch a different version.
 
 ### Demo and real dispatch
 

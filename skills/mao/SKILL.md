@@ -23,7 +23,7 @@ Use `mao` when it is installed, otherwise invoke the matching checkout's `/path/
 mao --version --json
 ```
 
-Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.2.1, use `uv tool install mao-orchestrator==0.2.1`, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
+Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.2.2, use `uv tool install mao-orchestrator==0.2.2`, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
 
 ### Run the offline demo
 
