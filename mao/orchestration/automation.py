@@ -14,8 +14,8 @@ from mao.orchestration.automation_io import Journal, atomic_json, atomic_text, r
 from mao.orchestration.context import build_context, write_bundle
 from mao.orchestration.feedback import inspect_feedback
 from mao.orchestration.live import (
-    METADATA_KEY, advance_workflow, load_bundle, observe_workflow, reconcile_workflow,
-    register_workflow, validate_assignments,
+    METADATA_KEY, advance_workflow, final_failure_id, load_bundle, observe_workflow, reconcile_workflow,
+    register_workflow, stage_revision_approval, validate_assignments,
 )
 from mao.orchestration.planning import create_plan, planner_request, revise_plan
 from mao.orchestration.runtime import validate_principals
@@ -461,7 +461,7 @@ class Coordinator:
             raise BlockedError("Replanning budget exhausted; acceptance remains mandatory")
         failures = [event for event in self.journal.data["events"] if event["kind"] == "rejected"]
         proposal = self._planner(plan, observed["snapshot"], failures)
-        self._apply_revision(observed, proposal, "Independent verification requires a changed strategy.")
+        return self._apply_revision(observed, proposal, "Independent verification requires a changed strategy.")
 
     def _recover_runtime(self, observed: dict):
         config = self.policy.get("recovery")
@@ -504,8 +504,14 @@ class Coordinator:
             "plan_digest": revised["plan_digest"], "expected_state_digest": observed["state_digest"],
             "recovery_key": recovery_key,
         }
+        if recovery_key is None:
+            self.journal.data["pending_revision"]["approval"] = {
+                "anchor": min(failed), "expected_state_digest": observed["state_digest"],
+                "plan_digest": revised["plan_digest"], "bundle_digest": bundle["bundle_digest"],
+                "assignments_digest": digest(assignments), "routes_digest": digest(routes),
+            }
         self.journal.save()
-        self._recover_revision()
+        return self._recover_revision()
 
     def _recover_revision(self):
         pending = self.journal.data.get("pending_revision")
@@ -513,8 +519,32 @@ class Coordinator:
             return
         bundle = load_bundle(pending["directory"], lambda path: read_json(Path(path)))
         require(bundle["plan"]["plan_digest"] == pending["plan_digest"], "Pending revision bundle changed")
-        reconcile_workflow(self.store, self.journal.data["run_id"], bundle, pending["assignments"],
-                           "auto-revise-" + pending["plan_digest"], pending["expected_state_digest"])
+        run_id = self.journal.data["run_id"]
+        request_id = "auto-revise-" + pending["plan_digest"]
+        approval = pending.get("approval")
+        if approval is not None:
+            require(approval["plan_digest"] == pending["plan_digest"]
+                    and approval["expected_state_digest"] == pending["expected_state_digest"]
+                    and approval["bundle_digest"] == bundle["bundle_digest"]
+                    and approval["assignments_digest"] == digest(pending["assignments"])
+                    and approval["routes_digest"] == digest(pending["routes"]), "Pending revision proposal changed")
+            staged = stage_revision_approval(self.store, run_id, approval)
+            gate = self.store.get_gate(staged["gate_id"])
+            details = {**staged, "directory": pending["directory"], "plan_digest": pending["plan_digest"],
+                       "assignments": pending["assignments"], "routes": pending["routes"]}
+            if gate["status"] == "open":
+                return self._result("needs_approval", revision_approval=details)
+            if gate["resolution"] != "approve":
+                return self._result("revision_rejected", revision_approval=details)
+            reconcile_workflow(self.store, run_id, bundle, pending["assignments"], request_id,
+                               pending["expected_state_digest"], approval_digest=staged["approval_digest"])
+        else:
+            if not pending.get("recovery_key"):
+                # A pre-upgrade model proposal may replay a committed revision, but cannot apply a new one.
+                require(self.store.get_mutation_receipt(request_id)["method"] == "workflow.reconcile",
+                        "Unapplied legacy revision needs manual review")
+            reconcile_workflow(self.store, run_id, bundle, pending["assignments"], request_id,
+                               pending["expected_state_digest"])
         self.journal.data["routes"] = pending["routes"]
         if pending.get("recovery_key"):
             self.journal.data["runtime_recoveries"][pending["recovery_key"]]["status"] = "applied"
@@ -545,12 +575,16 @@ class Coordinator:
             self.source.prepare()
         self._initialize()
         self._recover_rejections()
-        self._recover_revision()
+        approval_result = self._recover_revision() if self.store.get_run(self.journal.data["run_id"])["status"] == "active" else None
+        if approval_result is not None:
+            return approval_result
         for _ in range(self.policy["launch"]["max_steps"]):
             self._refresh()
             observed = advance_workflow(self.store, self.journal.data["run_id"])
             if observed["run_status"] == "completed":
                 completion = self.journal.data.get("completion")
+                if observed["final_acceptance"] == "fail":
+                    return self._result("closed", final_acceptance="fail")
                 try:
                     receipt = self.store.get_mutation_receipt("auto-complete-" + observed["run_id"])
                 except NotFoundError:
@@ -583,7 +617,9 @@ class Coordinator:
                 if any(state.get("failure_class") in ("INFRA", "QUOTA") for state in failures):
                     self._recover_runtime(observed)
                 else:
-                    self._replan(observed)
+                    approval_result = self._replan(observed)
+                    if approval_result is not None:
+                        return approval_result
                 continue
             if observed["advice"]["status"] == "ready_for_run_verification":
                 delivery = self.source.delivery(observed) if self.source else None
@@ -596,9 +632,24 @@ class Coordinator:
                                             for key in ("brief_path", "result_file")}
                                      for name, detail in observed["details"].items()},
                 })
-                if any(item["verdict"] != "pass" for item in response["criteria"]):
-                    return self._result("run_verification_failed", verification=response)
                 run_id = observed["run_id"]
+                verdicts = {item["verdict"] for item in response["criteria"]}
+                if verdicts != {"pass"}:
+                    subject = response["subject_digest"]
+
+                    def record_failure():
+                        current = observe_workflow(self.store, run_id)
+                        require(current["state_digest"] == subject, "Run changed during final verification")
+                        self._catalog(current)
+                        if self.source:
+                            self.source.check_delivery(current, delivery)
+                        return {"subject_digest": subject}
+
+                    if "fail" in verdicts:
+                        self.store.execute_idempotent(final_failure_id(run_id, subject), "workflow.final_failure",
+                                                      response, record_failure)
+                    return self._result("run_verification_failed", verification=response,
+                                        final_acceptance="fail" if "fail" in verdicts else "unverified")
                 completion = {"verification": response, "delivery": delivery}
                 self.journal.data["completion"] = completion
                 self.journal.save()
@@ -635,7 +686,10 @@ class Coordinator:
         return self._result("poll_limit", actions=[{"action": "resume_same_session"}])
 
     def _result(self, status: str, **details) -> dict:
-        return {"status": status, "run_id": self.journal.data["run_id"], "session": str(self.journal.path),
+        run_id = self.journal.data["run_id"]
+        run_status = self.store.get_run(run_id)["status"] if run_id else None
+        return {"status": status, "run_id": run_id, "run_status": run_status, "session": str(self.journal.path),
+                "final_acceptance": "pass" if status == "completed" else "unverified",
                 "events": self.journal.data["events"],
                 "runtime_recoveries": list(self.journal.data.get("runtime_recoveries", {}).values()),
                 "source_delivery": (self.journal.data.get("completion", {}).get("delivery")

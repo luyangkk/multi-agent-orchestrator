@@ -5397,7 +5397,9 @@ class MaoStore:
 
             managed = json.loads(run_row["metadata_json"]).get("workflow_live_v1")
             checks = []
-            if managed is not None:
+            if isinstance(managed, dict):
+                if "revision_approval" in managed:
+                    raise BlockedError("Workflow revision approval must be applied before dispatch")
                 from mao.orchestration.live import managed_task_checks
 
                 checks = managed_task_checks(managed, task_id)

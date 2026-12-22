@@ -65,6 +65,9 @@ class SourceWorkflowTests(unittest.TestCase):
 
     def test_rejected_source_attempt_is_not_inherited_by_repair(self):
         self.contract["request"] += " reject-initial"
+        pending = self.run_auto()
+        self.assertEqual(pending["status"], "needs_approval", pending)
+        self.store.resolve_gate(pending["revision_approval"]["gate_id"], "approve")
         result = self.run_auto()
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(result["command_calls"]["planner"], 1)

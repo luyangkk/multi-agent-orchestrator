@@ -76,7 +76,12 @@ inactive runs and surfaces gates instead of offering dispatch. A ready task stil
 requires context refresh, current routing/availability checks, normal approval,
 and an explicit `mao worker start` by the coordinator.
 
-Recorded settlement is not a fresh filesystem or external-service readback.
+`run_status` describes lifecycle; `completed` means the run is closed.
+`final_acceptance` is separate: `pass`, `fail`, or `unverified`. A generic
+`mao run complete` closes the run without turning a missing or failing final
+check into a pass. Closed runs offer no dispatch actions.
+
+Recorded acceptance is not a fresh filesystem or external-service readback.
 When artifacts may have changed, use the existing collectors and independent
 review again. Live observation does not recertify changed outputs.
 

@@ -112,6 +112,7 @@ def _validate_audit(response: dict, request: dict) -> None:
 
 def _measure(store: MaoStore, result: dict, auditor: dict, directory: Path, identity: dict) -> dict:
     subject = _audit_subject(store, identity["contract"], result)
+    acceptance = result.get("final_acceptance", "pass" if result["status"] == "completed" else "unverified")
     journal = Journal(directory, {"trial_identity": digest(identity), "wave_id": "audit-" + digest(identity)[:24]})
     audit, audit_error = None, None
     try:
@@ -121,7 +122,7 @@ def _measure(store: MaoStore, result: dict, auditor: dict, directory: Path, iden
         _validate_audit(audit, request)
         require(_audit_subject(store, identity["contract"], result)["subject_digest"] == subject["subject_digest"],
                 "Trial state changed during auditing")
-        if result["status"] == "completed":
+        if acceptance == "pass":
             for detail in subject["observation"]["details"].values():
                 store.verify_settled_outcome(detail["dispatch_id"])
     except (MaoError, OSError) as error:
@@ -130,7 +131,8 @@ def _measure(store: MaoStore, result: dict, auditor: dict, directory: Path, iden
     dispatches = store.list_dispatches(run_id=result["run_id"]) if result.get("run_id") else []
     observation = subject["observation"]
     return {
-        "controller_status": result["status"], "audit": audit, "audit_error": audit_error,
+        "controller_status": result["status"], "run_status": result.get("run_status"),
+        "final_acceptance": acceptance, "audit": audit, "audit_error": audit_error,
         "worker_attempts": len(dispatches), "command_calls": result.get("command_calls", {"planner": 0, "verifier": 0}),
         "audit_calls": len(journal.data["commands"]),
         "runtime_recoveries": len(result.get("runtime_recoveries", [])),
@@ -146,16 +148,19 @@ def summarize(rows: list[dict], arms: list[dict]) -> dict:
     results = {}
     for arm in arms:
         cells = [row for row in rows if row["arm"] == arm["id"]]
-        completed = [row for row in cells if row["controller_status"] == "completed"]
+        completed = [row for row in cells if (row.get("run_status") or row["controller_status"]) == "completed"]
+        accepted = [row for row in cells if row.get("final_acceptance", "pass" if row["controller_status"] ==
+                                                     "completed" else "unverified") == "pass"]
         audited = [row for row in cells if row["audit"] and row["audit"]["verdict"] != "unverified"]
-        false_accepts = [row for row in completed if row["audit"] and row["audit"]["verdict"] == "fail"]
-        unknown_accepts = [row for row in completed if not row["audit"] or row["audit"]["verdict"] == "unverified"]
-        correct = [row for row in completed if row["audit"] and row["audit"]["verdict"] == "pass"]
+        false_accepts = [row for row in accepted if row["audit"] and row["audit"]["verdict"] == "fail"]
+        unknown_accepts = [row for row in accepted if not row["audit"] or row["audit"]["verdict"] == "unverified"]
+        correct = [row for row in accepted if row["audit"] and row["audit"]["verdict"] == "pass"]
         elapsed = [row["elapsed_seconds"] for row in cells if row["elapsed_seconds"] is not None]
         usage = [item for row in cells for item in row["model_usage"]]
         reported = [item for item in usage if item.get("reported") is True]
         results[arm["id"]] = {
-            "trials": len(cells), "controller_completed": len(completed), "independently_confirmed": len(correct),
+            "trials": len(cells), "controller_completed": len(completed), "controller_accepted": len(accepted),
+            "independently_confirmed": len(correct),
             "audited_trials": len(audited), "false_acceptances": len(false_accepts),
             "completed_but_unaudited": len(unknown_accepts),
             "independently_confirmed_rate": len(correct) / len(cells) if cells else None,
@@ -229,11 +234,15 @@ def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
                         workers = store.list_workers()
                         live = any(worker["status"] in ("starting", "running", "stalled") or worker["termination_pending"]
                                    or not worker["exit_confirmed_at"] for worker in workers)
-                        if result["status"] == "poll_limit" or live:
+                        if result["status"] in ("poll_limit", "needs_approval") or live:
                             cell["status"] = "waiting"
                             atomic_json(path, ledger)
                             return {"status": "waiting", "trial": key, "session": str(cell_dir / "session"),
-                                    "reason": "Resume the exact suite; do not restart or audit live workers"}
+                                    "state_dir": str(store.state_dir),
+                                    "revision_approval": result.get("revision_approval"),
+                                    "reason": ("Resolve the gate, then resume the exact suite"
+                                               if result["status"] == "needs_approval" else
+                                               "Resume the exact suite; do not restart or audit live workers")}
                         cell["status"] = "measuring"
                         atomic_json(path, ledger)
                     else:

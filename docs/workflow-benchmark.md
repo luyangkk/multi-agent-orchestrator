@@ -116,16 +116,19 @@ the model and approve outbound data, batch spend, and stop conditions separately
 
 ## Resume and Interpret
 
-- `waiting` means the current trial has not finalized. Repeat the exact command
-  with the same suite and output directory to resume without restarting its
-  workers. Do not delete journals to retry an unknown external call.
+- `waiting` means the current trial has not finalized. If it includes a revision
+  approval, inspect and resolve that gate in the returned `state_dir` first.
+  Repeat the exact command with the same suite and output directory to resume
+  without restarting workers or auditing before the decision. Do not delete
+  journals to retry an unknown external call.
 - `finished` means the matrix was recorded, not that all trials passed.
   `report.json` contains per-trial results and per-arm summaries. Reopening a
   finished suite reuses recorded measurements; it does not re-audit artifacts.
-- The independently confirmed rate uses **all** recorded trials. A false
-  acceptance is a controller-completed trial with a decisive `fail` audit.
-  Completions with unknown or unverified audits are reported separately, not
-  used in the false-acceptance rate denominator.
+- The independently confirmed rate uses **all** recorded trials. Closure
+  (`controller_completed`) and a passing final check (`controller_accepted`)
+  are separate counts. A false acceptance is a controller `pass` with a
+  decisive `fail` audit. Unknown audits are reported separately and excluded
+  from the false-acceptance rate denominator.
 - First-pass confirmation requires an audited completion without rejection or
   plan revision. Report controller time, attempts, and call counts alongside
   it. Timing interrupted mid-measurement is unknown. Attention events are not

@@ -229,6 +229,25 @@ actual artifacts, or otherwise independently establish each condition. Merely
 echoing a model's verdict is not an independent check. JSON validation proves
 shape and subject identity, not semantic truth.
 
+## Approve a Model-Proposed Revision
+
+Initial planning uses the execution grant. During execution, a model-proposed
+revision stops at a `direction` gate before it can change the plan. Inspect
+`revision_approval` and compare the proposed `plan.json` in its directory with
+the current plan. The gate binds the proposal, routes, assignments, and the
+prior workflow state. Resolve the exact gate in the same state directory:
+
+```sh
+mao gate show "$GATE_ID" --state-dir /approved/state --json
+mao gate resolve "$GATE_ID" --resolution approve --state-dir /approved/state --json
+```
+
+Use `reject` to stop that revision without starting replacement workers. Resume
+with the exact same `workflow run` command and session directory. Resolving a
+gate alone does not apply a revision. An approval does not carry over to a changed
+proposal or state. Explicitly authorized deterministic runtime rerouting does
+not open this gate.
+
 ## Recovery and Evidence
 
 The session lock prevents concurrent controllers for the same directory.

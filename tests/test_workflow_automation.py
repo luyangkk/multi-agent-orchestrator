@@ -111,6 +111,20 @@ class AutomaticWorkflowTests(unittest.TestCase):
 
     def test_independent_rejection_replans_without_waiving_acceptance(self):
         self.contract["request"] += " reject-initial"
+        pending = self.run_auto()
+        self.assertEqual(pending["status"], "needs_approval", pending)
+        self.assertEqual(pending["command_calls"]["planner"], 1)
+        self.assertEqual(len(self.store.list_dispatches()), 1)
+        self.assertEqual(self.run_auto(), pending)
+        approval = pending["revision_approval"]
+        self.store.resolve_gate(approval["gate_id"], "approve")
+        from mao.orchestration.live import load_bundle, observe_workflow, reconcile_workflow
+
+        bundle = load_bundle(approval["directory"], lambda path: read_json(Path(path)))
+        state = observe_workflow(self.store, pending["run_id"])
+        with self.assertRaisesRegex(ValidationError, "approval of this exact proposal"):
+            reconcile_workflow(self.store, pending["run_id"], bundle, approval["assignments"], "manual-bypass",
+                               state["state_digest"])
         result = self.run_auto()
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(result["command_calls"]["planner"], 1)
@@ -129,6 +143,47 @@ class AutomaticWorkflowTests(unittest.TestCase):
         self.policy["contract_digest"] = "0" * 64
         with self.assertRaises(ValidationError):
             run_workflow(self.store.state_dir, self.contract, self.policy, self.root / "session", execute=True)
+
+    def test_rejected_revision_does_not_resume_or_dispatch(self):
+        self.contract["request"] += " reject-initial"
+        pending = self.run_auto()
+        self.assertEqual(pending["status"], "needs_approval", pending)
+        gate_id = pending["revision_approval"]["gate_id"]
+        self.store.resolve_gate(gate_id, "reject")
+        (failed,) = self.store.list_dispatches()
+        with self.assertRaisesRegex(BlockedError, "approval must be applied"):
+            self.store.create_dispatch(failed["task_id"])
+        rejected = self.run_auto()
+        self.assertEqual(rejected["status"], "revision_rejected", rejected)
+        self.assertEqual(rejected["command_calls"], pending["command_calls"])
+        self.assertEqual(self.run_auto(), rejected)
+        self.assertEqual(len(self.store.list_dispatches()), 1)
+
+    def test_revision_intent_survives_interruption_before_gate_publication(self):
+        self.contract["request"] += " reject-initial"
+        with patch("mao.orchestration.automation.stage_revision_approval", side_effect=RuntimeError("Interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "Interrupted"):
+                self.run_auto()
+        self.assertEqual(self.store.list_gates(), [])
+        pending = self.run_auto()
+        self.assertEqual(pending["status"], "needs_approval", pending)
+        self.assertEqual(pending["command_calls"], {"planner": 1, "verifier": 1})
+        self.assertEqual(len(self.store.list_gates()), 1)
+        self.assertEqual(self.run_auto(), pending)
+
+    def test_approval_is_not_reused_after_state_changes(self):
+        self.contract["request"] += " reject-initial"
+        pending = self.run_auto()
+        self.assertEqual(pending["status"], "needs_approval", pending)
+        self.store.resolve_gate(pending["revision_approval"]["gate_id"], "approve")
+        (failed,) = self.store.list_dispatches()
+        spec = self.store.get_task_spec(failed["task_id"])
+        self.store.set_task_spec(failed["task_id"], spec["spec"], version=spec["version"] + 1)
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertIn("Live state changed", result["error"]["message"])
+        self.assertEqual(result["command_calls"], pending["command_calls"])
+        self.assertEqual(len(self.store.list_dispatches()), 1)
 
     def link_requirements(self):
         second = {"id": "evidence", "description": "Record how the digest was checked."}
@@ -195,7 +250,15 @@ class AutomaticWorkflowTests(unittest.TestCase):
         self.policy["verifier"]["command"].append("fail-run")
         result = self.run_auto()
         self.assertEqual(result["status"], "run_verification_failed", result)
-        self.assertEqual(self.store.get_run(result["run_id"])["status"], "active")
+        self.assertEqual((result["run_status"], result["final_acceptance"]), ("active", "fail"))
+        self.store.complete_run(result["run_id"])
+        from mao.orchestration.live import advance_workflow
+
+        observed = advance_workflow(self.store, result["run_id"])
+        self.assertEqual((observed["run_status"], observed["final_acceptance"]), ("completed", "fail"))
+        self.assertEqual(observed["advice"]["actions"], [])
+        closed = self.run_auto()
+        self.assertEqual((closed["status"], closed["final_acceptance"]), ("closed", "fail"))
 
     def test_stale_verifier_is_not_a_worker_quality_failure(self):
         self.policy["verifier"]["command"].append("stale")
@@ -332,6 +395,9 @@ class AutomaticWorkflowTests(unittest.TestCase):
             reconcile_workflow(*args, **kwargs)
             raise RuntimeError("Injected interruption after reconcile commit")
 
+        pending = self.run_auto()
+        self.assertEqual(pending["status"], "needs_approval", pending)
+        self.store.resolve_gate(pending["revision_approval"]["gate_id"], "approve")
         with patch("mao.orchestration.automation.reconcile_workflow", crash_after_commit), self.assertRaises(RuntimeError):
             self.run_auto()
         resumed = self.run_auto()
@@ -409,6 +475,9 @@ class AutomaticWorkflowTests(unittest.TestCase):
     def test_quality_failure_can_change_the_collaboration_template(self):
         self.contract["request"] += " reject-initial"
         self.policy["planner"]["command"].append("escalate")
+        pending = self.run_auto()
+        self.assertEqual(pending["status"], "needs_approval", pending)
+        self.store.resolve_gate(pending["revision_approval"]["gate_id"], "approve")
         result = self.run_auto()
         self.assertEqual(result["status"], "completed", result)
         managed = self.store.get_run(result["run_id"])["metadata"]["workflow_live_v1"]

@@ -156,6 +156,13 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_failed_trials_are_kept_in_denominators_and_adaptive_can_repair(self):
         self.contract["request"] += " reject-initial"
+        pending = self.run_suite()
+        self.assertEqual(pending["status"], "waiting", pending)
+        self.assertFalse((Path(pending["session"]).parent / "measurement.json").exists())
+        self.assertEqual(self.run_suite(), pending)
+        from mao.db import MaoStore
+
+        MaoStore(Path(pending["state_dir"])).resolve_gate(pending["revision_approval"]["gate_id"], "approve")
         report = self.run_suite()
         direct = report["by_arm"]["direct"]
         adaptive = report["by_arm"]["adaptive"]
@@ -247,6 +254,20 @@ class BenchmarkMetricTests(unittest.TestCase):
         self.assertEqual(summary["median_elapsed_seconds"], 4.0)
         self.assertIsNone(summary["worker_usage"])
         self.assertIsNone(summary["billed_cost"])
+
+    def test_closed_unverified_runs_are_not_counted_as_accepted(self):
+        row = {"arm": "direct", "controller_status": "completed", "run_status": "completed",
+               "revisions": 1, "rejected_attempts": 0, "worker_attempts": 2,
+               "command_calls": {"planner": 0, "verifier": 0}, "audit_calls": 1,
+               "attention_events": 0, "model_usage": [], "elapsed_seconds": None}
+        rows = [{**row, "final_acceptance": "unverified", "audit": {"verdict": "pass"}},
+                {**row, "final_acceptance": "fail", "audit": {"verdict": "fail"}},
+                {**row, "final_acceptance": "pass", "audit": {"verdict": "pass"}}]
+        summary = summarize(rows, [{"id": "direct"}])["direct"]
+        self.assertEqual(summary["controller_completed"], 3)
+        self.assertEqual(summary["controller_accepted"], 1)
+        self.assertEqual(summary["independently_confirmed"], 1)
+        self.assertEqual(summary["false_acceptances"], 0)
 
 
 if __name__ == "__main__":

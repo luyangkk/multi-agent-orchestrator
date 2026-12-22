@@ -9,7 +9,7 @@ import time
 
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
-from mao.errors import ConflictError
+from mao.errors import ConflictError, NotFoundError
 from mao.models import ADAPTER_NAMES, open_regular_nofollow, read_bounded_utf8_fd, utc_now_iso
 from mao.orchestration.context import validate_context
 from mao.orchestration.planning import ancestors, revise_plan, validate_plan
@@ -219,17 +219,52 @@ def observe_workflow(store: MaoStore, run_id: str) -> dict:
         })
         result = {"run_id": run_id, "run_status": run["status"], "plan": plan, "snapshot": snapshot,
                   "assignments": assigned, "details": details, "attention": attention, "from_state_db": True}
-        return {**result, "state_digest": digest(result)}
+        state_digest = digest(result)
+        final_acceptance = "unverified"
+        if run["status"] == "completed":
+            try:
+                receipt = store.get_mutation_receipt("auto-complete-" + run_id)
+            except NotFoundError:
+                receipt = {}
+            if (receipt.get("method") == "workflow.complete"
+                    and (receipt.get("response") or {}).get("state_digest") == state_digest):
+                final_acceptance = "pass"
+        if final_acceptance != "pass":
+            active_digest = digest({**result, "run_status": "active"})
+            try:
+                receipt = store.get_mutation_receipt(final_failure_id(run_id, active_digest))
+            except NotFoundError:
+                receipt = {}
+            if (receipt.get("method") == "workflow.final_failure"
+                    and (receipt.get("response") or {}).get("subject_digest") == active_digest):
+                final_acceptance = "fail"
+        result.update(state_digest=state_digest, final_acceptance=final_acceptance)
+        if "revision_approval" in managed:
+            gate = store.get_gate(managed["revision_approval"]["gate_id"])
+            result["revision_gate"] = {key: gate[key] for key in ("gate_id", "status", "resolution")}
+        return result
+
+
+def final_failure_id(run_id: str, subject_digest: str) -> str:
+    return "auto-final-failure-" + digest({"run_id": run_id, "state_digest": subject_digest})
 
 
 def advance_workflow(store: MaoStore, run_id: str) -> dict:
     observation = observe_workflow(store, run_id)
     advice = next_actions(observation["plan"], observation["snapshot"])
     gates = [item for item in observation["attention"] if item["action"] == "resolve_gate"]
-    if observation["run_status"] != "active":
+    if observation["run_status"] == "completed":
+        advice.update(status="closed", actions=[])
+    elif observation["run_status"] != "active":
         advice.update(status="paused", actions=[{"action": "pause", "reason": "Run is not active"}])
     elif gates:
         advice.update(status="needs_approval", actions=gates)
+    elif "revision_gate" in observation:
+        gate = observation["revision_gate"]
+        if gate["resolution"] == "approve":
+            advice.update(status="revision_approved", actions=[{"action": "resume_same_session", **gate}])
+        else:
+            advice.update(status="revision_rejected", actions=[])
     else:
         waiting = [item for item in observation["attention"] if item["action"] in ("verify_outcome", "release_workspace")]
         advice["actions"] = waiting + advice["actions"]
@@ -238,8 +273,40 @@ def advance_workflow(store: MaoStore, run_id: str) -> dict:
     return {**observation, "advice": advice, "dispatches_started": 0}
 
 
+def stage_revision_approval(store: MaoStore, run_id: str, proposal: dict) -> dict:
+    _coordinator_only("Workflow revision approval requires the coordinator")
+    key = digest({"run_id": run_id, "proposal": proposal})
+    gate_id = "direction-" + key
+
+    def apply():
+        observed = observe_workflow(store, run_id)
+        require(observed["run_status"] == "active" and observed["state_digest"] == proposal["expected_state_digest"],
+                "Live state changed before opening the revision gate")
+        run = store.get_run(run_id)
+        metadata = run["metadata"]
+        managed = metadata[METADATA_KEY]
+        require("revision_approval" not in managed, "Another workflow revision already requires approval")
+        node = proposal["anchor"]
+        detail = observed["details"][node]
+        require(observed["snapshot"]["nodes"][node]["status"] == "failed", "Revision gate requires a settled failure")
+        require(not any(item["action"] == "resolve_gate" for item in observed["attention"]),
+                "Resolve existing gates before proposing a workflow revision")
+        gate = store.create_gate(detail["task_id"], "Approve this workflow revision only: " + key,
+                                 options=["approve", "reject"], category="direction", gate_id=gate_id)
+        managed["revision_approval"] = {"digest": key, "gate_id": gate_id, "task_id": detail["task_id"],
+                                        "proposal": proposal}
+        with store._connect(write=True) as conn:
+            conn.execute("UPDATE runs SET metadata_json = ? WHERE run_id = ?",
+                         (json.dumps(metadata, sort_keys=True), run_id))
+        return {"approval_digest": key, "gate_id": gate["gate_id"]}
+
+    result, _ = store.execute_idempotent("auto-direction-" + key, "workflow.stage_revision", proposal, apply)
+    return result
+
+
 def reconcile_workflow(
     store: MaoStore, run_id: str, bundle: dict, assignments: dict, request_id: str, expected_state_digest: str,
+    *, approval_digest: str | None = None,
 ) -> dict:
     _coordinator_only("Workflow reconciliation requires the coordinator")
     proposed = validate_plan(bundle["plan"])
@@ -248,6 +315,8 @@ def reconcile_workflow(
     text(expected_state_digest, "expected_state_digest", 64)
     payload = {"run_id": run_id, "bundle_digest": bundle["bundle_digest"],
                "assignments": assigned, "expected_state_digest": expected_state_digest}
+    if approval_digest is not None:
+        payload["approval_digest"] = approval_digest
 
     def apply():
         observed = observe_workflow(store, run_id)
@@ -262,6 +331,20 @@ def reconcile_workflow(
         require(expected == proposed, "Proposed revision does not match the actual database state")
         run = store.get_run(run_id)
         managed = clone(run["metadata"][METADATA_KEY])
+        approval = managed.get("revision_approval")
+        if approval is not None:
+            staged = approval["proposal"]
+            gate = store.get_gate(approval["gate_id"])
+            require(approval_digest == approval["digest"] and gate["run_id"] == run_id
+                    and gate["task_id"] == approval["task_id"] and gate["status"] == "resolved"
+                    and gate["resolution"] == "approve" and staged["expected_state_digest"] == expected_state_digest
+                    and staged["plan_digest"] == proposed["plan_digest"]
+                    and staged["bundle_digest"] == bundle["bundle_digest"]
+                    and staged["assignments_digest"] == digest({"nodes": assigned}),
+                    "Workflow revision requires approval of this exact proposal")
+            del managed["revision_approval"]
+        else:
+            require(approval_digest is None, "Workflow revision approval no longer applies")
         task_ids = {}
         for node in proposed["nodes"]:
             name = node["id"]
@@ -315,9 +398,12 @@ def watch_workflow(store: MaoStore, run_id: str, *, max_polls: int, interval_sec
     events, previous = [], None
     for poll in range(max_polls):
         event = advance_workflow(store, run_id)
-        if event["state_digest"] != previous:
-            events.append({key: event[key] for key in ("state_digest", "snapshot", "advice", "run_status", "attention")})
-            previous = event["state_digest"]
+        current = (event["state_digest"], event["final_acceptance"])
+        if current != previous:
+            events.append({key: event[key] for key in (
+                "state_digest", "snapshot", "advice", "run_status", "final_acceptance", "attention",
+            )})
+            previous = current
         if event["advice"]["status"] != "waiting":
             return {"events": events, "stopped": "attention_required", "dispatches_started": 0}
         if poll + 1 < max_polls:
