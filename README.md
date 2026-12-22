@@ -126,6 +126,7 @@ See [Workflows (`docs/workflows.md`)](docs/workflows.md#outcome-v2-workflows) fo
 - **First-class adapters & least-privilege defaults**: Built-in `claude`, `agy`, `codex`, and caller-owned `generic` adapters; per-adapter safe defaults (`claude` runs with interactive/shell tools disallowed, `agy` and `codex` run sandboxed), `--prompt-prefix` for slash commands, and explicit opt-in for permission bypasses (`generic` uses caller OS permissions).
 - **Independent verification & acceptance contracts**: Strict boundary between claim, observation, review, and settlement; no worker self-signing; hash-sealed immutable contracts with three-state verdicts and post-check drift detection.
 - **DAG orchestration, decision gates & recovery**: Cycle-rejected task DAGs, explicit approval gates for high-impact actions, retry chains with 3-strike circuit breaking, detached crash/stall recovery, passive progress notes, and `--request-id` idempotency.
+- **Adaptive workflow suggestions (`workflow-v1`, source checkout)**: Contract-preserving model intake, five bounded collaboration patterns, validated model-proposed DAGs, role-local context manifests, and budgeted local replanning. Generates task bundles without launching models, changing state, or bypassing independent acceptance. See [Adaptive Workflows](docs/adaptive-workflows.md).
 - **Multi-file & Git worktree delivery**: Per-task isolated directories plus opt-in local Git worktree single-writer claims, safe cleanup, and `outcome-v2` merge-check previews.
 - **Controlled effects with independent readback**: External side effects follow `intent → gate → execute → readback → reconcile`; partial, unknown, or in-flight effects block settlement.
 - **Evidence-based routing & zero-dependency SSH runtime**: Pure Python 3.9+ standard library and SQLite with no daemon; non-interactive SSH placement; declarative capability/quota/node registry and deterministic `plan` selector (no hardcoded vendor rankings); global `--json`.
@@ -136,7 +137,11 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 
 | Command | Purpose |
 | :--- | :--- |
-| `mao --version --json` | Report version and capabilities (`one-v1`, `one-v2`) without opening state DB |
+| `mao --version --json` | Report version and capabilities (`one-v1`, `one-v2`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`) without opening state DB |
+| `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows and context packages without launching workers |
+| `mao workflow register\|observe\|advance\|reconcile\|watch` | Opt-in atomic registration/replanning, database-derived status, and bounded monitoring; no automatic launch |
+| `mao workflow run --execute` | Explicit contract-bound automatic planning, routed workers, independent checks and bounded repairs; see [authorized automatic workflows](docs/autonomous-workflows.md) |
+| `mao workflow benchmark --execute` | Run an explicitly approved comparison matrix with equal configured limits and an independent auditor; see [workflow benchmark](docs/workflow-benchmark.md) |
 | `mao preflight --json` | Check local CLI paths, versions, login hints, and headless modes |
 | `mao dispatch one --demo --state-dir .mao-one-demo --json` | Run the zero-API offline demo with a local `generic` worker |
 | `mao dispatch one --agent <adapter> --text ... --wait --json` | Run one local task (`one-v1` default; add `--protocol outcome-v2` for v2) |
@@ -146,13 +151,17 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 | `mao gate create` / `mao gate resolve` | Pause a task on a decision gate and unblock it after explicit approval |
 | `mao check --run <run_id> --wait --json` | Refresh worker liveness/stalls and read unacked inbox events |
 
-See [`docs/cli-reference.md`](docs/cli-reference.md) for all 23 top-level commands (including `outcome`, `workspace`, `effect`, `worktree`, `contract`, `registry`, `plan`, `evidence`, `shadow`, `probe`, `request`, and `db`).
+See [`docs/cli-reference.md`](docs/cli-reference.md) for all 24 top-level commands (including `workflow`, `outcome`, `workspace`, `effect`, `worktree`, `contract`, `registry`, `plan`, `evidence`, `shadow`, `probe`, `request`, and `db`).
 
 ## Documentation
 
 - **Workflows & CLI**
   - [Workflows (`docs/workflows.md`)](docs/workflows.md) — `outcome-v2` 6-step settlement, `coding` worktrees, Codex `read-only` exception, effects, and the 9-step advanced `one-v1` DAG/SSH/recovery workflow.
-  - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 23 top-level commands, global options, idempotency, and environment fallbacks.
+  - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 24 top-level commands, global options, idempotency, and environment fallbacks.
+  - [Adaptive Workflows (`docs/adaptive-workflows.md`)](docs/adaptive-workflows.md) — Model-proposed plans, bounded replanning, context packages, and existing-DAG integration.
+  - [Live Workflows (`docs/live-workflows.md`)](docs/live-workflows.md) — Database-derived snapshots, transactional revisions, and bounded foreground monitoring.
+  - [Workflow Validation (`docs/workflow-validation.md`)](docs/workflow-validation.md) — Reproducible checks, fixed defects, and verification limitations.
+  - [Cookbook Review (`docs/cookbook-review.md`)](docs/cookbook-review.md) — Applied orchestration/evaluation patterns and remaining improvement opportunities.
 - **Architecture & Routing**
   - [Architecture (`docs/architecture.md`)](docs/architecture.md) — Protocol lifecycles (including [outcome-v2 settlement](docs/architecture.md#310-outcome-v2-settlement)), SQLite schema v15, provider registry, and adapter safety boundaries.
   - [General Routing (`docs/general-routing.md`)](docs/general-routing.md) — Capability/quota/node model, failure ledger, quota pools, acceptance contracts, and selector design; see example [scarce-senior profile](profiles/scarce-senior.json) and [site config](profiles/site-config.example.json).

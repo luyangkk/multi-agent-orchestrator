@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from mao import registry
+from mao.db import MaoStore
+from mao.errors import BlockedError, ConflictError, ValidationError
+from mao.orchestration.automation import Coordinator, run_workflow
+from mao.orchestration.automation_io import Journal, execute_json, read_json, session_lock
+from mao.orchestration.schema import digest, example_contract
+from mao.orchestration.templates import ROLES
+from mao.worker import WorkerManager
+from tests.test_selector import BUILD, REVIEW, JUDGE, add, empty
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "autonomous_workflow.py"
+
+
+class AutomaticWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="mao-auto-workflow-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.store = MaoStore(self.root / "state")
+        self.addCleanup(self.stop_workers)
+        binary = self.root / "codex"
+        binary.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(FIXTURE)!r}, run_name='__main__')\n")
+        binary.chmod(0o700)
+        self.environment = patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        data = empty()
+        add(data, "worker-a", BUILD)
+        add(data, "worker-b", BUILD)
+        add(data, "reviewer", REVIEW)
+        add(data, "judge", JUDGE)
+        for profile in data["site"]["capability_profiles"]:
+            profile["harness"] = "codex"
+        for node in data["site"]["runtime_nodes"]:
+            node["harness"] = "codex"
+        for pool in data["site"]["quota_pools"].values():
+            pool.update(max_lanes=2, per_wave_cap=64)
+        data["site"]["quota_pools"]["control"] = {"max_lanes": 1, "per_wave_cap": 64, "scarcity": "low"}
+        registry.import_site(self.store, data["site"])
+        self.contract = example_contract()
+        self.contract["scope"]["read_paths"] = [str(self.root)]
+        self.contract["acceptance"] = [{"id": "digest", "description": "The summary must be the SHA-256 of TASK.md."}]
+        self.policy = {
+            "schema_version": 1, "contract_digest": digest(self.contract),
+            "planner": {"command": [sys.executable, str(FIXTURE), "planner"], "pool_id": "control",
+                        "max_calls": 4, "timeout_sec": 10},
+            "verifier": {"command": [sys.executable, str(FIXTURE), "verifier"], "pool_id": "control",
+                         "max_calls": 32, "timeout_sec": 10, "principal_id": "independent-checker"},
+            "routing": {"units": [item["id"] for item in data["site"]["agents"]],
+                        "inputs": {"measurements": data["measurements"], "evidence": data["evidence"]},
+                        "roles": {role: {"dims": {REVIEW if role == "reviewer" else
+                                                  JUDGE if role == "adjudicator" else BUILD: 0.55}}
+                                  for role in ROLES}},
+            "launch": {"max_parallel": 2, "max_steps": 120, "poll_interval": 0,
+                       "timeout_sec": 15, "stall_timeout_sec": 10},
+        }
+
+    def stop_workers(self):
+        manager = WorkerManager(self.store)
+        for worker in self.store.list_workers():
+            if worker["status"] in ("starting", "running", "stalled") or worker["termination_pending"]:
+                manager.stop_worker(worker["worker_id"], reason="Automatic workflow validation cleanup")
+
+    def run_auto(self):
+        self.policy["contract_digest"] = digest(self.contract)
+        return run_workflow(self.store.state_dir, self.contract, self.policy, self.root / "session", execute=True)
+
+    def test_direct_end_to_end_without_planner_overhead(self):
+        result = self.run_auto()
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["command_calls"], {"planner": 0, "verifier": 3})
+        self.assertEqual(len(self.store.list_dispatches()), 2)
+        before = copy.deepcopy(self.store.list_dispatches())
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(self.store.list_dispatches(), before)
+        self.assertEqual(resumed["command_calls"], result["command_calls"])
+
+    def test_all_collaborative_templates_complete(self):
+        cases = {
+            "parallel": {"parallelizable": True},
+            "deliberation": {"task_type": "design"},
+            "investigation": {"task_type": "diagnosis"},
+            "improvement": {"verifiability": "review"},
+        }
+        for template, changes in cases.items():
+            with self.subTest(template=template):
+                contract = copy.deepcopy(self.contract)
+                contract["signals"].update(changes)
+                policy = copy.deepcopy(self.policy)
+                if template == "improvement":
+                    policy["planner"]["command"].append("improvement")
+                policy["contract_digest"] = digest(contract)
+                result = run_workflow(self.store.state_dir, contract, policy, self.root / template, execute=True)
+                self.assertEqual(result["status"], "completed", result)
+                managed = self.store.get_run(result["run_id"])["metadata"]["workflow_live_v1"]
+                self.assertEqual(managed["plan"]["template"], template)
+                self.assertEqual(result["command_calls"]["planner"], 1)
+
+    def test_independent_rejection_replans_without_waiving_acceptance(self):
+        self.contract["request"] += " reject-initial"
+        result = self.run_auto()
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["command_calls"]["planner"], 1)
+        managed = self.store.get_run(result["run_id"])["metadata"]["workflow_live_v1"]
+        self.assertEqual(managed["plan"]["revision"], 2)
+        self.assertEqual(managed["plan"]["contract"], self.contract)
+        self.assertEqual(len(managed["plan"]["retired"]), 1)
+        self.assertEqual(len(self.store.list_dispatches()), 3)
+        self.assertIn("rejected", [event["kind"] for event in result["events"]])
+        self.assertIn("replanned", [event["kind"] for event in result["events"]])
+
+    def test_explicit_grant_and_contract_identity_required(self):
+        with self.assertRaises(ValidationError):
+            run_workflow(self.store.state_dir, self.contract, self.policy, self.root / "session", execute=False)
+        self.assertEqual(self.store.list_dispatches(), [])
+        self.policy["contract_digest"] = "0" * 64
+        with self.assertRaises(ValidationError):
+            run_workflow(self.store.state_dir, self.contract, self.policy, self.root / "session", execute=True)
+
+    def test_linked_contract_does_not_dispatch_without_check_binding(self):
+        self.contract["requirements"] = [{"id": "R1", "description": "Recompute the brief digest."}]
+        self.contract["acceptance"][0]["requirement_ids"] = ["R1"]
+        with self.assertRaisesRegex(ValidationError, "advisory until check binding"):
+            self.run_auto()
+        self.assertEqual(self.store.list_dispatches(), [])
+        self.assertFalse((self.root / "session").exists())
+
+    def test_blocking_questions_do_not_spend(self):
+        self.contract["questions"] = [{"id": "scope", "question": "Which repository?", "blocking": True}]
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_clarification")
+        self.assertEqual(self.store.list_dispatches(), [])
+
+    def test_run_check_can_reject_after_all_nodes_pass(self):
+        self.policy["verifier"]["command"].append("fail-run")
+        result = self.run_auto()
+        self.assertEqual(result["status"], "run_verification_failed", result)
+        self.assertEqual(self.store.get_run(result["run_id"])["status"], "active")
+
+    def test_stale_verifier_is_not_a_worker_quality_failure(self):
+        self.policy["verifier"]["command"].append("stale")
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertEqual(result["command_calls"]["planner"], 0)
+        self.assertFalse(any(event["kind"] == "rejected" for event in result["events"]))
+        self.assertEqual(self.store.get_task(self.store.list_dispatches()[0]["task_id"])["status"], "running")
+
+    def test_model_proposal_cannot_bypass_validation(self):
+        self.contract["signals"]["task_type"] = "design"
+        self.policy["planner"]["command"].append("malformed")
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertEqual(self.store.list_dispatches(), [])
+
+    def test_missing_routing_evidence_does_not_fall_back_to_unqualified_agent(self):
+        self.policy["routing"]["inputs"]["evidence"] = {}
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertEqual(self.store.list_dispatches(), [])
+
+    def test_budget_exhaustion_preserves_failed_attempt(self):
+        self.contract["request"] += " reject-initial"
+        self.contract["budget"]["max_replans"] = 0
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertEqual(len(self.store.list_dispatches()), 1)
+        self.assertEqual(result["command_calls"]["planner"], 0)
+
+    def test_artifact_drift_is_detected_on_resume(self):
+        result = self.run_auto()
+        self.assertEqual(result["status"], "completed", result)
+        task = self.store.list_tasks(result["run_id"])[0]
+        Path(task["result_file"]).write_text('{"changed": true}')
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "needs_attention", resumed)
+        self.assertIn("drift", resumed["error"]["message"])
+
+    def test_final_verification_rejects_task_spec_drift_before_commit(self):
+        original = Journal.save
+
+        def change_after_verification(journal):
+            original(journal)
+            if journal.data.get("completion"):
+                task = self.store.list_tasks(journal.data["run_id"])[0]
+                current = self.store.get_task_spec(task["task_id"])
+                self.store.set_task_spec(task["task_id"], current["spec"], version=current["version"] + 1)
+
+        with patch.object(Journal, "save", change_after_verification):
+            result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertIn("Run changed during final verification", result["error"]["message"])
+        self.assertEqual(self.store.get_run(result["run_id"])["status"], "active")
+
+        self.store.complete_run(result["run_id"])
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "needs_attention", resumed)
+        self.assertIn("final independent verification", resumed["error"]["message"])
+
+    def test_completed_transaction_can_resume_before_journal_event(self):
+        original = Journal.event
+
+        def crash_before_event(journal, kind, **values):
+            if kind == "completed":
+                raise RuntimeError("Interrupted after completion committed")
+            return original(journal, kind, **values)
+
+        with patch.object(Journal, "event", crash_before_event), self.assertRaisesRegex(RuntimeError, "completion"):
+            self.run_auto()
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(resumed["command_calls"], {"planner": 0, "verifier": 3})
+        self.assertEqual(len(self.store.list_dispatches()), 2)
+
+        task = self.store.list_tasks(resumed["run_id"])[0]
+        current = self.store.get_task_spec(task["task_id"])
+        self.store.set_task_spec(task["task_id"], current["spec"], version=current["version"] + 1)
+        self.assertEqual(self.run_auto()["status"], "needs_attention")
+
+    def test_changed_policy_cannot_resume_spending(self):
+        result = self.run_auto()
+        self.assertEqual(result["status"], "completed", result)
+        self.policy["launch"]["max_parallel"] = 1
+        with self.assertRaises(ValidationError):
+            self.run_auto()
+
+    def test_exclusive_session_lock(self):
+        directory = self.root / "session"
+        with session_lock(directory), self.assertRaises(ConflictError):
+            with session_lock(directory):
+                self.fail("Second controller obtained the lock")
+
+    def test_interrupted_command_is_not_replayed(self):
+        directory = self.root / "journal"
+        directory.mkdir()
+        journal = Journal(directory, {"wave_id": "wave"})
+        request = {"request": "bounded"}
+        key = "planner-" + digest(request)
+        journal.data["commands"][key] = {"purpose": "planner", "status": "started"}
+        journal.save()
+        with self.assertRaises(BlockedError):
+            journal.command(self.store, "planner", self.policy["planner"], request)
+
+    def test_json_gateway_rejects_timeout_and_duplicate_keys(self):
+        with self.assertRaises(BlockedError):
+            execute_json([sys.executable, "-c", "import time; time.sleep(3)"], {}, self.root, 1)
+        with self.assertRaises(ValidationError):
+            execute_json([sys.executable, "-c", """print('{"key":1,"key":2}')"""], {}, self.root, 2)
+
+    def test_verifier_receipt_survives_crash_before_settlement(self):
+        original = MaoStore.review_outcome
+        interrupted = []
+
+        def crash_once(store, *args, **kwargs):
+            if not interrupted:
+                interrupted.append(True)
+                raise RuntimeError("Injected interruption before settlement")
+            return original(store, *args, **kwargs)
+
+        with patch.object(MaoStore, "review_outcome", crash_once), self.assertRaises(RuntimeError):
+            self.run_auto()
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(resumed["command_calls"], {"planner": 0, "verifier": 3})
+        self.assertEqual(len(self.store.list_dispatches()), 2)
+
+    def test_reconcile_commit_survives_crash_before_route_publication(self):
+        from mao.orchestration.live import reconcile_workflow
+
+        self.contract["request"] += " reject-initial"
+
+        def crash_after_commit(*args, **kwargs):
+            reconcile_workflow(*args, **kwargs)
+            raise RuntimeError("Injected interruption after reconcile commit")
+
+        with patch("mao.orchestration.automation.reconcile_workflow", crash_after_commit), self.assertRaises(RuntimeError):
+            self.run_auto()
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(resumed["command_calls"]["planner"], 1)
+        self.assertEqual(len(self.store.list_dispatches()), 3)
+
+    def test_launch_journal_written_before_registration_commit_can_replay(self):
+        original = Journal.save
+
+        def crash_after_intent(journal):
+            original(journal)
+            if journal.data["workers"]:
+                raise RuntimeError("Interrupted before worker registration committed")
+
+        with patch.object(Journal, "save", crash_after_intent), self.assertRaisesRegex(RuntimeError, "registration"):
+            self.run_auto()
+        journal = read_json(self.root / "session" / "session.json")
+        dispatch_id, claim = next(iter(journal["workers"].items()))
+        self.assertEqual(self.store.list_dispatches(), [])
+        self.assertEqual(self.store.get_pool(claim["pool_id"])["active_units"], 0)
+        with self.store._connect() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM pool_reservations WHERE plan_id = ?",
+                                           (claim["reservation"],)).fetchone())
+
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(len(self.store.list_dispatches()), 2)
+        self.assertEqual(self.store.get_dispatch(dispatch_id)["attempt"], 1)
+        with self.store._connect() as conn:
+            rows = conn.execute("SELECT released_at FROM pool_reservations WHERE plan_id = ?",
+                                (claim["reservation"],)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIsNotNone(rows[0]["released_at"])
+        self.assertEqual(self.store.get_pool(claim["pool_id"])["active_units"], 0)
+
+    def test_rejected_reservation_rolls_back_worker_registration(self):
+        with patch.object(MaoStore, "reserve_pool", side_effect=BlockedError("quota changed during launch")):
+            result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertIn("quota changed", result["error"]["message"])
+        self.assertEqual(self.store.list_dispatches(), [])
+        self.assertEqual(read_json(Path(result["session"]))["workers"], {})
+
+    def test_poll_limit_does_not_duplicate_active_workers(self):
+        self.policy["launch"]["max_steps"] = 1
+        first = self.run_auto()
+        self.assertEqual(first["status"], "poll_limit", first)
+        self.assertEqual(len(self.store.list_dispatches()), 1)
+        before = list(self.store.list_dispatches())
+        second = self.run_auto()
+        self.assertEqual(len(self.store.list_dispatches()), len(before))
+        self.assertNotEqual(second["status"], "completed", second)
+
+    def test_completed_run_requires_own_final_verification_record(self):
+        result = self.run_auto()
+        self.assertEqual(result["status"], "completed", result)
+        path = Path(result["session"])
+        journal = read_json(path)
+        del journal["completion"]
+        path.write_text(json.dumps(journal))
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "needs_attention", resumed)
+        self.assertIn("final independent verification", resumed["error"]["message"])
+
+    def test_worker_cannot_replace_the_contract_before_checking(self):
+        self.contract["request"] += " tamper-brief"
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertEqual(result["command_calls"], {"planner": 0, "verifier": 0})
+        self.assertEqual(len(self.store.list_dispatches()), 1)
+        rejected = [event for event in result["events"] if event["kind"] == "rejected"]
+        self.assertEqual(rejected[0]["failure_class"], "CONTRACT_VIOLATION")
+
+    def test_quality_failure_can_change_the_collaboration_template(self):
+        self.contract["request"] += " reject-initial"
+        self.policy["planner"]["command"].append("escalate")
+        result = self.run_auto()
+        self.assertEqual(result["status"], "completed", result)
+        managed = self.store.get_run(result["run_id"])["metadata"]["workflow_live_v1"]
+        self.assertEqual(managed["plan"]["template"], "improvement")
+        self.assertEqual(managed["plan"]["revision"], 2)
+        self.assertEqual(len(managed["plan"]["retired"]), 1)
+        self.assertEqual(len(self.store.list_dispatches()), 5)
+        self.assertEqual(result["command_calls"]["planner"], 1)
+
+    def test_same_contract_can_run_in_a_new_independent_session(self):
+        first = self.run_auto()
+        self.assertEqual(first["status"], "completed", first)
+        second = run_workflow(self.store.state_dir, self.contract, self.policy,
+                              self.root / "another-session", execute=True)
+        self.assertEqual(second["status"], "completed", second)
+        self.assertNotEqual(first["run_id"], second["run_id"])
+        self.assertEqual(len(self.store.list_dispatches()), 4)
+
+    def test_native_planner_usage_is_journaled_without_credentials_or_repeat_spend(self):
+        self.contract["signals"]["verifiability"] = "review"
+        del self.policy["planner"]["command"]
+        self.policy["planner"]["gateway"] = {
+            "provider": "openai", "model": "explicit-model", "api_key_env": "MAO_FAKE_KEY",
+            "max_output_tokens": 2000,
+        }
+        native_calls = []
+
+        def transport(command, request, directory, timeout):
+            if command[-1].endswith("model_gateway.py"):
+                native_calls.append(request)
+                return {"response": request["request"]["output_example"],
+                        "usage": {"provider": "openai", "reported": True, "input_tokens": 100, "output_tokens": 50}}
+            return execute_json(command, request, directory, timeout)
+
+        with patch.dict(os.environ, MAO_FAKE_KEY="not-to-be-journaled"):
+            with patch("mao.orchestration.automation_io.execute_json", side_effect=transport):
+                result = self.run_auto()
+                self.assertEqual(result["status"], "completed", result)
+                resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(len(native_calls), 1)
+        self.assertEqual(result["model_usage"][0]["input_tokens"], 100)
+        self.assertNotIn("not-to-be-journaled", Path(result["session"]).read_text())
+        self.assertEqual(result["command_calls"]["planner"], 1)
+
+    def test_native_truncation_keeps_usage_and_never_retries_automatically(self):
+        self.contract["signals"]["verifiability"] = "review"
+        del self.policy["planner"]["command"]
+        self.policy["planner"]["gateway"] = {
+            "provider": "anthropic", "model": "explicit-model", "api_key_env": "MAO_FAKE_KEY",
+            "api_version": "2023-06-01", "max_output_tokens": 2000,
+        }
+        with patch("mao.orchestration.automation_io.execute_json", return_value={
+            "error": {"code": "validation_error", "message": "Native response did not finish"},
+            "usage": {"reported": True, "input_tokens": 100, "output_tokens": 2000},
+        }) as transport:
+            first = self.run_auto()
+            second = self.run_auto()
+        self.assertEqual(first["status"], "needs_attention", first)
+        self.assertEqual(second["status"], "needs_attention", second)
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(first["model_usage"][0]["output_tokens"], 2000)
+        self.assertEqual(self.store.list_dispatches(), [])
+
+    def test_native_timeout_records_unknown_usage_not_zero(self):
+        self.contract["signals"]["verifiability"] = "review"
+        del self.policy["planner"]["command"]
+        self.policy["planner"]["gateway"] = {
+            "provider": "openai", "model": "explicit-model", "api_key_env": "MAO_FAKE_KEY",
+            "max_output_tokens": 2000,
+        }
+        with patch("mao.orchestration.automation_io.execute_json", side_effect=BlockedError("timeout")):
+            result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertFalse(result["model_usage"][0]["reported"])
+        self.assertEqual(result["model_usage"][0]["provider"], "openai")
+        self.assertNotIn("input_tokens", result["model_usage"][0])
+        self.assertEqual(self.store.list_dispatches(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

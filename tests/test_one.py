@@ -74,7 +74,8 @@ class DispatchOneTests(unittest.TestCase):
         return {**dispatch, "state_dir": str(store.state_dir), "result_file": str(result)}
 
     def test_version_and_capability_do_not_open_state(self) -> None:
-        expected = {"name": "mao", "version": "0.2.1", "capabilities": ["one-v1", "one-v2"]}
+        expected = {"name": "mao", "version": "0.2.1",
+                    "capabilities": ["one-v1", "one-v2", "workflow-v1", "workflow-live-v1", "workflow-auto-v1"]}
         for options in (("--version", "--json"), ("--json", "--version")):
             with self.subTest(options=options):
                 self.assertEqual(self._json(self._run(*options)), expected)
