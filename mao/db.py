@@ -5395,9 +5395,21 @@ class MaoStore:
                     details={"unmet_dependencies": unmet},
                 )
 
+            managed = json.loads(run_row["metadata_json"]).get("workflow_live_v1")
+            checks = []
+            if managed is not None:
+                from mao.orchestration.live import managed_task_checks
+
+                checks = managed_task_checks(managed, task_id)
+                if checks and protocol != "outcome-v2":
+                    raise ConflictError("Requirement-linked tasks require outcome-v2")
             spec, workspace, task_md_sha = self._outcome_binding_conn(
                 conn, task_row, protocol, spec_version, workspace_id, override_prior_worker,
             )
+            if checks:
+                actual = {check["id"]: check for check in json.loads(spec["spec_json"])["checks"]}
+                if any(actual.get(check["id"]) != check for check in checks):
+                    raise ConflictError("Frozen TaskSpec is missing required workflow acceptance checks")
 
             active_worker = conn.execute(
                 "SELECT worker_id, dispatch_id, status FROM workers "

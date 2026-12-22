@@ -99,10 +99,12 @@ elif "verifier" in sys.argv:
     if "unsafe-verifier" in sys.argv:
         passed = True
     subject = "0" * 64 if "stale" in sys.argv else request["subject_digest"]
+    criteria = [{"id": name, "verdict": "pass" if passed else "fail",
+                 "evidence": "Read the result and independently hashed TASK.md."} for name in request["criteria"]]
+    if "unverified-evidence" in sys.argv:
+        next(item for item in criteria if item["id"] == "evidence")["verdict"] = "unverified"
     print(json.dumps({"subject_digest": subject, "summary": "Recomputed each actual TASK.md digest.",
-                      "criteria": [{"id": name, "verdict": "pass" if passed else "fail",
-                                    "evidence": "Read the result and independently hashed TASK.md."}
-                                   for name in request["criteria"]]}))
+                      "criteria": criteria}))
 else:
     path = Path(os.environ["MAO_RESULT_FILE"])
     context = json.loads(Path(os.environ["MAO_BRIEF_PATH"]).with_name("context.json").read_text())

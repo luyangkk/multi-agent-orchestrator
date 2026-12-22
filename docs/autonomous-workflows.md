@@ -217,6 +217,13 @@ Every requested criterion must occur once. `fail` and `unverified` are valid
 negative verdicts. Missing or mismatched subjects are controller/verifier errors,
 not reasons to blame a worker or accept its output.
 
+For [requirement-linked contracts](adaptive-workflows.md), each node's assigned
+criteria become required `criterion-<id>` checks on its frozen TaskSpec. The
+normal verifier call supplies the independent evidence for those checks. The
+controller commits the passing reviews and node settlement together; it never
+uses a worker's own claims to satisfy the checks. Final run verification still
+checks the full contract separately.
+
 **The verifier is trusted coordinator code.** It must reproduce tests, inspect
 actual artifacts, or otherwise independently establish each condition. Merely
 echoing a model's verdict is not an independent check. JSON validation proves

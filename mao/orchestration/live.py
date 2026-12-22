@@ -14,10 +14,21 @@ from mao.models import ADAPTER_NAMES, open_regular_nofollow, read_bounded_utf8_f
 from mao.orchestration.context import validate_context
 from mao.orchestration.planning import ancestors, revise_plan, validate_plan
 from mao.orchestration.runtime import next_actions, validate_principals, validate_snapshot
-from mao.orchestration.schema import clone, digest, fields, identifier, integer, require, text
+from mao.orchestration.schema import acceptance_checks, clone, digest, fields, identifier, integer, require, text
 
 
 METADATA_KEY = "workflow_live_v1"
+
+
+def managed_task_checks(managed: object, task_id: str) -> list[dict]:
+    plan = managed.get("plan") if isinstance(managed, dict) else None
+    contract = plan.get("contract") if isinstance(plan, dict) else None
+    if not isinstance(contract, dict) or "requirements" not in contract:
+        return []
+    for node in plan["nodes"]:
+        if managed["tasks"][node["id"]]["task_id"] == task_id:
+            return acceptance_checks(contract, node["acceptance_ids"])
+    raise ConflictError("Task is not an active node of the requirement-linked workflow")
 
 
 def load_bundle(directory: str, read_json) -> dict:

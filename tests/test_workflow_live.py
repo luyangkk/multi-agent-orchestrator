@@ -12,13 +12,13 @@ from unittest.mock import patch
 
 from mao.cli import _routing_file
 from mao.db import MaoStore
-from mao.errors import ConflictError, SafetyError, ValidationError
+from mao.errors import BlockedError, ConflictError, SafetyError, ValidationError
 from mao.orchestration.context import write_bundle
 from mao.orchestration.live import (
     advance_workflow, load_bundle, observe_workflow, reconcile_workflow, register_workflow, watch_workflow,
 )
 from mao.orchestration.planning import create_plan, revise_plan
-from mao.orchestration.schema import digest, example_contract
+from mao.orchestration.schema import acceptance_checks, digest, example_contract
 from mao.task_profiles import render_profile
 from mao.worker import WorkerManager
 
@@ -58,12 +58,14 @@ class WorkflowLiveTests(unittest.TestCase):
             return {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
                     for table in ("runs", "tasks", "task_dependencies", "mutation_receipts")}
 
-    def launch(self, run_id, name="execute", *, omit_receipt=False):
+    def launch(self, run_id, name="execute", *, omit_receipt=False, checks=()):
         managed = self.store.get_run(run_id)["metadata"]["workflow_live_v1"]
         binding = managed["tasks"][name]
         task_id = binding["task_id"]
         self.store.register_workspace(task_id, "task_dir", binding["task_dir"])
-        self.store.set_task_spec(task_id, render_profile("report", task_id))
+        spec = render_profile("report", task_id)
+        spec["checks"].extend(checks)
+        self.store.set_task_spec(task_id, spec)
         binary = self.root / ("fixture-" + name)
         arguments = [str(FIXTURE), name] + (["--omit-receipt"] if omit_receipt else [])
         binary.write_text(
@@ -92,6 +94,48 @@ class WorkflowLiveTests(unittest.TestCase):
         proposal = {key: copy.deepcopy(observation["plan"][key]) for key in ("template", "rationale", "nodes")}
         proposal["nodes"][0]["instruction"] += " Inspect one additional boundary case."
         return revise_plan(observation["plan"], proposal, observation["snapshot"], "New evidence changes pending work.")
+
+    def test_linked_requirements_bind_frozen_checks_in_manual_settlement(self):
+        contract = example_contract()
+        contract["requirements"] = [{"id": "R1", "description": "Check coverage."},
+                                    {"id": "R2", "description": "Check source evidence."}]
+        ids = []
+        for criterion, requirement in zip(contract["acceptance"], contract["requirements"]):
+            criterion["requirement_ids"] = [requirement["id"]]
+            ids.append(criterion["id"])
+        plan = create_plan(contract)
+        run = register_workflow(self.store, self.make_bundle(plan, "linked"), self.assignments, "register-linked")
+        task_id = run["tasks"]["execute"]
+        with self.assertRaisesRegex(ConflictError, "require outcome-v2"):
+            self.store.create_dispatch(task_id)
+        task = self.store.get_task(task_id)
+        self.store.register_workspace(task_id, "task_dir", task["task_dir"])
+        spec = render_profile("report", task_id)
+        old = self.store.set_task_spec(task_id, spec)
+        checks = acceptance_checks(contract, ids)
+        spec["checks"].extend(checks)
+        frozen = self.store.set_task_spec(task_id, spec)
+        with self.assertRaisesRegex(ConflictError, "missing required workflow acceptance checks"):
+            self.store.create_dispatch(task_id, protocol="outcome-v2", workspace_id=task_id,
+                                       spec_version=old["version"])
+        self.assertEqual(self.store.list_dispatches(), [])
+        dispatch_id = self.launch(run["run_id"], checks=checks)
+        self.assertEqual(self.store.get_dispatch(dispatch_id)["spec_sha"], frozen["spec_sha"])
+        self.store.ingest_outcome(dispatch_id)
+        self.store.collect_outcome(dispatch_id)
+        subject = self.store.get_outcome(dispatch_id)["subject_digest"]
+        self.store.review_outcome(dispatch_id, "review", subject, "checker", "pass", notes="General review")
+        with self.assertRaisesRegex(BlockedError, "criterion-coverage"):
+            self.store.finish_outcome_dispatch(dispatch_id, seal=self.store.get_outcome(dispatch_id)["candidate_seal"],
+                                               notes="Aggregate review is not sufficient")
+        with self.assertRaisesRegex(ConflictError, "subject digest is stale"):
+            self.store.review_outcome(dispatch_id, checks[0]["id"], "0" * 64, "checker", "pass", notes="Stale review")
+        for check in checks:
+            self.store.review_outcome(dispatch_id, check["id"], subject, "checker", "pass",
+                                      notes="Independently inspected " + check["params"]["requirement_ids"][0])
+        seal = self.store.get_outcome(dispatch_id)["candidate_seal"]
+        self.store.finish_outcome_dispatch(dispatch_id, seal=seal, notes="All required checks passed")
+        self.assertEqual(observe_workflow(self.store, run["run_id"])["snapshot"]["nodes"]["execute"]["status"], "accepted")
 
     def test_registration_is_atomic_and_replayable_without_dispatch(self):
         first = self.register()

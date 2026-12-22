@@ -20,7 +20,10 @@ from mao.orchestration.live import (
 from mao.orchestration.planning import create_plan, planner_request, revise_plan
 from mao.orchestration.runtime import validate_principals
 from mao.orchestration.recovery import operational_failure, reroute_proposal, validate_recovery
-from mao.orchestration.schema import clone, digest, fields, identifier, integer, require, strings, text, validate_contract
+from mao.orchestration.schema import (
+    acceptance_check_id, acceptance_checks, clone, digest, fields, identifier, integer, require, strings,
+    text, validate_contract,
+)
 from mao.orchestration.templates import ROLES, TEMPLATES, instantiate, select_template
 from mao.preflight import preflight
 from mao.routing_data import DIRECT, validate_site
@@ -34,8 +37,8 @@ def validate_policy(policy: dict, contract: dict) -> dict:
            ("workspace", "recovery", "planning"))
     require(policy["schema_version"] == 1 and type(policy["schema_version"]) is int,
             "Unsupported automation policy version")
+    # The grant covers the entire compiled contract, including any requirement links.
     require(policy["contract_digest"] == digest(contract), "Execution grant is for a different contract")
-    require("requirements" not in contract, "Requirement-linked contracts are advisory until check binding is available")
     for purpose in ("planner", "verifier"):
         config = policy[purpose]
         fields(config, ("pool_id", "max_calls", "timeout_sec"),
@@ -284,10 +287,11 @@ class Coordinator:
                         "collector": "structured", "path": ".mao-workflow-report.json",
                     },
                 })
-                self.store.set_task_spec(task_id, spec)
             else:
                 self.store.register_workspace(task_id, "task_dir", task["task_dir"])
-                self.store.set_task_spec(task_id, render_profile("report", task_id))
+                spec = render_profile("report", task_id)
+            spec["checks"].extend(acceptance_checks(plan["contract"], node["acceptance_ids"]))
+            prepared_spec = self.store.set_task_spec(task_id, spec)
         reservation = "worker-" + digest(dispatch_id)[:32]
 
         def reserve_worker_slot():
@@ -298,14 +302,15 @@ class Coordinator:
             self.journal.data["workers"][dispatch_id] = {
                 "pool_id": route["pool_id"], "reservation": reservation, "atomic_registration": True,
                 "context_digest": digest(context), "brief_digest": digest(context["brief"]),
-                "source_binding": source_binding,
+                "source_binding": source_binding, "spec_sha": prepared_spec["spec_sha"],
             }
             self.journal.save()
 
         self.manager.start_worker(
             task_id, adapter=assigned["adapter"], model=assigned["model"], effort=assigned["effort"],
             binary=report["agents"][assigned["adapter"]]["path"], protocol="outcome-v2",
-            workspace_id=task_id, dispatch_id=dispatch_id, on_before_worker_commit=reserve_worker_slot,
+            workspace_id=task_id, dispatch_id=dispatch_id, spec_version=prepared_spec["version"],
+            on_before_worker_commit=reserve_worker_slot,
             timeout_sec=self.policy["launch"]["timeout_sec"],
             stall_timeout_sec=self.policy["launch"]["stall_timeout_sec"],
             prompt_prefix=(
@@ -323,6 +328,9 @@ class Coordinator:
         dispatch_id = observed["details"][name]["dispatch_id"]
         record = self.journal.data["workers"].get(dispatch_id)
         require(record is not None, "Dispatch has no controller launch record")
+        if "requirements" in observed["plan"]["contract"] or "spec_sha" in record:
+            require(record.get("spec_sha") == self.store.get_dispatch(dispatch_id)["spec_sha"],
+                    "Dispatch does not use the planned TaskSpec")
         task = self.store.get_task(observed["details"][name]["task_id"])
         require(digest(read_json(Path(task["task_dir"]) / "context.json")) == record["context_digest"]
                 and digest(read_text(Path(task["brief_path"]))) == record["brief_digest"],
@@ -428,15 +436,21 @@ class Coordinator:
         if any(item["verdict"] != "pass" for item in response["criteria"]):
             self._reject(observed, name, json.dumps(response, ensure_ascii=False))
             return
-        self.store.review_outcome(dispatch_id, "review", response["subject_digest"],
-                                  self.policy["verifier"]["principal_id"], "pass", notes=response["summary"])
-        evidence = self.store.get_outcome(dispatch_id)
-        require(bool(evidence["candidate_seal"]), "Independent review did not produce an acceptance seal")
-        path = Path(self.store.get_task(observed["details"][name]["task_id"])["result_file"])
-        require(digest(read_json(path)) == request["result_digest"], "Worker report changed during independent review")
-        self.journal.data.setdefault("artifacts", {})[name] = {"digest": digest(read_json(path))}
-        self.journal.save()
-        self.store.finish_outcome_dispatch(dispatch_id, seal=evidence["candidate_seal"], notes=response["summary"])
+        actor = self.policy["verifier"]["principal_id"]
+        subject = response["subject_digest"]
+        with self.store._connect(write=True):
+            path = Path(self.store.get_task(observed["details"][name]["task_id"])["result_file"])
+            require(digest(read_json(path)) == request["result_digest"], "Worker report changed during independent review")
+            self.store.review_outcome(dispatch_id, "review", subject, actor, "pass", notes=response["summary"])
+            if "requirements" in self.contract:
+                for item in response["criteria"]:
+                    self.store.review_outcome(dispatch_id, acceptance_check_id(item["id"]), subject, actor,
+                                              "pass", notes=item["evidence"])
+            evidence = self.store.get_outcome(dispatch_id)
+            require(bool(evidence["candidate_seal"]), "Independent review did not produce an acceptance seal")
+            self.journal.data.setdefault("artifacts", {})[name] = {"digest": request["result_digest"]}
+            self.journal.save()
+            self.store.finish_outcome_dispatch(dispatch_id, seal=evidence["candidate_seal"], notes=response["summary"])
         self.journal.event("accepted", node=name, dispatch_id=dispatch_id, seal=evidence["candidate_seal"])
 
     def _replan(self, observed: dict):

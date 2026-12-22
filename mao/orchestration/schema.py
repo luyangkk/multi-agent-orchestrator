@@ -135,6 +135,21 @@ def validate_contract(contract: Any) -> dict:
     return clone(contract)
 
 
+def acceptance_check_id(criterion_id: str) -> str:
+    return "criterion-" + criterion_id
+
+
+def acceptance_checks(contract: dict, acceptance_ids: list[str]) -> list[dict]:
+    if "requirements" not in contract:
+        return []
+    contract_digest = digest(contract)
+    return [
+        {"id": acceptance_check_id(item["id"]), "kind": "reviewer", "required": True,
+         "params": {"contract_digest": contract_digest, "requirement_ids": item["requirement_ids"]}}
+        for item in contract["acceptance"] if item["id"] in acceptance_ids
+    ]
+
+
 def example_contract() -> dict:
     return {
         "schema_version": 1,

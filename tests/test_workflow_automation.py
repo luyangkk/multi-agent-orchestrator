@@ -130,13 +130,60 @@ class AutomaticWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             run_workflow(self.store.state_dir, self.contract, self.policy, self.root / "session", execute=True)
 
-    def test_linked_contract_does_not_dispatch_without_check_binding(self):
-        self.contract["requirements"] = [{"id": "R1", "description": "Recompute the brief digest."}]
-        self.contract["acceptance"][0]["requirement_ids"] = ["R1"]
-        with self.assertRaisesRegex(ValidationError, "advisory until check binding"):
-            self.run_auto()
-        self.assertEqual(self.store.list_dispatches(), [])
-        self.assertFalse((self.root / "session").exists())
+    def link_requirements(self):
+        second = {"id": "evidence", "description": "Record how the digest was checked."}
+        self.contract["acceptance"].append(second)
+        self.contract["requirements"] = []
+        for criterion in self.contract["acceptance"]:
+            requirement_id = "request-" + criterion["id"]
+            self.contract["requirements"].append({"id": requirement_id, "description": criterion["description"]})
+            criterion["requirement_ids"] = [requirement_id]
+
+    def test_linked_checks_settle_atomically_and_reuse_verifier_response(self):
+        self.link_requirements()
+        finish = MaoStore.finish_outcome_dispatch
+
+        def interrupt_finish(store, *args, **kwargs):
+            finish(store, *args, **kwargs)
+            raise RuntimeError("Interrupted before acceptance transaction committed")
+
+        with patch.object(MaoStore, "finish_outcome_dispatch", interrupt_finish):
+            with self.assertRaisesRegex(RuntimeError, "acceptance transaction"):
+                self.run_auto()
+        (first,) = self.store.list_dispatches()
+        self.assertEqual(self.store.get_outcome(first["dispatch_id"])["reviews"], [])
+        self.assertNotEqual(first["status"], "completed")
+
+        result = self.run_auto()
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["command_calls"], {"planner": 0, "verifier": 3})
+        dispatches = self.store.list_dispatches()
+        self.assertEqual(len(dispatches), 2)
+        for dispatch in dispatches:
+            frozen = self.store.get_task_spec(dispatch["task_id"], dispatch["spec_version"])
+            self.assertEqual(frozen["spec_sha"], dispatch["spec_sha"])
+            self.assertEqual({check["id"] for check in frozen["spec"]["checks"] if check["required"]},
+                             {"review", "criterion-digest", "criterion-evidence"})
+            evidence = self.store.get_outcome(dispatch["dispatch_id"])
+            self.assertEqual(evidence["state"], "sealed")
+            self.assertCountEqual([review["check_id"] for review in evidence["reviews"]],
+                                  ["review", "criterion-digest", "criterion-evidence"])
+            self.assertTrue(all(review["subject_digest"] == evidence["subject_digest"]
+                                for review in evidence["reviews"]))
+        self.assertEqual(self.run_auto()["command_calls"], result["command_calls"])
+
+    def test_unverified_linked_criterion_prevents_automatic_settlement(self):
+        self.link_requirements()
+        self.policy["verifier"]["command"].append("unverified-evidence")
+        self.policy["planning"] = {"mode": "fixed", "template": "direct"}
+        result = self.run_auto()
+        self.assertEqual(result["status"], "needs_attention", result)
+        self.assertEqual(result["command_calls"], {"planner": 0, "verifier": 1})
+        (dispatch,) = self.store.list_dispatches()
+        evidence = self.store.get_outcome(dispatch["dispatch_id"])
+        self.assertNotEqual(evidence["state"], "sealed")
+        self.assertEqual(evidence["reviews"], [])
+        self.assertTrue(any(event["kind"] == "rejected" for event in result["events"]))
 
     def test_blocking_questions_do_not_spend(self):
         self.contract["questions"] = [{"id": "scope", "question": "Which repository?", "blocking": True}]

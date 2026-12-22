@@ -106,6 +106,33 @@ or evidence that the model's interpretation is correct**. The intake is a
 coordinator-controlled record. A revised user goal or approval requires a new
 explicitly reviewed contract, not a quiet plan patch.
 
+For opt-in requirement coverage, put the coordinator-approved list in the
+intake and preserve it exactly in the compiled contract. For example, these
+are the additional contract fields (the rest of the contract is unchanged):
+
+```json
+{
+  "requirements": [{"id": "R1", "description": "Show which changes are covered by tests."}],
+  "acceptance": [{"id": "coverage", "description": "List a test or a gap for each change.",
+                  "requirement_ids": ["R1"]}]
+}
+```
+
+Use `workflow plan --intake` for these contracts. Each criterion must reference
+at least one known requirement, and the union of those links must cover the
+approved list. The coordinator still checks that each link is meaningful.
+
+For manual outcome-v2 dispatch of a registered linked plan, preserve the base
+profile checks and add a `reviewer` check with `required: true` for each
+criterion assigned to the node. Use `criterion-<acceptance-id>` as its ID and
+set `params` to the exact `contract_digest` from the plan and `requirement_ids`
+from the criterion. Dispatch checks the selected TaskSpec version. Settlement
+requires a current passing independent review for each check; a pass on the
+profile's aggregate `review` alone is insufficient. Automatic execution
+prepares and pins this TaskSpec and records those reviews from its normal
+independent checker call. The execution policy's `contract_digest` must cover
+the coordinator-approved contract, including its requirement links.
+
 ## 3. Let the Model Propose a Workflow
 
 ```bash
