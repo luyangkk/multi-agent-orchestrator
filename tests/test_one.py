@@ -74,12 +74,12 @@ class DispatchOneTests(unittest.TestCase):
         return {**dispatch, "state_dir": str(store.state_dir), "result_file": str(result)}
 
     def test_version_and_capability_do_not_open_state(self) -> None:
-        expected = {"name": "mao", "version": "0.3.0",
+        expected = {"name": "mao", "version": "0.3.1",
                     "capabilities": ["one-v1", "one-v2", "workflow-v1", "workflow-live-v1", "workflow-auto-v1"]}
         for options in (("--version", "--json"), ("--json", "--version")):
             with self.subTest(options=options):
                 self.assertEqual(self._json(self._run(*options)), expected)
-        self.assertEqual(self._run("--version").stdout, "mao 0.3.0\n")
+        self.assertEqual(self._run("--version").stdout, "mao 0.3.1\n")
         self.assertEqual(list(self.cwd.iterdir()), [])
 
     def test_demo_receipt_and_finish_closed_loop(self) -> None:
@@ -454,7 +454,7 @@ class DispatchOneTests(unittest.TestCase):
     def test_symlink_entry_version_and_demo_with_explicit_state(self) -> None:
         link = self.cwd / "mao-link"
         link.symlink_to(MAO)
-        self.assertEqual(self._run("--version", entry=[str(link)]).stdout, "mao 0.3.0\n")
+        self.assertEqual(self._run("--version", entry=[str(link)]).stdout, "mao 0.3.1\n")
         state = self.cwd / "state with spaces"
         dispatch = self._json(self._run(
             "dispatch", "one", "--demo", "--state-dir", str(state), "--json", entry=[str(link)],
