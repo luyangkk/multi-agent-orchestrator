@@ -343,6 +343,27 @@ class WorkflowContextTests(unittest.TestCase):
         self.assertEqual(context["manifest"]["included"][0]["digest"], digest(evidence()))
         self.assertEqual(context, build_context(self.plan, "execute", {"items": [evidence()]}))
 
+    def test_explicit_sources_do_not_leak_to_unassigned_roles(self):
+        proposal = proposal_for(self.contract)
+        proposal["nodes"][0]["evidence_ids"] = ["ledger-a", "ledger-b"]
+        plan = create_plan(self.contract, proposal)
+        originals = [evidence("ledger-a", "Original ledger A says 7"),
+                     evidence("ledger-b", "Original ledger B says 9")]
+        catalog = {"items": [*originals, artifact(plan, content="Accepted reconciliation report")]}
+        snapshot = initial_snapshot(plan)
+        author = build_context(plan, "execute", catalog, snapshot, explicit_sources=True)
+        self.assertIn("Original ledger A says 7", author["brief"])
+        self.assertIn("Original ledger B says 9", author["brief"])
+        with self.assertRaisesRegex(ValidationError, "missing from the catalog"):
+            build_context(plan, "execute", {"items": originals[:1]}, snapshot, explicit_sources=True)
+        snapshot["nodes"]["execute"] = observed("accepted")
+        reviewer = build_context(plan, "review", catalog, snapshot, explicit_sources=True)
+        self.assertTrue(reviewer["ready"])
+        self.assertIn("Accepted reconciliation report", reviewer["brief"])
+        self.assertNotIn("ledger-a", reviewer["brief"])
+        self.assertNotIn("ledger-b", reviewer["brief"])
+        self.assertEqual(reviewer["manifest"]["omitted"], [])
+
     def test_missing_upstream_stays_blocked_and_receipt_is_not_acceptance(self):
         context = build_context(self.plan, "review", {"items": []})
         self.assertFalse(context["ready"])

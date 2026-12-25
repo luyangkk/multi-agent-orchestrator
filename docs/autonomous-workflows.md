@@ -132,6 +132,48 @@ Raw reasoning items are not retained.
 Native model output is **not** an independent verifier. `verifier` still requires
 a trusted command that actually checks artifacts and criteria.
 
+## Approved Source Evidence
+
+Add `source_evidence` to the execution policy when workers need original material
+in addition to accepted upstream work. For example, both the worker and the
+workflow reviewer need these two conflicting records to reconcile a budget:
+
+```json
+{
+  "source_evidence": {
+    "items": [
+      {"id": "ledger-a", "kind": "evidence", "status": "unverified", "source": "Ledger A, row 3",
+       "content": "Reported budget: 7", "priority": 100, "sensitivity": "internal"},
+      {"id": "ledger-b", "kind": "evidence", "status": "unverified", "source": "Ledger B, row 5",
+       "content": "Reported budget: 9", "priority": 100, "sensitivity": "internal"}
+    ],
+    "by_role": {"worker": ["ledger-a", "ledger-b"], "reviewer": ["ledger-a", "ledger-b"]}
+  }
+}
+```
+
+Only inline `fact` and `evidence` items are allowed. IDs must be unique and
+cannot start with `artifact-`. Item sensitivity cannot exceed the contract's;
+the catalog shares its 128-item limit with space reserved for workflow artifacts.
+`source` is a provenance label, not a path or URL that mao reads. Status labels
+are assertions, not proof. The policy digest binds contents, labels and role
+assignments; changing any of them requires a new session directory.
+
+The coordinator pins each role's required IDs in initial plans and revisions.
+The planner receives the role-to-ID map and, on replan, failure classifications,
+not policy-supplied source text or free-form rejection reasons. At dispatch an
+unassigned role gets no original items via its brief. Accepted artifacts still
+follow dependencies and must pass settlement checks; they may contain information
+derived from sources. Missing required material or a brief that exceeds its
+budget blocks dispatch rather than truncating required inputs. The independent
+verifier's `artifacts` field still contains only accepted workflow artifacts.
+
+For audit, each node's `context.json` lists included IDs, source labels, statuses
+and item digests in `manifest.included`. Protect the policy and session directory:
+briefs and context files contain the assigned text. Role-based brief construction
+is not a filesystem or process isolation guarantee. Policies without
+`source_evidence` keep the existing behavior.
+
 ## Source Workspace Grants
 
 Add this policy field only after explicitly approving the repository and paths:
@@ -298,6 +340,35 @@ For a reproducible comparison, set
 template) instead of the default adaptive planning mode. Fixed planning disables
 model replanning, but can still use an explicitly granted runtime recovery.
 See [Workflow Benchmark](workflow-benchmark.md) for comparing both modes.
+
+## Codex Pilot Diagnostics
+
+Install the intended release into a virtual environment at its final path. A
+venv's console script can retain the original interpreter path after a move;
+reinstall into a new venv rather than relocating it. For a shell without the
+console script on `PATH`, use the installed interpreter's `python -m mao`.
+Pin a real model that is approved for the target account; `mao preflight` does
+not prove that the account can use a requested model.
+
+The automatic worker prompt shows the required `evidence` object shape. A
+wrong shape still fails validation; correcting the format does not waive
+independent acceptance. Use a fresh comparison directory when changing the
+prompt instead of mixing old and new benchmark trials.
+
+`workflow run --json` lists `worker_usage` separately from planner `model_usage`.
+It records each exited Codex dispatch, including rejected attempts. The sample
+contains the requested model and effort, frozen `brief_chars`, and, when the
+JSONL log supplies usable counters, `completed_turns`, `input_tokens`,
+`output_tokens`, and `cached_input_tokens` if all reported turns include it.
+Unreadable, oversized (over 1 MiB), missing, or invalid usage reports are
+marked `reported: false`; missing counters are not zero. `brief_chars` measures
+only the task brief, not the full model input. These are diagnostics, not
+billing evidence or a spend limit. Benchmark summaries aggregate only the
+reported input and output token counts, not worker spend.
+
+Verify file, environment and egress restrictions in the same target runtime
+before connecting real credentials. A completely offline sandbox demonstrates
+no network access, not an allowlist for a live model endpoint.
 
 ## Remaining Goal Work
 

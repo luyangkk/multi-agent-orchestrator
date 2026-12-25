@@ -10,13 +10,31 @@ import unittest
 from unittest.mock import patch
 
 from mao import registry
+from mao.db import MaoStore
 from mao.errors import BlockedError, ValidationError
-from mao.orchestration.benchmark import _blind_report, run_benchmark, summarize, validate_suite
+from mao.one import dispatch_one
+from mao.orchestration.automation_io import execute_json, read_json
+from mao.orchestration.benchmark import _blind_report, _validate_audit, run_benchmark, summarize, validate_suite
+from mao.orchestration.context import build_context
+from mao.orchestration.planning import create_plan
 from mao.orchestration.schema import digest
+from mao.orchestration.templates import instantiate
 from tests import test_workflow_automation as fixtures
 
 
 AUDITOR = Path(__file__).resolve().parent / "fixtures" / "workflow_auditor.py"
+LEDGER_REQUEST = ("Reconcile the two approved ledgers. Report both source records, total_count, and "
+                  "the sorted conflicting budget values in conflict.")
+
+
+def grant_ledgers(policy):
+    items = [{"id": f"ledger-{key}", "kind": "evidence", "status": "verified",
+              "source": f"private-ledger-{key}", "sensitivity": "internal", "priority": 100,
+              "content": json.dumps({key: {"count": count, "budget": budget}})}
+             for key, count, budget in (("a", 2, 7), ("b", 3, 9))]
+    policy["source_evidence"] = {"items": items, "by_role": {"worker": ["ledger-a", "ledger-b"]}}
+    policy["planner"]["command"].append("source-evidence")
+    return {"items": items}
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -64,8 +82,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_blind_report_pilot_matrix(self):
         cases = {
             "pilot-simple": "Report the total of 2, 3, and 5 as a JSON object with key total.",
-            "pilot-complex": "Source a has count 2 and budget 7; source b has count 3 and budget 9. "
-                             "Report both sources, total_count, and the sorted conflicting budget values in conflict.",
+            "pilot-complex": LEDGER_REQUEST,
             "pilot-fault": "Report the total of 2, 3, and 5 as a JSON object with key total.",
         }
         self.suite["cases"] = []
@@ -73,6 +90,8 @@ class BenchmarkTests(unittest.TestCase):
             contract, policy = copy.deepcopy((self.contract, self.policy))
             contract.update(request=requirement, goal=requirement, acceptance=[{"id": name, "description": requirement}])
             contract["signals"]["parallelizable"] = name == "pilot-complex"
+            if name == "pilot-complex":
+                grant_ledgers(policy)
             if name == "pilot-fault":
                 policy["recovery"] = {"max_recoveries": 1, "reroute_on": ["QUOTA"]}
             self.suite["cases"].append({"id": name, "contract": contract, "policy": policy})
@@ -100,6 +119,79 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertEqual(row["command_calls"]["planner"], int(complex_adaptive), row)
                 self.assertEqual(row["worker_attempts"], (4 if row["arm"] == "fixed" or complex_adaptive else 2)
                                  + int(fault), row)
+                self.assertEqual(len(row["worker_usage"]), row["worker_attempts"], row)
+                self.assertEqual(sum(not sample["reported"] for sample in row["worker_usage"]), int(fault), row)
+        for summary in report["by_arm"].values():
+            self.assertEqual(summary["worker_usage_unreported_attempts"], 1)
+            reported = summary["worker_attempts"] - 1
+            self.assertEqual(summary["worker_usage_reports"], reported)
+            self.assertEqual(summary["worker_usage"], {"input_tokens": 12 * reported, "output_tokens": 3 * reported})
+            self.assertIsNone(summary["billed_cost"])
+
+    def test_four_arm_ledger_comparison_measures_reduced_wait(self):
+        self.contract.update(request=LEDGER_REQUEST, goal=LEDGER_REQUEST,
+                             acceptance=[{"id": "pilot-complex", "description": LEDGER_REQUEST}])
+        self.contract["signals"]["parallelizable"] = True
+        self.contract["budget"].update(max_agent_calls=4, max_replans=0)
+        self.suite["cases"][0]["id"] = "ledger"
+        self.suite["arms"][0] = {"id": "fixed", "planning": {"mode": "fixed", "template": "parallel"}}
+        self.suite["auditor"]["mode"] = "blind_report"
+        catalog = grant_ledgers(self.policy)
+        direct = instantiate("direct", self.contract)
+        direct[0]["evidence_ids"] = self.policy["source_evidence"]["by_role"]["worker"]
+        plan = create_plan(self.contract, {"template": "direct", "rationale": "Compile only", "nodes": direct})
+        plain = LEDGER_REQUEST + "\n\n## Source data\n\n" + json.dumps(catalog["items"])
+        compiled = build_context(plan, "execute", catalog, explicit_sources=True)["brief"]
+        waits_by_arm = {}
+
+        def wait_span(store, run_id):
+            files = [Path(task["task_dir"]) / "ledger-waits.json" for task in store.list_tasks(run_id)]
+            waits = [entry for path in files if path.is_file() for entry in read_json(path)]
+            self.assertEqual(sorted(name for name, _, _ in waits), ["ledger-a", "ledger-b"])
+            return max(end for _, _, end in waits) - min(start for _, start, _ in waits)
+
+        with patch.dict(os.environ, MAO_PILOT_TEST_MARKER="synthetic-env", MAO_PILOT_LEDGER_WAIT="1"):
+            for arm, brief in (("legacy", plain), ("compile-only", compiled)):
+                state_dir = self.root / arm
+                trial = dispatch_one(
+                    state_dir, agent="codex", model="worker-a", effort=None, text=brief,
+                    demo=False, slug="ledger", command=None, request_id="ledger-once", wait=True,
+                    timeout=self.policy["launch"]["timeout_sec"], stall_timeout=self.policy["launch"]["stall_timeout_sec"],
+                    protocol="outcome-v2", profile="report",
+                )
+                self.assertEqual(trial["status"], "unverified", trial)
+                store = MaoStore(state_dir)
+                self.assertEqual(len(store.list_dispatches(run_id=trial["run_id"])), 1)
+                dispatch_id = trial["dispatch_id"]
+                store.ingest_outcome(dispatch_id)
+                store.collect_outcome(dispatch_id)
+                subject = store.get_outcome(dispatch_id)["subject_digest"]
+                payload = {"acceptance": self.contract["acceptance"],
+                           "report": read_json(Path(trial["result_file"]))["summary"]}
+                request = {"phase": "benchmark_blind_report", "subject_digest": digest(payload), **payload}
+                auditor = self.suite["auditor"]
+                audit = execute_json(auditor["command"], request, self.root, auditor["timeout_sec"])
+                _validate_audit(audit, request)
+                self.assertEqual(audit["verdict"], "pass", audit)
+                store.review_outcome(dispatch_id, "review", subject, auditor["principal_id"], "pass",
+                                     notes=audit["evidence"])
+                store.finish_outcome_dispatch(dispatch_id, seal=store.get_outcome(dispatch_id)["candidate_seal"],
+                                              notes=audit["evidence"])
+                store.verify_settled_outcome(dispatch_id)
+                waits_by_arm[arm] = wait_span(store, trial["run_id"])
+            report = self.run_suite()
+        self.assertEqual(report["status"], "finished", report)
+        for row in report["rows"]:
+            self.assertEqual(row["audit"]["verdict"], "pass", row)
+            self.assertEqual(row["final_acceptance"], "pass", row)
+            self.assertEqual(row["worker_attempts"], 4, row)
+            self.assertEqual(row["command_calls"]["planner"], int(row["arm"] == "adaptive"), row)
+            store = MaoStore(Path(row["result_path"]).parent / "state")
+            waits_by_arm[row["arm"]] = wait_span(store, row["run_id"])
+        print("Ledger I/O span (seconds): " + ", ".join(f"{arm}={span:.2f}" for arm, span in waits_by_arm.items()))
+        for arm in ("fixed", "adaptive"):
+            self.assertLess(waits_by_arm[arm], min(waits_by_arm["legacy"], waits_by_arm["compile-only"]) - 1,
+                            waits_by_arm)
 
     def test_blind_audit_detects_a_wrong_final_report(self):
         self.suite["auditor"]["mode"] = "blind_report"
@@ -252,6 +344,8 @@ class BenchmarkMetricTests(unittest.TestCase):
         self.assertEqual(summary["false_acceptance_rate_of_decisively_audited_completions"], .5)
         self.assertEqual(summary["completed_but_unaudited"], 1)
         self.assertEqual(summary["median_elapsed_seconds"], 4.0)
+        self.assertEqual(summary["worker_usage_reports"], 0)
+        self.assertEqual(summary["worker_usage_unreported_attempts"], 8)
         self.assertIsNone(summary["worker_usage"])
         self.assertIsNone(summary["billed_cost"])
 

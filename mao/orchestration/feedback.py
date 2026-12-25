@@ -6,6 +6,9 @@ from mao.orchestration.planning import validate_plan
 from mao.orchestration.schema import clone, digest, fields, identifier, require, strings, text
 
 
+EVIDENCE_EXAMPLE = '{"source": "...", "observation": "..."}'
+
+
 def result_example(plan: dict, node: dict) -> dict:
     return {
         "node_id": node["id"], "node_digest": digest(node), "contract_digest": plan["contract_digest"],
@@ -46,6 +49,7 @@ def inspect_feedback(plan: dict, node_id: str, feedback: dict) -> dict:
         require(criterion["verdict"] != "pass" or bool(criterion["evidence"]),
                 "A claimed pass requires cited evidence")
         for evidence in criterion["evidence"]:
+            require(isinstance(evidence, dict), f"Criterion evidence entries must be objects like {EVIDENCE_EXAMPLE}, not strings")
             fields(evidence, ("source", "observation"))
             text(evidence["source"], "evidence source", 2000)
             text(evidence["observation"], "evidence observation", 4000)

@@ -44,6 +44,11 @@ class WorkflowFeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "requires cited evidence"):
             inspect_feedback(self.plan, "execute", self.feedback)
 
+    def test_string_evidence_is_rejected_with_the_expected_object_shape(self):
+        self.feedback["criteria"][0].update(verdict="pass", evidence=["Checked the supplied data."])
+        with self.assertRaisesRegex(ValidationError, 'evidence entries must be objects.*source.*observation'):
+            inspect_feedback(self.plan, "execute", self.feedback)
+
     def test_blockers_prevent_silent_progress(self):
         self.feedback["blockers"] = ["Need explicit permission for the external operation."]
         self.assertEqual(inspect_feedback(self.plan, "execute", self.feedback)["next_action"], "clarify_or_revise")

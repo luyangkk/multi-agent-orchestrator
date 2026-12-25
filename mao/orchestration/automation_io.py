@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from mao import outcome
-from mao.errors import BlockedError, ConflictError, ValidationError
+from mao.errors import BlockedError, ConflictError, MaoError, ValidationError
 from mao.models import open_regular_nofollow, read_bounded_utf8_fd
 from mao.orchestration.schema import canonical, digest, require
 
@@ -24,6 +24,44 @@ MAX_JSON_BYTES = 1024 * 1024
 def read_text(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> str:
     descriptor = open_regular_nofollow(path, os.O_RDONLY | os.O_NONBLOCK)
     return read_bounded_utf8_fd(descriptor, path=str(path), max_bytes=max_bytes)
+
+
+def codex_log_usage(path: Path) -> dict:
+    unknown = {"source": "codex_jsonl", "reported": False}
+    try:
+        log = read_text(path)
+    except (MaoError, OSError):
+        return unknown
+    required = ("input_tokens", "output_tokens")
+    cached = "cached_input_tokens"
+    turns = 0
+    totals = dict.fromkeys((*required, cached), 0)
+    for line in log.splitlines():
+        try:
+            event = outcome.parse_json(line)
+        except (ValueError, RecursionError, ValidationError):
+            # The log mixes JSONL with stderr; a damaged usage event is not a complete sample.
+            if '"turn.completed"' in line or '"turn.failed"' in line:
+                return unknown
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.failed":
+            return unknown
+        if event.get("type") != "turn.completed":
+            continue
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            return unknown
+        keys = (*required, cached) if cached in usage else required
+        if any(type(usage.get(key)) is not int or usage[key] < 0 for key in keys):
+            return unknown
+        if cached not in usage:
+            totals.pop(cached, None)
+        for key in totals:
+            totals[key] += usage[key]
+        turns += 1
+    return {**unknown, "reported": True, "completed_turns": turns, **totals} if turns else unknown
 
 
 def read_json(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> dict:

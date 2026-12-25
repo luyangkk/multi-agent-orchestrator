@@ -140,7 +140,8 @@ def _measure(store: MaoStore, result: dict, auditor: dict, directory: Path, iden
         "retired_attempts": sum(item["attempts"] for item in observation["plan"]["retired"]) if observation else 0,
         "rejected_attempts": sum(event["kind"] == "rejected" for event in result.get("events", [])),
         "attention_events": sum(event["kind"] == "attention" for event in result.get("events", [])),
-        "model_usage": result.get("model_usage", []), "measurement_subject": subject["subject_digest"],
+        "model_usage": result.get("model_usage", []), "worker_usage": result.get("worker_usage", []),
+        "measurement_subject": subject["subject_digest"],
     }
 
 
@@ -158,6 +159,8 @@ def summarize(rows: list[dict], arms: list[dict]) -> dict:
         elapsed = [row["elapsed_seconds"] for row in cells if row["elapsed_seconds"] is not None]
         usage = [item for row in cells for item in row["model_usage"]]
         reported = [item for item in usage if item.get("reported") is True]
+        attempts = sum(row["worker_attempts"] for row in cells)
+        worker_reports = [item for row in cells for item in row.get("worker_usage", []) if item.get("reported") is True]
         results[arm["id"]] = {
             "trials": len(cells), "controller_completed": len(completed), "controller_accepted": len(accepted),
             "independently_confirmed": len(correct),
@@ -168,7 +171,7 @@ def summarize(rows: list[dict], arms: list[dict]) -> dict:
                 len(false_accepts) / (len(false_accepts) + len(correct)) if false_accepts or correct else None
             ),
             "first_pass_confirmed": sum(row["revisions"] == 1 and row["rejected_attempts"] == 0 for row in correct),
-            "worker_attempts": sum(row["worker_attempts"] for row in cells),
+            "worker_attempts": attempts,
             "planner_calls": sum(row["command_calls"]["planner"] for row in cells),
             "verifier_calls": sum(row["command_calls"]["verifier"] for row in cells),
             "audit_calls": sum(row["audit_calls"] for row in cells),
@@ -179,7 +182,11 @@ def summarize(rows: list[dict], arms: list[dict]) -> dict:
             "provider_reported_planner_input_tokens": sum(item.get("input_tokens", 0) for item in reported),
             "provider_reported_planner_output_tokens": sum(item.get("output_tokens", 0) for item in reported),
             "planner_usage_reports": len(reported),
-            "worker_usage": None, "billed_cost": None,
+            "worker_usage_reports": len(worker_reports),
+            "worker_usage_unreported_attempts": attempts - len(worker_reports),
+            "worker_usage": ({key: sum(item[key] for item in worker_reports)
+                              for key in ("input_tokens", "output_tokens")} if worker_reports else None),
+            "billed_cost": None,
         }
     return results
 

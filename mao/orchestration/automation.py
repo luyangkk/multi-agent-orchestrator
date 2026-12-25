@@ -10,14 +10,14 @@ from mao import registry
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
-from mao.orchestration.automation_io import Journal, atomic_json, atomic_text, read_json, read_text, session_lock
-from mao.orchestration.context import build_context, write_bundle
-from mao.orchestration.feedback import inspect_feedback
+from mao.orchestration.automation_io import Journal, atomic_json, atomic_text, codex_log_usage, read_json, read_text, session_lock
+from mao.orchestration.context import MAX_CATALOG_ITEMS, SENSITIVITY, build_context, validate_catalog, write_bundle
+from mao.orchestration.feedback import EVIDENCE_EXAMPLE, inspect_feedback
 from mao.orchestration.live import (
     METADATA_KEY, advance_workflow, final_failure_id, load_bundle, observe_workflow, reconcile_workflow,
     register_workflow, stage_revision_approval, validate_assignments,
 )
-from mao.orchestration.planning import create_plan, planner_request, revise_plan
+from mao.orchestration.planning import create_plan, planner_request, revise_plan, validate_node
 from mao.orchestration.runtime import validate_principals
 from mao.orchestration.recovery import operational_failure, reroute_proposal, validate_recovery
 from mao.orchestration.schema import (
@@ -34,11 +34,29 @@ from mao.worker import WorkerManager
 
 def validate_policy(policy: dict, contract: dict) -> dict:
     fields(policy, ("schema_version", "contract_digest", "planner", "verifier", "routing", "launch"),
-           ("workspace", "recovery", "planning"))
+           ("workspace", "recovery", "planning", "source_evidence"))
     require(policy["schema_version"] == 1 and type(policy["schema_version"]) is int,
             "Unsupported automation policy version")
     # The grant covers the entire compiled contract, including any requirement links.
     require(policy["contract_digest"] == digest(contract), "Execution grant is for a different contract")
+    if "source_evidence" in policy:
+        sources = policy["source_evidence"]
+        fields(sources, ("items", "by_role"))
+        items = validate_catalog({"items": sources["items"]})
+        require(len(items) + contract["budget"]["max_nodes"] <= MAX_CATALOG_ITEMS,
+                "Source evidence leaves no room for accepted workflow artifacts")
+        sensitivity = SENSITIVITY.index(contract["scope"]["sensitivity"])
+        for item in items:
+            require(item["kind"] != "artifact" and not item["id"].startswith("artifact-"),
+                    "Policy source evidence cannot impersonate a settled artifact")
+            require(SENSITIVITY.index(item["sensitivity"]) <= sensitivity,
+                    f"Source evidence {item['id']} exceeds the contract sensitivity")
+        by_role = sources["by_role"]
+        fields(by_role, (), ROLES)
+        known_ids = {item["id"] for item in items}
+        for role, values in by_role.items():
+            ids = strings(values, f"Source evidence for {role}", ids=True)
+            require(set(ids) <= known_ids, f"Unknown source evidence IDs for {role}: {sorted(set(ids) - known_ids)}")
     for purpose in ("planner", "verifier"):
         config = policy[purpose]
         fields(config, ("pool_id", "max_calls", "timeout_sec"),
@@ -104,6 +122,9 @@ class Coordinator:
             "state_dir": str(store.state_dir.resolve()), "output_dir": str(self.directory),
             "wave_id": "auto-" + digest(str(self.directory))[:24],
         })
+        source_evidence = self.policy.get("source_evidence")
+        self.source_roles = source_evidence["by_role"] if source_evidence is not None else None
+        self.source_catalog = {"items": source_evidence["items"] if source_evidence is not None else []}
         self.source = None
         if "workspace" in policy:
             from mao.orchestration.source_workspaces import SourceWorkspaces
@@ -189,7 +210,48 @@ class Coordinator:
     def _planner(self, plan=None, snapshot=None, failures=None):
         request = planner_request(self.contract, plan, snapshot)
         request["failure_evidence"] = failures or []
+        if self.source_roles is not None:
+            request["required_source_ids_by_role"] = self.source_roles
+            request["system"] += " The coordinator pins source IDs by role; do not request other evidence IDs."
+            request["failure_evidence"] = [
+                {key: event[key] for key in ("node", "dispatch_id", "failure_class")} for event in failures or []
+            ]
         return self.journal.command(self.store, "planner", self.policy["planner"], request)
+
+    def _pin_sources(self, proposal: dict) -> dict:
+        if self.source_roles is None:
+            return proposal
+        fields(proposal, ("template", "rationale", "nodes"))
+        nodes = proposal["nodes"]
+        require(isinstance(nodes, list) and len(nodes) <= self.contract["budget"]["max_nodes"],
+                "Workflow exceeds its node budget")
+        criteria = {item["id"] for item in self.contract["acceptance"]}
+        pinned = []
+        for node in nodes:
+            validate_node(node, criteria)
+            required = self.source_roles.get(node["role"], [])
+            require(set(node["evidence_ids"]) <= set(required),
+                    f"Node {node['id']} requests evidence not approved for its role")
+            pinned.append({**node, "evidence_ids": required})
+        return {**proposal, "nodes": pinned}
+
+    def _check_source_ids(self, node: dict) -> None:
+        if self.source_roles is not None:
+            require(node["evidence_ids"] == self.source_roles.get(node["role"], []),
+                    "Node evidence differs from the approved role mapping")
+
+    def _load_bundle(self, directory: Path) -> dict:
+        bundle = load_bundle(str(directory), lambda path: read_json(Path(path)))
+        if self.source_roles is not None:
+            plan = bundle["plan"]
+            for node in plan["nodes"]:
+                self._check_source_ids(node)
+                # Draft bundles never contain settled artifacts; dispatch rebuilds against live state.
+                name = node["id"]
+                expected = build_context(plan, name, self.source_catalog, explicit_sources=True)
+                require(bundle["tasks"][name]["brief_digest"] == digest(expected["brief"]),
+                        "Bundle brief differs from the approved source evidence")
+        return bundle
 
     def _initialize(self):
         if self.journal.data["run_id"]:
@@ -197,15 +259,16 @@ class Coordinator:
         plan = self.journal.data.get("initial_plan")
         if plan is None:
             planning = self.policy.get("planning", {"mode": "adaptive"})
+            template, reason = select_template(self.contract)
             if planning["mode"] == "fixed":
-                plan = create_plan(self.contract, {
-                    "template": planning["template"], "rationale": "Explicit fixed workflow; independent acceptance remains mandatory.",
-                    "nodes": instantiate(planning["template"], self.contract),
-                })
-            elif select_template(self.contract)[0] != "direct" or self.contract["signals"]["verifiability"] == "review":
-                plan = create_plan(self.contract, self._planner())
+                template = planning["template"]
+                reason = "Explicit fixed workflow; independent acceptance remains mandatory."
+                proposal = {"template": template, "rationale": reason, "nodes": instantiate(template, self.contract)}
+            elif template != "direct" or self.contract["signals"]["verifiability"] == "review":
+                proposal = self._planner()
             else:
-                plan = create_plan(self.contract)
+                proposal = {"template": template, "rationale": reason, "nodes": instantiate(template, self.contract)}
+            plan = create_plan(self.contract, self._pin_sources(proposal))
             self.journal.data["initial_plan"] = plan
             self.journal.save()
         registration = self.journal.data.get("registration")
@@ -217,8 +280,8 @@ class Coordinator:
         assignments, routes = registration["assignments"], registration["routes"]
         directory = self.directory / "initial"
         if not directory.exists():
-            write_bundle(plan, {"items": []}, str(directory))
-        bundle = load_bundle(str(directory), lambda path: read_json(Path(path)))
+            write_bundle(plan, self.source_catalog, str(directory), explicit_sources=self.source_roles is not None)
+        bundle = self._load_bundle(directory)
         require(bundle["plan"] == plan, "Initial bundle changed")
         receipt = register_workflow(
             self.store, bundle, assignments, "auto-register-" + digest(str(self.directory)),
@@ -263,7 +326,11 @@ class Coordinator:
         profile = validate_site(snapshot["site"])["profile"][route["profile_id"]]
         require(profile["model"] == assigned["model"] and profile["harness"] == assigned["adapter"],
                 "Registry model changed after assignment")
-        context = build_context(plan, name, self._catalog(observed), observed["snapshot"])
+        self._check_source_ids(node)
+        artifacts = self._catalog(observed)
+        catalog = {"items": self.source_catalog["items"] + artifacts["items"]}
+        context = build_context(plan, name, catalog, observed["snapshot"],
+                                explicit_sources=self.source_roles is not None)
         require(context["ready"], "Task context is not ready")
         dispatch_id = task_id + "-auto"
         source_binding = self.source.prepare_node(observed, name) if self.source else None
@@ -303,9 +370,15 @@ class Coordinator:
                 "pool_id": route["pool_id"], "reservation": reservation, "atomic_registration": True,
                 "context_digest": digest(context), "brief_digest": digest(context["brief"]),
                 "source_binding": source_binding, "spec_sha": prepared_spec["spec_sha"],
+                "node_id": name, "brief_chars": context["context_chars"],
             }
             self.journal.save()
 
+        feedback_format = (
+            f'In the structured report, each criterion uses "evidence": [{EVIDENCE_EXAMPLE}]. '
+            "Use objects, not strings, and replace the example with actual source and observation. "
+            "Do not invent evidence; if not verified, report unverified."
+        )
         self.manager.start_worker(
             task_id, adapter=assigned["adapter"], model=assigned["model"], effort=assigned["effort"],
             binary=report["agents"][assigned["adapter"]]["path"], protocol="outcome-v2",
@@ -313,13 +386,13 @@ class Coordinator:
             on_before_worker_commit=reserve_worker_slot,
             timeout_sec=self.policy["launch"]["timeout_sec"],
             stall_timeout_sec=self.policy["launch"]["stall_timeout_sec"],
-            prompt_prefix=(
-                "Approved isolated source workspace: " + json.dumps(source_binding) +
+            prompt_prefix=feedback_format + (
+                "\nApproved isolated source workspace: " + json.dumps(source_binding) +
                 "\nMap the original source write paths into this checkout, preserving relative paths. "
                 "Never modify the original repository or Git refs/HEAD. Read your original TASK.md without changing it. "
                 "Write structured feedback to the exact MAO_RESULT_FILE, not beside TASK.md. "
                 "Declare 'changes' as git_diff and 'report' at '.mao-workflow-report.json'; receipts remain required."
-                if source_binding else None
+                if source_binding else ""
             ),
         )
         self.journal.event("dispatched", node=name, dispatch_id=dispatch_id, unit_id=route["unit_id"])
@@ -489,15 +562,17 @@ class Coordinator:
 
     def _apply_revision(self, observed: dict, proposal: dict, reason: str, *, recovery_key=None):
         plan = observed["plan"]
-        revised = revise_plan(plan, proposal, observed["snapshot"], reason)
+        revised = revise_plan(plan, self._pin_sources(proposal), observed["snapshot"], reason)
         failed = {name for name, state in observed["snapshot"]["nodes"].items() if state["status"] == "failed"}
         require(not failed & {node["id"] for node in revised["nodes"]},
                 "Replanning must replace failed nodes, not repeat a failed strategy")
         assignments, routes = self._assign(revised, observed)
         directory = self.directory / ("revision-" + str(revised["revision"]))
         if not directory.exists():
-            write_bundle(revised, self._catalog(observed), str(directory))
-        bundle = load_bundle(str(directory), lambda path: read_json(Path(path)))
+            artifacts = self._catalog(observed)
+            catalog = {"items": self.source_catalog["items"] + artifacts["items"]}
+            write_bundle(revised, catalog, str(directory), explicit_sources=self.source_roles is not None)
+        bundle = self._load_bundle(directory)
         require(bundle["plan"] == revised, "Revision bundle changed")
         self.journal.data["pending_revision"] = {
             "directory": str(directory), "assignments": assignments, "routes": routes,
@@ -517,7 +592,7 @@ class Coordinator:
         pending = self.journal.data.get("pending_revision")
         if pending is None:
             return
-        bundle = load_bundle(pending["directory"], lambda path: read_json(Path(path)))
+        bundle = self._load_bundle(Path(pending["directory"]))
         require(bundle["plan"]["plan_digest"] == pending["plan_digest"], "Pending revision bundle changed")
         run_id = self.journal.data["run_id"]
         request_id = "auto-revise-" + pending["plan_digest"]
@@ -556,6 +631,7 @@ class Coordinator:
         self.manager.refresh_active_workers(run_id)
         if self.source:
             self.source.check_original()
+        sampled = False
         for dispatch_id, reservation in self.journal.data["workers"].items():
             try:
                 dispatch = self.store.get_dispatch(dispatch_id)
@@ -567,6 +643,16 @@ class Coordinator:
             worker = dispatch.get("worker")
             if worker and worker["exit_confirmed_at"] and not worker["termination_pending"]:
                 self.store.release_pool(reservation["pool_id"], reservation["reservation"])
+                if worker["adapter"] == "codex" and "usage" not in reservation:
+                    reservation["usage"] = {
+                        "dispatch_id": dispatch_id, "node_id": reservation.get("node_id"),
+                        "brief_chars": reservation.get("brief_chars"),
+                        "requested_model": worker["model"], "requested_effort": worker["effort"],
+                        **codex_log_usage(Path(worker["log_file"])),
+                    }
+                    sampled = True
+        if sampled:
+            self.journal.save()
 
     def run(self) -> dict:
         if any(question["blocking"] for question in self.contract["questions"]):
@@ -696,6 +782,8 @@ class Coordinator:
                                     if status == "completed" else None),
                 "model_usage": [record["usage"] for record in self.journal.data["commands"].values()
                                 if "usage" in record],
+                "worker_usage": [record["usage"] for record in self.journal.data["workers"].values()
+                                 if "usage" in record],
                 "command_calls": {purpose: sum(record["purpose"] == purpose
                                   for record in self.journal.data["commands"].values())
                                   for purpose in ("planner", "verifier")}, **details}

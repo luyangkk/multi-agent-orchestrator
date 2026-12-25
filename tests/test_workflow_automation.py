@@ -13,7 +13,7 @@ from mao import registry
 from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, ValidationError
 from mao.orchestration.automation import Coordinator, run_workflow
-from mao.orchestration.automation_io import Journal, execute_json, read_json, session_lock
+from mao.orchestration.automation_io import MAX_JSON_BYTES, Journal, codex_log_usage, execute_json, read_json, session_lock
 from mao.orchestration.schema import digest, example_contract
 from mao.orchestration.templates import ROLES
 from mao.worker import WorkerManager
@@ -78,15 +78,48 @@ class AutomaticWorkflowTests(unittest.TestCase):
         return run_workflow(self.store.state_dir, self.contract, self.policy, self.root / "session", execute=True)
 
     def test_direct_end_to_end_without_planner_overhead(self):
+        self.contract["request"] += " codex-usage-fixture"
         result = self.run_auto()
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(result["command_calls"], {"planner": 0, "verifier": 3})
         self.assertEqual(len(self.store.list_dispatches()), 2)
+        usage = {record["node_id"]: record for record in result["worker_usage"]}
+        self.assertEqual(set(usage), {"execute", "review"})
+        self.assertEqual({key: usage["execute"][key] for key in (
+            "reported", "completed_turns", "input_tokens", "output_tokens", "cached_input_tokens",
+        )}, {"reported": True, "completed_turns": 2, "input_tokens": 30, "output_tokens": 3,
+             "cached_input_tokens": 2})
+        self.assertGreater(usage["execute"]["brief_chars"], 0)
+        self.assertFalse(usage["review"]["reported"])
+        self.assertNotIn("input_tokens", usage["review"])
         before = copy.deepcopy(self.store.list_dispatches())
-        resumed = self.run_auto()
+        with patch("mao.orchestration.automation.codex_log_usage", side_effect=AssertionError("Must not resample")):
+            resumed = self.run_auto()
         self.assertEqual(resumed["status"], "completed", resumed)
         self.assertEqual(self.store.list_dispatches(), before)
         self.assertEqual(resumed["command_calls"], result["command_calls"])
+        self.assertEqual(resumed["worker_usage"], result["worker_usage"])
+
+    def test_codex_log_usage_is_bounded_and_does_not_guess_missing_counters(self):
+        log = self.root / "codex.jsonl"
+        zero = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 0, "output_tokens": 0}})
+        log.write_text(zero + "\n", encoding="utf-8")
+        self.assertEqual(codex_log_usage(log), {"source": "codex_jsonl", "reported": True,
+                                               "completed_turns": 1, "input_tokens": 0, "output_tokens": 0})
+        for content in (
+            zero + '\n{"type":"turn.completed"}\n',
+            zero + '\n{"type":"turn.completed","usage":{"input_tokens":true,"output_tokens":0}}\n',
+            zero + '\n{"type":"turn.failed"}\n',
+            zero + '\n{"type":"turn.completed",\n',
+            zero + '\n' + 'x' * MAX_JSON_BYTES,
+        ):
+            with self.subTest(size=len(content), prefix=content[:160]):
+                log.write_text(content, encoding="utf-8")
+                self.assertEqual(codex_log_usage(log), {"source": "codex_jsonl", "reported": False})
+        alias = self.root / "linked.jsonl"
+        alias.symlink_to(log)
+        self.assertFalse(codex_log_usage(alias)["reported"])
+        self.assertFalse(codex_log_usage(self.root / "missing.jsonl")["reported"])
 
     def test_all_collaborative_templates_complete(self):
         cases = {
@@ -109,12 +142,64 @@ class AutomaticWorkflowTests(unittest.TestCase):
                 self.assertEqual(managed["plan"]["template"], template)
                 self.assertEqual(result["command_calls"]["planner"], 1)
 
+    def approve_test_ledgers(self):
+        items = [{"id": f"ledger-{key}", "kind": "evidence", "status": "verified",
+                  "source": f"file:///nonexistent/private-ledger-{key}",
+                  "content": f"private-ledger-{key}: reported budget {budget}",
+                  "priority": 100, "sensitivity": "internal"} for key, budget in (("a", 7), ("b", 9))]
+        self.policy["source_evidence"] = {"items": items, "by_role": {"worker": ["ledger-a", "ledger-b"]}}
+        self.policy["planner"]["command"].append("source-evidence")
+        return items
+
+    def test_approved_sources_reach_fixed_and_model_proposed_nodes_by_role(self):
+        items = self.approve_test_ledgers()
+        for fixed in (True, False):
+            with self.subTest(fixed=fixed):
+                contract, policy = copy.deepcopy(self.contract), copy.deepcopy(self.policy)
+                if fixed:
+                    policy["planning"] = {"mode": "fixed", "template": "direct"}
+                    expected = {"execute": [*items], "review": []}
+                    upstream = {"execute": set(), "review": {"artifact-execute"}}
+                else:
+                    contract["signals"]["parallelizable"] = True
+                    policy["source_evidence"]["by_role"]["reviewer"] = ["ledger-a"]
+                    expected = {"slice-a": items, "slice-b": items, "synthesize": [], "review": items[:1]}
+                    upstream = {"slice-a": set(), "slice-b": set(),
+                                "synthesize": {"artifact-slice-a", "artifact-slice-b"},
+                                "review": {"artifact-slice-a", "artifact-slice-b", "artifact-synthesize"}}
+                policy["contract_digest"] = digest(contract)
+                directory = self.root / ("fixed" if fixed else "adaptive")
+                result = run_workflow(self.store.state_dir, contract, policy, directory, execute=True)
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual(result["command_calls"]["planner"], 0 if fixed else 1)
+                for name, approved in expected.items():
+                    context = read_json(directory / "initial" / "nodes" / name / "context.json")
+                    included = {entry["id"]: entry for entry in context["manifest"]["included"]}
+                    self.assertEqual(set(included), {item["id"] for item in approved} | upstream[name])
+                    self.assertEqual(context["manifest"]["omitted"], [
+                        entry for entry in context["manifest"]["omitted"] if entry["id"].startswith("artifact-")
+                    ])
+                    for item in items:
+                        if item in approved:
+                            self.assertIn(item["content"], context["brief"])
+                            self.assertEqual(included[item["id"]]["digest"], digest(item))
+                            self.assertEqual(included[item["id"]]["source"], item["source"])
+                        else:
+                            self.assertNotIn(item["content"], context["brief"])
+                            self.assertNotIn(item["source"], context["brief"])
+
     def test_independent_rejection_replans_without_waiving_acceptance(self):
-        self.contract["request"] += " reject-initial"
+        self.contract["request"] += " reject-initial codex-usage-fixture"
+        sources = self.approve_test_ledgers()
         pending = self.run_auto()
         self.assertEqual(pending["status"], "needs_approval", pending)
         self.assertEqual(pending["command_calls"]["planner"], 1)
         self.assertEqual(len(self.store.list_dispatches()), 1)
+        original = sources[0]["content"]
+        sources[0]["content"] += " changed"
+        with self.assertRaisesRegex(ValidationError, "Automation policy, contract, state directory or output changed"):
+            self.run_auto()
+        sources[0]["content"] = original
         self.assertEqual(self.run_auto(), pending)
         approval = pending["revision_approval"]
         self.store.resolve_gate(approval["gate_id"], "approve")
@@ -133,8 +218,60 @@ class AutomaticWorkflowTests(unittest.TestCase):
         self.assertEqual(managed["plan"]["contract"], self.contract)
         self.assertEqual(len(managed["plan"]["retired"]), 1)
         self.assertEqual(len(self.store.list_dispatches()), 3)
+        repair = read_json(Path(approval["directory"]) / "nodes" / "execute-repair" / "context.json")
+        self.assertEqual([entry["digest"] for entry in repair["manifest"]["included"]],
+                         [digest(item) for item in sources])
+        review = read_json(Path(approval["directory"]) / "nodes" / "review" / "context.json")
+        self.assertEqual([entry["id"] for entry in review["manifest"]["included"]], ["artifact-execute-repair"])
+        self.assertEqual(len(result["worker_usage"]), 3)
+        (failed_usage,) = pending["worker_usage"]
+        self.assertTrue(failed_usage["reported"])
+        self.assertIn(failed_usage, result["worker_usage"])
         self.assertIn("rejected", [event["kind"] for event in result["events"]])
         self.assertIn("replanned", [event["kind"] for event in result["events"]])
+
+    def test_source_catalog_policy_rejects_spoofed_or_unapproved_evidence(self):
+        item = {"id": "ledger", "kind": "evidence", "status": "verified", "source": "fixture v1",
+                "content": "synthetic original", "priority": 100, "sensitivity": "internal"}
+        for items, mapping, error in (
+            ([item], {"worker": ["missing"]}, "Unknown source evidence IDs"),
+            ([{**item, "id": "artifact-execute"}], {}, "impersonate a settled artifact"),
+            ([{**item, "kind": "artifact", "producer": "execute", "producer_digest": "0" * 64,
+               "settlement_ref": "fake"}], {}, "impersonate a settled artifact"),
+            ([{**item, "sensitivity": "restricted"}], {}, "exceeds the contract sensitivity"),
+            ([item, item], {}, "Duplicate context item"),
+            ([item], {"unknown-role": ["ledger"]}, "unknown-role"),
+            ([{**item, "id": f"item-{n}"} for n in range(128)], {}, "no room for accepted workflow artifacts"),
+        ):
+            with self.subTest(error=error):
+                self.policy["source_evidence"] = {"items": items, "by_role": mapping}
+                with self.assertRaisesRegex(ValidationError, error):
+                    self.run_auto()
+                self.assertEqual(self.store.list_dispatches(), [])
+                self.assertFalse((self.root / "session").exists())
+
+    def test_invalid_source_proposals_never_dispatch_or_stage_an_approval(self):
+        self.approve_test_ledgers()
+        for replan in (False, True):
+            for change, error in (("unapproved-source", "not approved for its role"),
+                                  ("oversized-source-task", "required evidence exceeds the context budget")):
+                with self.subTest(replan=replan, change=change):
+                    contract, policy = copy.deepcopy(self.contract), copy.deepcopy(self.policy)
+                    contract["budget"].update(context_chars=8000, reserved_output_chars=1000)
+                    if replan:
+                        contract["request"] += " reject-initial"
+                    else:
+                        contract["signals"]["parallelizable"] = True
+                    policy["contract_digest"] = digest(contract)
+                    policy["planner"]["command"].append(change)
+                    before = len(self.store.list_dispatches())
+                    directory = self.root / f"{replan}-{change}"
+                    result = run_workflow(self.store.state_dir, contract, policy, directory, execute=True)
+                    self.assertEqual(result["status"], "needs_attention", result)
+                    self.assertIn(error, result["error"]["message"])
+                    self.assertEqual(len(self.store.list_dispatches()) - before, int(replan))
+                    self.assertNotIn("revision_approval", result)
+                    self.assertFalse((directory / ("revision-2" if replan else "initial")).exists())
 
     def test_explicit_grant_and_contract_identity_required(self):
         with self.assertRaises(ValidationError):

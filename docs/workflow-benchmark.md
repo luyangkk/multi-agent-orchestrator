@@ -99,10 +99,13 @@ The test compares fixed direct, fixed parallel, and adaptive planning using only
 synthetic data and a local fake Codex on a restricted PATH. The independently
 scored contracts require (1) an exact total, (2) both source records, a combined
 count and explicit budget disagreement, and (3) the exact total after an injected
-429 on the first logical execution branch. The fault case verifies one reroute,
-retention of the failed attempt, and replay without extra calls. It is recovery
-evidence, not a model quality sample. The simple adaptive case makes no planner
-call; the complex case makes one. One repetition does not measure variance.
+429 on the first logical execution branch. In the second case the amounts live in
+role-approved source evidence, not the contract. Parallel workers read the ledgers;
+the synthesizer combines their accepted reports without seeing the originals.
+The fault case verifies one reroute, retention of the failed attempt, and replay
+without extra calls. The simple adaptive case makes no planner call; the complex
+case makes one. These are offline behavior checks, not model quality or spend
+samples. One repetition does not measure variance.
 
 The fake CLI asserts the actual argv and working directory; it does not enforce
 an OS sandbox. A separate local `codex sandbox --permission-profile :workspace`
@@ -113,6 +116,26 @@ restrictions. Do not treat the workspace as a read allowlist or the default chil
 environment as sanitized. Before a live pilot, use a separately verified runtime
 with only staged approved inputs, no ambient secrets, and controlled egress; pin
 the model and approve outbound data, batch spend, and stop conditions separately.
+
+### Four-Arm Collaboration Check
+
+```sh
+python3 -m unittest tests.test_workflow_benchmark.BenchmarkTests.test_four_arm_ledger_comparison_measures_reduced_wait -v
+```
+
+This offline check uses the same two synthetic ledgers, acceptance criteria,
+blind auditor, and worker time limits in four arms. The legacy arm passes a plain
+brief to `dispatch one`; compile-only passes a compiled task brief to that same
+path, without model planning or controller orchestration. The other arms use
+fixed parallel and adaptive planning through `workflow benchmark`. The four-arm
+check is a test harness; the benchmark CLI still compares controller policies.
+
+All four reports must pass the blind check. The fake worker waits four seconds
+per source operation. Both collaborative arms must reduce the span from the
+first source operation's start to the last one's end by at least one second
+against both single-worker arms. The test prints that span. This measures actual
+overlap of simulated I/O, not end-to-end speed, model quality, or spend. The
+collaborative arms use four dispatches versus one; adaptive also calls the planner.
 
 ## Resume and Interpret
 
@@ -133,9 +156,12 @@ the model and approve outbound data, batch spend, and stop conditions separately
   plan revision. Report controller time, attempts, and call counts alongside
   it. Timing interrupted mid-measurement is unknown. Attention events are not
   a count of human interventions.
-- Equal configured limits do not imply equal spend. Provider-reported planner
-  token totals cover only reported calls. Worker token usage and billed cost
-  are not inferred from missing data.
+- Equal configured limits do not imply equal spend. Planner token totals cover
+  only reported calls. Trial rows retain Codex worker samples; per-arm
+  `worker_usage` sums input and output tokens only when at least one attempt
+  reports both counters. Read the totals alongside `worker_usage_reports` and
+  `worker_usage_unreported_attempts` (including older measurements without
+  samples). Missing counters are not zero and billed cost remains unknown.
 
 See [the validation record](workflow-validation.md) for the offline checks and
 their limits.

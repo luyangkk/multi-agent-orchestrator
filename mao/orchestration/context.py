@@ -13,12 +13,13 @@ from mao.orchestration.schema import clone, digest, fields, identifier, integer,
 
 
 SENSITIVITY = ("public", "internal", "restricted")
+MAX_CATALOG_ITEMS = 128
 
 
 def validate_catalog(catalog: dict) -> list[dict]:
     fields(catalog, ("items",))
-    require(isinstance(catalog["items"], list) and len(catalog["items"]) <= 128,
-            "Context catalog must contain at most 128 items")
+    require(isinstance(catalog["items"], list) and len(catalog["items"]) <= MAX_CATALOG_ITEMS,
+            f"Context catalog must contain at most {MAX_CATALOG_ITEMS} items")
     for item in catalog["items"]:
         fields(item, ("id", "kind", "status", "source", "content", "priority", "sensitivity"),
                ("producer", "producer_digest", "settlement_ref"))
@@ -113,7 +114,8 @@ def validate_context(plan: dict, node_id: str, context: dict) -> None:
             "Context digest mismatch")
 
 
-def build_context(plan: dict, node_id: str, catalog: dict, snapshot: dict | None = None) -> dict:
+def build_context(plan: dict, node_id: str, catalog: dict, snapshot: dict | None = None, *,
+                  explicit_sources: bool = False) -> dict:
     plan = validate_plan(plan)
     nodes = {node["id"]: node for node in plan["nodes"]}
     require(isinstance(node_id, str) and node_id in nodes, "Unknown context node")
@@ -127,6 +129,8 @@ def build_context(plan: dict, node_id: str, catalog: dict, snapshot: dict | None
     require(requested <= by_id.keys(), "Required evidence is missing from the catalog")
     eligible, omitted = [], []
     for item in items:
+        if explicit_sources and item["kind"] != "artifact" and item["id"] not in requested:
+            continue
         reason = None
         if SENSITIVITY.index(item["sensitivity"]) > SENSITIVITY.index(plan["contract"]["scope"]["sensitivity"]):
             reason = "sensitivity"
@@ -180,9 +184,11 @@ def build_context(plan: dict, node_id: str, catalog: dict, snapshot: dict | None
     return {**result, "context_digest": digest(result)}
 
 
-def write_bundle(plan: dict, catalog: dict, output_dir: str, snapshot: dict | None = None) -> dict:
+def write_bundle(plan: dict, catalog: dict, output_dir: str, snapshot: dict | None = None, *,
+                 explicit_sources: bool = False) -> dict:
     plan = validate_plan(plan)
-    contexts = {node["id"]: build_context(plan, node["id"], catalog, snapshot) for node in plan["nodes"]}
+    contexts = {node["id"]: build_context(plan, node["id"], catalog, snapshot, explicit_sources=explicit_sources)
+                for node in plan["nodes"]}
     destination = Path(output_dir).expanduser().absolute()
     require(not destination.exists() and not destination.is_symlink(), "Bundle destination must not exist")
     require(destination.parent.is_dir(), "Bundle parent directory must already exist")
