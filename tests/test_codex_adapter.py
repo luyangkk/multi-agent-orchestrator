@@ -250,6 +250,8 @@ class CodexAdapterTests(unittest.TestCase):
         popen = subprocess.Popen
 
         def change_manifest(command, **options):
+            if command[:3] != [sys.executable, "-m", "mao._supervisor"]:
+                return popen(command, **options)
             path = Path(command[command.index("--spec-file") + 1])
             handoff = json.loads(path.read_text())
             handoff["exec_command"] = [str(self.binary), "unapproved"]
@@ -257,6 +259,8 @@ class CodexAdapterTests(unittest.TestCase):
             return popen(command, **options)
 
         with patch("mao.worker.subprocess.Popen", side_effect=change_manifest):
+            # macOS may probe worker liveness through ps while this mock is active.
+            subprocess.run(["ps", "-o", "state=", "-p", str(os.getpid())], check=True, capture_output=True)
             started = self.manager.start_worker(
                 "task", adapter="codex", binary=str(self.binary), timeout_sec=8, wait=True,
             )
