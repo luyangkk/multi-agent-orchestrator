@@ -471,3 +471,17 @@ def plan(requirement: dict, strategy_version: str, snapshot: dict) -> dict:
         "shadow": _shadow(req, pick, shadows, snapshot, index["pool"]) if pick else None,
         **dispatch,
     }
+
+
+def workflow_candidates(requirement: dict, snapshot: dict, role: str) -> dict:
+    """Reuse hard routing and evidence gates for one role in a workflow DAG."""
+    _requirement(requirement)
+    require(requirement["paths"] == [DIRECT], "Workflow candidates require the direct path")
+    require(role in requirement["roles"], "Unknown routing role")
+    index, effective = _snapshot(snapshot)
+    skips, shadows = [], []
+    choices = _candidates(requirement, DIRECT, index, effective, snapshot, {}, skips, shadows)
+    candidates = [candidate for candidate in choices[role]
+                  if all(gate["passed"] for gate in candidate["gates"].values())]
+    candidates.sort(key=lambda candidate: (candidate["unit_id"], candidate["effort"]))
+    return {"candidates": candidates, "skipped": [item for item in skips if item["role"] == role]}

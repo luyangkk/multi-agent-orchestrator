@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Any, Callable
 
@@ -33,8 +34,17 @@ def _inventory_baseline(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def _git_baseline(ctx: dict[str, Any]) -> dict[str, Any]:
+    separate = set(ctx.get("git_excluded", []))
+    if separate:
+        probe = git.Git(ctx["root"])
+        original = (ctx["prior"] or {}).get("git", {}).get("base", "HEAD")
+        for path in separate:
+            existing = ctx["prior"] is None and os.path.lexists(os.path.join(ctx["root"], path))
+            if existing or probe.run("ls-tree", "-r", "-z", original, "--", path).stdout:
+                raise files.CollectionError("Separately collected Git outputs must not replace source files")
     return {"git": git.baseline(
-        ctx["root"], ctx["dispatch_id"], ctx["scope"], ctx["prior"], ctx["retry_of"], set(ctx["excluded"]),
+        ctx["root"], ctx["dispatch_id"], ctx["scope"], ctx["prior"], ctx["retry_of"],
+        set(ctx["excluded"]) | separate,
     )}
 
 
@@ -94,7 +104,8 @@ def _git_diff(ctx: dict[str, Any], item: dict[str, Any], dry: bool) -> dict[str,
         raise files.CollectionError("git_diff requires a git_worktree workspace")
     if "git_diff" not in ctx:
         ctx["git_diff"] = git.collect(
-            ctx["root"], saved, ctx["dispatch_id"], ctx["scope"], set(ctx["excluded"]), dry=dry,
+            ctx["root"], saved, ctx["dispatch_id"], ctx["scope"],
+            set(ctx["excluded"]) | set(ctx.get("git_excluded", [])), dry=dry,
         )
     payload = ctx["git_diff"]
     return _add_attribution(ctx, item, payload, payload["incremental"]["changes"])
@@ -151,6 +162,37 @@ def collector_for(item: dict[str, Any], claim: dict[str, Any] | None = None) -> 
         # A structured TaskSpec can still receive external observations without a local JSON source.
         return None
     return COLLECTORS.get(name)
+
+
+def git_exclusions(spec: dict[str, Any]) -> list[str]:
+    items = {item["id"]: item for item in spec["required_outcomes"]}
+    selected = None
+    for item in items.values():
+        requested = item.get("params", {}).get("exclude_outcomes")
+        if item["kind"] != "git_diff":
+            if requested is not None:
+                raise ValidationError("exclude_outcomes is only supported by git_diff")
+            continue
+        requested = [] if requested is None else requested
+        if not isinstance(requested, list) or len(requested) > 32 or any(
+            not isinstance(key, str) for key in requested
+        ) or len(set(requested)) != len(requested):
+            raise ValidationError("exclude_outcomes must list distinct required structured outcomes")
+        paths = []
+        for key in requested:
+            other = items.get(key, {})
+            path = other.get("params", {}).get("path")
+            if other.get("kind") != "structured" or not isinstance(path, str):
+                raise ValidationError("Git exclusions require separately collected structured outcomes with fixed paths")
+            relative = PurePosixPath(path)
+            if (not relative.parts or relative.is_absolute() or ".." in relative.parts
+                    or "\\" in path or "\0" in path or relative.parts[0].lower() == ".git" or str(relative) != path):
+                raise ValidationError("Separately collected outcome paths must be literal workspace-relative files")
+            paths.append(path)
+        if selected is not None and sorted(paths) != selected:
+            raise ValidationError("All Git collectors must use the same separately collected outcomes")
+        selected = sorted(paths)
+    return selected or []
 
 
 def capture(ctx: dict[str, Any]) -> dict[str, Any] | None:

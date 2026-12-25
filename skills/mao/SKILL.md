@@ -23,7 +23,7 @@ Use `mao` when it is installed, otherwise invoke the matching checkout's `/path/
 mao --version --json
 ```
 
-Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.2.1, use `uv tool install mao-orchestrator==0.2.1`, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
+Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.3.0, use `uv tool install mao-orchestrator==0.3.0`, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
 
 ### Run the offline demo
 
@@ -94,6 +94,81 @@ mao dispatch one --protocol outcome-v2 --agent codex --profile report \
 Declare each effect in the TaskSpec before dispatch. Plan it with `mao effect intent "$DISPATCH_ID" --effect "$EFFECT_ID" --idempotency-key "$KEY" --json`. Check the target, action, risk, and scope with the approving user before resolving its gate. Use the same key for `effect execute`, `effect readback`, and `effect reconcile`. Reconcile a lost or ambiguous response before retrying or settling. Use `effect compensate` only for a separately declared and approved compensation. Built-ins cover local mock, loopback HTTP, and a fixed sandboxed command fixture. Store references for provider credentials and keep the credential values out of specs, evidence, and logs.
 
 ## Prepare the task brief
+
+For ambiguous or multi-step work, first check for `workflow-v1` in the CLI
+capabilities. Keep clear small tasks on the existing short path; do not add a
+debate by default.
+
+### Adaptive workflow suggestions (`workflow-v1`)
+
+- Treat offline `mao workflow` planning commands as an advisory compiler, never
+  an execution or approval authority. They do not call models or change the state database.
+- Freeze the user's original request, approved scope/risk, and total budget in
+  an intent record. Use `workflow intake --input intent.json --json` to obtain a
+  task-compilation request. As coordinator, produce a contract from that request
+  and check every user requirement against its criteria. Validate with
+  `workflow plan --contract contract.json --intake intake.json --json`.
+- For nontrivial work, use `workflow request --contract contract.json --json`,
+  produce a structured proposal, then compile it with
+  `workflow plan --contract contract.json --proposal proposal.json --intake intake.json --json`.
+  Choose the smallest sufficient template: direct, parallel, deliberation,
+  investigation, or improvement. Only add nodes to resolve a concrete gap.
+- Keep independent first proposals blind. Cross-critiques must cite evidence
+  and a way to resolve disagreement. The adjudicator can request an experiment
+  rather than force a vote. Bound discussion with node/call/replan budgets.
+- Use `workflow bundle --plan plan.json --output-dir <new-directory> --json`
+  to write inspectable task artifacts. Review its registration argv before
+  creating the existing run/DAG. The bundle grants no writable paths, tools,
+  model budget, or approval; apply the normal decision card, selector, gates,
+  TaskSpec, and workspace rules.
+- Before each dispatch, generate `workflow context --plan plan.json --node <id>
+  --catalog catalog.json --snapshot snapshot.json --json`. Copy its `brief` into
+  that not-yet-started task's `TASK.md` only when `ready=true`. Refresh context
+  after upstream changes. Never edit a running task's brief. Pinned criteria
+  cannot be silently compressed; oversized required evidence needs an explicit
+  smaller faithful excerpt or a newly approved budget.
+- Build complete snapshots from actual dispatch/settlement observations.
+  Worker receipts alone are not `accepted`. `workflow tick` recommends ordinary
+  progress without a model call; use a new planner request only when needed.
+  Validate revised proposals with `workflow revise --plan ... --snapshot ...
+  --proposal ... --reason ...`. Reconcile the live DAG separately; a revision
+  file does not mutate running tasks. Confirm exit/effects before replacing
+  failed work, and preserve original authorship including retired attempts.
+- An all-accepted advisory snapshot is only a cue to inspect actual settlements.
+  Reviewer nodes produce evidence; they do not self-sign or spawn an infinite
+  reviewer chain. Normal independent coordinator settlement still controls
+  completion. See `docs/adaptive-workflows.md` in a matching checkout.
+- When `workflow-live-v1` is available, prefer `workflow register` with reviewed
+  principal/adapter assignments and a request ID over manually replaying bundle
+  argv. `workflow observe --run <id>` derives snapshots from actual SQLite state;
+  do not fabricate accepted states from receipts. `workflow advance` recommends
+  next actions without dispatching. Bind TaskSpecs/workspaces and use normal
+  routing, quotas, permission gates, and dispatch separately.
+- Apply managed revisions with `workflow reconcile` and the exact last observed
+  `state_digest`. Stale state, open gates, protected TaskSpecs, or out-of-band
+  graph changes require a fresh inspection, not a bypass. Use new identities for
+  failed replacements; preserve retired authors and spent attempts. `workflow
+  watch` only monitors a bounded number of times; it does not start agents.
+- Ask workers to use the context's structured result format. Run `workflow
+  feedback` to check criterion coverage and identify unresolved findings. Feed
+  those specific findings into a bounded revision, not the entire conversation.
+  Valid JSON and self-reported passes are not evidence of acceptance; reproduce
+  checks independently and preserve the normal outcome-v2 settlement boundary.
+- `workflow-auto-v1` adds `workflow run` only for an explicitly approved,
+  contract-digest-bound policy with `--execute`. This command can spend quota and
+  launch workers; never substitute it for `advance` or `watch` without approval.
+  Use only allowlisted registry units and an independently trusted verifier,
+  preserve command journals when resuming, and inspect the returned status.
+  Local source editing requires the extra `workspace` policy, original path
+  grants, immutable base commit and explicit temporary-ref approval; code is
+  delivered from isolated worktrees, never automatically merged or pushed.
+  A native `planner.gateway` may select an explicit OpenAI/Anthropic model and
+  an environment-variable credential name. It cannot replace the independent
+  verifier. No gateway silently retries, changes models or supplies credentials.
+  Real-provider pilots and remote effects need separate authorization and
+  evidence. See `docs/autonomous-workflows.md`.
+
+### Materialize the approved brief
 
 - Start or reuse a named session with `mao run create --name "<name>" --objective "<goal>" --json`.
 

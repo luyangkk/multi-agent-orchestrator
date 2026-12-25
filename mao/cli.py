@@ -55,6 +55,7 @@ from mao.models import (
     read_bounded_utf8_fd,
 )
 from mao.one import CAPABILITIES, FINISH_STATUSES, dispatch_one, finish_dispatch
+from mao.orchestration import cli as workflow_cli
 from mao.preflight import DEFAULT_TTL, preflight
 from mao.probes import (
     DEFAULT_BETA_L_DROP_THRESHOLD,
@@ -465,6 +466,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     sub = parser.add_subparsers(dest="group")
+    workflow_cli.add_parsers(sub, common)
 
     # ---- routing ----
     p_plan = sub.add_parser("plan", parents=[common], help="Rank offline routing plans.")
@@ -3535,6 +3537,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.group == "workflow":
+            result = workflow_cli.handle(args, _routing_file, _resolve_state_dir(getattr(args, "state_dir", None)))
+            _print_output(result, as_json=as_json)
+            return 0
         if args.group == "plan":
             result = plan(_routing_file(args.requirement), args.strategy_version, _routing_file(args.snapshot))
             print(json.dumps(result, sort_keys=True, allow_nan=False, indent=2))

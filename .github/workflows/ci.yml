@@ -43,7 +43,9 @@ jobs:
       - name: Verify packaging (Python 3.12 only)
         if: matrix.python-version == '3.12'
         run: |
+          python -m pip install "setuptools>=61" wheel
           python -m pip install -e .
           mao --version
+          python scripts/validate-workflow-package.py --output-dir "$RUNNER_TEMP/mao-package-validation"
       - name: Run tests
         run: python -m unittest discover -s tests

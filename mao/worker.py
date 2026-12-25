@@ -310,6 +310,7 @@ class WorkerManager:
         dry_run: bool = False,
         override_prior_worker: bool = False,
         on_worker_registered: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], None] | None = None,
+        on_before_worker_commit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Validate safety rules, create a dispatch, and launch a supervised headless worker."""
         if not isinstance(timeout_sec, int) or isinstance(timeout_sec, bool) or timeout_sec <= 0:
@@ -526,19 +527,21 @@ class WorkerManager:
                 "launch_spec": rendered,
             }
 
-        def _bind_worktree(conn: Any, disp: dict[str, Any], wrk: dict[str, Any]) -> None:
-            assert worktree_id is not None
-            claim = claim_worktree_conn(
-                self.store,
-                conn,
-                worktree_id,
-                task_id=task_id,
-                dispatch_id=disp["dispatch_id"],
-            )
-            conn.execute(
-                "UPDATE workers SET worktree_claim_id = ? WHERE worker_id = ?",
-                (claim["claim_id"], wrk["worker_id"]),
-            )
+        def _before_commit(conn: Any, disp: dict[str, Any], wrk: dict[str, Any]) -> None:
+            if worktree_id is not None:
+                claim = claim_worktree_conn(
+                    self.store,
+                    conn,
+                    worktree_id,
+                    task_id=task_id,
+                    dispatch_id=disp["dispatch_id"],
+                )
+                conn.execute(
+                    "UPDATE workers SET worktree_claim_id = ? WHERE worker_id = ?",
+                    (claim["claim_id"], wrk["worker_id"]),
+                )
+            if on_before_worker_commit is not None:
+                on_before_worker_commit()
 
         # Atomically claim dispatch, register worker, and (if opt-in) claim worktree in one BEGIN IMMEDIATE transaction
         # so concurrent worker starts cannot launch duplicate agents or competing writers.
@@ -552,7 +555,7 @@ class WorkerManager:
             protocol=protocol,
             spec_version=spec_version,
             workspace_id=workspace_id,
-            on_before_commit=_bind_worktree if worktree_id is not None else None,
+            on_before_commit=_before_commit if worktree_id is not None or on_before_worker_commit else None,
         )
         real_dispatch_id = dispatch["dispatch_id"]
         spec = spec_holder[0]
