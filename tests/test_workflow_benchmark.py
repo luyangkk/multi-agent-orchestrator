@@ -133,6 +133,8 @@ class BenchmarkTests(unittest.TestCase):
                              acceptance=[{"id": "pilot-complex", "description": LEDGER_REQUEST}])
         self.contract["signals"]["parallelizable"] = True
         self.contract["budget"].update(max_agent_calls=4, max_replans=0)
+        # Use timed polls so a fast CI runner cannot exhaust the step cap while the fake I/O sleeps.
+        self.policy["launch"].update(poll_interval=1, max_steps=30)
         self.suite["cases"][0]["id"] = "ledger"
         self.suite["arms"][0] = {"id": "fixed", "planning": {"mode": "fixed", "template": "parallel"}}
         self.suite["auditor"]["mode"] = "blind_report"
