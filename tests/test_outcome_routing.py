@@ -1,4 +1,4 @@
-"""Exercise outcome-v2 profiles, settlement and routing with local fixtures."""
+"""Exercise outcome profiles, settlement and routing with local fixtures."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ class OutcomeRoutingTest(RoutingTest):
         return self.store.create_task(dispatch["run_id"], "dependent", str(brief),
                                       depends_on=[dispatch["task_id"]])["task_id"]
 
-    def local_attempt(self, name, profile, *, root=None, partial=False, effects=()):
+    def local_attempt(self, name, profile, *, root=None, partial=False, effects=(), binary=None):
         spec = self.cli("task", "profile", "render", profile, "--workspace-id", name)
         self.store.create_run(name, run_id=name)
         task_dir = self.root / f"task-{name}"
@@ -71,30 +71,20 @@ class OutcomeRoutingTest(RoutingTest):
         brief = task_dir / "TASK.md"
         brief.write_text("PARTIAL fixture\n" if partial else "Fixture task\n")
         workspace = root or task_dir
-        result = workspace / ("code.txt" if profile == "coding" else "result.md")
+        result_name = "code.txt" if profile == "coding" else (
+            "result.json" if spec["required_outcomes"][0]["kind"] == "structured" else "result.md"
+        )
+        result = workspace / result_name
         task = self.store.create_task(name, name, str(brief), result_file=str(result))
         spec["effects"] = list(effects)
         self.cli("task", "spec", "set", task["task_id"], "--value", json.dumps(spec))
         self.cli("workspace", "register", name, "--kind", spec["workspace"]["kind"], "--root", str(workspace))
-        result = self.cli("worker", "start", "--task", task["task_id"], "--agent", "codex", "--binary",
-                          str(self.binary), "--protocol", "outcome-v2", "--workspace-id", name, "--wait")
-        self.assertEqual(result["worker"]["exit_code"], 0)
-        self.assertEqual(self.cli("outcome", "ingest", result["dispatch"]["dispatch_id"])["state"], "pending")
-        return result["dispatch"]
-
-    def one_attempt(self, profile):
-        args = ("dispatch", "one", "--protocol", "outcome-v2", "--profile", profile, "--agent", "codex",
-                "--binary", str(self.binary), "--text", "Fixture task", "--wait", "--request-id", f"one-{profile}")
-        result = self.cli(*args)
-        self.assertEqual(result, self.cli(*args))
-        self.assertEqual(result["protocol"], "outcome-v2")
-        self.assertEqual(result["profile"], profile)
-        self.assertIn("outcome ingest", result["next_command"])
-        self.assertTrue(Path(result["result_file"]).is_file())
-        self.assertTrue(Path(result["outcome_file"]).is_file())
-        self.assertEqual(self.cli("outcome", "ingest", result["dispatch_id"])["state"], "pending")
-        self.assertEqual(len(self.store.list_dispatches(task_id=result["task_id"])), 1)
-        return result
+        launched = self.cli("worker", "start", "--task", task["task_id"], "--agent", "codex", "--binary",
+                            str(binary or self.binary), "--workspace-id", name, "--wait")
+        if binary is None:
+            self.assertEqual(launched["worker"]["exit_code"], 0)
+            self.assertEqual(self.cli("outcome", "ingest", launched["dispatch"]["dispatch_id"])["state"], "pending")
+        return launched["dispatch"], launched["worker"], launched.get("launch_spec")
 
     def coding_workspace(self):
         repo = self.root / "repo"
@@ -131,15 +121,14 @@ class OutcomeRoutingTest(RoutingTest):
     def test_local_profile_matrix_requires_finish_for_dag_and_routing_evidence(self):
         for profile, collector in (("report", "file_set"), ("coding", "git_diff"), ("review", "structured")):
             with self.subTest(profile=profile):
-                dispatch = (self.local_attempt("coding", profile, root=self.coding_workspace())
-                            if profile == "coding" else self.one_attempt(profile))
+                dispatch, _, _ = self.local_attempt(
+                    profile, profile, root=self.coding_workspace() if profile == "coding" else None,
+                )
                 key = dispatch["dispatch_id"]
                 downstream = self.add_downstream(dispatch)
                 self.assertEqual(self.store.get_receipt(key)["verification_status"], "unverified")
                 self.assertEqual(self.store.get_outcome(key)["state"], "pending")
                 self.attribute(key, profile)
-                with self.assertRaisesRegex(ConflictError, "independent outcome settlement"):
-                    evidence.record_verdict(self.store, dispatch_id=key, dimension=BUILD, verdict="verified")
                 self.assertEqual(self.routing_stats(profile), {})
                 seal = self.observe_and_review(key, collector)
                 self.assertEqual(self.routing_stats(profile), {})
@@ -158,7 +147,7 @@ class OutcomeRoutingTest(RoutingTest):
         for name, partial, blocked_by in (("partial", True, "Completion 'partial'"),
                                           ("unknown", False, "independent reconciliation")):
             with self.subTest(name=name):
-                dispatch = self.local_attempt(name, "report", partial=partial, effects=[] if partial else [effect])
+                dispatch, _, _ = self.local_attempt(name, "report", partial=partial, effects=[] if partial else [effect])
                 key = dispatch["dispatch_id"]
                 downstream = self.add_downstream(dispatch)
                 self.attribute(key, "report")
@@ -174,20 +163,18 @@ class OutcomeRoutingTest(RoutingTest):
                 self.assertEqual(self.store.get_task(downstream)["status"], "pending")
                 self.assertEqual(self.store.get_workspace(name)["claims"][0]["state"], "active")
 
-    def test_one_v2_wait_reports_abnormal_exit(self):
+    def test_wait_reports_abnormal_exit(self):
         self.binary.write_text(f"#!{sys.executable}\nraise SystemExit(23)\n")
-        result = self.cli("dispatch", "one", "--protocol", "outcome-v2", "--profile", "report", "--agent", "codex",
-                          "--binary", str(self.binary), "--text", "Fixture", "--wait")
-        self.assertEqual(self.store.get_worker(result["dispatch_id"])["exit_code"], 23)
-        self.assertEqual(result["status"], "failed")
-        self.assertIn("worker read", result["next_command"])
+        dispatch, worker, _ = self.local_attempt("abnormal", "report", binary=self.binary)
+        self.assertEqual(worker["exit_code"], 23)
+        self.assertEqual(self.store.get_worker(dispatch["dispatch_id"])["exit_code"], 23)
+        self.assertEqual(dispatch["status"], "unverified")
 
-    def test_one_v2_finish_completes_the_single_task_run(self):
-        dispatch = self.one_attempt("report")
+    def test_finish_completes_the_single_task_run(self):
+        dispatch, _, launch = self.local_attempt("finish-single", "report")
         key = dispatch["dispatch_id"]
-        receipt = Path(dispatch["receipt_file"])
+        receipt = Path(launch["receipt_file"])
         self.assertEqual(receipt.parent, self.state.resolve() / "protocols" / key)
-        self.assertIn(str(receipt), (Path(dispatch["task_dir"]) / "TASK.md").read_text())
         self.assertTrue(receipt.is_file())
         seal = self.observe_and_review(key, "file_set")
         args = ("dispatch", "finish", key, "--seal", seal, "--notes", "Independent fixture review")
@@ -196,8 +183,8 @@ class OutcomeRoutingTest(RoutingTest):
         self.assertTrue(finished["run_completed"])
         self.assertEqual(self.cli(*args), finished)
 
-    def test_one_v2_finish_replays_after_run_completion_conflict(self):
-        dispatch = self.one_attempt("report")
+    def test_finish_replays_after_run_completion_conflict(self):
+        dispatch, _, _ = self.local_attempt("finish-replay", "report")
         key, run_id = dispatch["dispatch_id"], dispatch["run_id"]
         seal = self.observe_and_review(key, "file_set")
         args = ("dispatch", "finish", key, "--seal", seal, "--notes", "Independent fixture review")
@@ -213,8 +200,8 @@ class OutcomeRoutingTest(RoutingTest):
         self.assertEqual(replayed, {**finished, "run_completed": True})
         self.assertEqual(self.store.get_run(run_id)["status"], "completed")
 
-    def test_rejected_v2_shadow_sample_is_refuted(self):
-        dispatch = self.one_attempt("report")
+    def test_rejected_shadow_sample_is_refuted(self):
+        dispatch, _, _ = self.local_attempt("rejected-shadow", "report")
         key = dispatch["dispatch_id"]
         req = {**requirement(), "task_family": "report",
                "task_spec": task_profiles.render_profile("report", dispatch["task_id"])}
@@ -224,11 +211,11 @@ class OutcomeRoutingTest(RoutingTest):
             actual_path=picked["PICK"]["path"], actual_roles=picked["PICK"]["roles"],
         )
         self.store.reject_dispatch(key, reason="independently rejected")
-        with self.assertRaisesRegex(ConflictError, "recorded outcome-v2 settlement"):
+        with self.assertRaisesRegex(ConflictError, "recorded settlement"):
             record_outcome(self.store, comparison["comparison_id"], outcome="unverified")
         self.assertEqual(record_outcome(self.store, comparison["comparison_id"], outcome="refuted")["outcome"], "refuted")
 
-    def test_profiles_and_v2_plan_shadow_metadata_and_freeze(self):
+    def test_profiles_and_plan_shadow_metadata_and_freeze(self):
         names = {"report", "coding", "batch", "review", "ops", "comms", "media", "long-running"}
         self.assertEqual(set(self.cli("task", "profile", "list")["profiles"]), names)
         for name in names:
@@ -257,7 +244,7 @@ class OutcomeRoutingTest(RoutingTest):
         self.assertIsNone(matched["actual_dispatch"])
         self.assertEqual(self.store.list_dispatches(), [])
 
-        dispatch = self.local_attempt("planned", "report")
+        dispatch, _, _ = self.local_attempt("planned", "report")
         key = dispatch["dispatch_id"]
         planned = plan(req, "v2", pair())
         roles = planned["PICK"]["roles"]
@@ -271,7 +258,7 @@ class OutcomeRoutingTest(RoutingTest):
         match = record_comparison(self.store, plan_data=picked, **actual)
         self.assertTrue(match["exact_match"])
         self.assertEqual(show_comparison(self.store, match["comparison_id"]), match)
-        with self.assertRaisesRegex(ConflictError, "recorded outcome-v2 settlement"):
+        with self.assertRaisesRegex(ConflictError, "recorded settlement"):
             record_outcome(self.store, match["comparison_id"], outcome="verified")
         seal = self.observe_and_review(key, "file_set")
         self.cli("dispatch", "finish", key, "--seal", seal, "--notes", "Independent fixture review")

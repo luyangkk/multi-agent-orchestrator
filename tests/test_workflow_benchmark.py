@@ -9,10 +9,10 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from mao import registry
+from mao import registry, task_profiles
 from mao.db import MaoStore
 from mao.errors import BlockedError, ValidationError
-from mao.one import dispatch_one
+from mao.worker import WorkerManager
 from mao.orchestration.automation_io import execute_json, read_json
 from mao.orchestration.benchmark import _blind_report, _validate_audit, run_benchmark, summarize, validate_suite
 from mao.orchestration.context import build_context
@@ -155,21 +155,32 @@ class BenchmarkTests(unittest.TestCase):
         with patch.dict(os.environ, MAO_PILOT_TEST_MARKER="synthetic-env", MAO_PILOT_LEDGER_WAIT="1"):
             for arm, brief in (("legacy", plain), ("compile-only", compiled)):
                 state_dir = self.root / arm
-                trial = dispatch_one(
-                    state_dir, agent="codex", model="worker-a", effort=None, text=brief,
-                    demo=False, slug="ledger", command=None, request_id="ledger-once", wait=True,
-                    timeout=self.policy["launch"]["timeout_sec"], stall_timeout=self.policy["launch"]["stall_timeout_sec"],
-                    protocol="outcome-v2", profile="report",
-                )
-                self.assertEqual(trial["status"], "unverified", trial)
                 store = MaoStore(state_dir)
-                self.assertEqual(len(store.list_dispatches(run_id=trial["run_id"])), 1)
-                dispatch_id = trial["dispatch_id"]
+                task_dir = self.root / f"trial-{arm}"
+                task_dir.mkdir()
+                brief_path = task_dir / "TASK.md"
+                brief_path.write_text(brief, encoding="utf-8")
+                result_path = task_dir / "result.md"
+                run = store.create_run(f"benchmark-{arm}", run_id=f"run-{arm}")
+                task = store.create_task(run["run_id"], "ledger", str(brief_path), task_dir=str(task_dir),
+                                         result_file=str(result_path))
+                spec = task_profiles.render_profile("report", task["task_id"])
+                store.set_task_spec(task["task_id"], spec)
+                store.register_workspace(task["task_id"], "task_dir", str(task_dir))
+                launched = WorkerManager(store).start_worker(
+                    task["task_id"], adapter="codex", model="worker-a",
+                    workspace_id=task["task_id"], wait=True,
+                    timeout_sec=self.policy["launch"]["timeout_sec"],
+                    stall_timeout_sec=self.policy["launch"]["stall_timeout_sec"],
+                )
+                dispatch_id = launched["dispatch"]["dispatch_id"]
+                self.assertEqual(launched["dispatch"]["status"], "unverified", launched)
+                self.assertEqual(len(store.list_dispatches(run_id=run["run_id"])), 1)
                 store.ingest_outcome(dispatch_id)
                 store.collect_outcome(dispatch_id)
                 subject = store.get_outcome(dispatch_id)["subject_digest"]
                 payload = {"acceptance": self.contract["acceptance"],
-                           "report": read_json(Path(trial["result_file"]))["summary"]}
+                           "report": read_json(result_path)["summary"]}
                 request = {"phase": "benchmark_blind_report", "subject_digest": digest(payload), **payload}
                 auditor = self.suite["auditor"]
                 audit = execute_json(auditor["command"], request, self.root, auditor["timeout_sec"])
@@ -180,7 +191,7 @@ class BenchmarkTests(unittest.TestCase):
                 store.finish_outcome_dispatch(dispatch_id, seal=store.get_outcome(dispatch_id)["candidate_seal"],
                                               notes=audit["evidence"])
                 store.verify_settled_outcome(dispatch_id)
-                waits_by_arm[arm] = wait_span(store, trial["run_id"])
+                waits_by_arm[arm] = wait_span(store, run["run_id"])
             report = self.run_suite()
         self.assertEqual(report["status"], "finished", report)
         for row in report["rows"]:

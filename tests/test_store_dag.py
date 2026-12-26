@@ -11,6 +11,8 @@ from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, CycleError, NotFoundError, ValidationError
 from mao.models import utc_today_str
 
+from tests.dispatch_fixtures import claim_receipt, finish_report, new_dispatch
+
 
 class TestStoreRunsAndPersistence(unittest.TestCase):
     """Run lifecycle, counts, duplicate ID rejection, and restart persistence."""
@@ -60,7 +62,7 @@ class TestStoreRunsAndPersistence(unittest.TestCase):
         t_c = self.store.create_task("run-alpha", "task-c", self._brief("c/TASK.md"), task_id="t-c")
         self.store.create_gate(t_c["task_id"], "Approve budget?", options=["yes", "no"], category="spending")
 
-        d_a = self.store.create_dispatch(t_a["task_id"])
+        d_a = new_dispatch(self.store, t_a["task_id"], read=True)
         self.store.register_worker(
             d_a["dispatch_id"],
             adapter="generic",
@@ -97,13 +99,14 @@ class TestStoreRunsAndPersistence(unittest.TestCase):
         t2 = self.store.create_task(
             run["run_id"], "step-2", self._brief("s2/TASK.md"), depends_on=["s1"], task_id="s2"
         )
-        d1 = self.store.create_dispatch(t1["task_id"])
-        self.store.record_receipt(
-            d1["dispatch_id"],
+        d1 = new_dispatch(self.store, t1["task_id"])
+        claim_receipt(
+            self.store, d1["dispatch_id"],
             "succeeded",
             "Step 1 finished",
             files_changed=["out.txt"],
         )
+        finish_report(self.store, d1)
         gate = self.store.create_gate(t2["task_id"], "Proceed?", options=["go", "stop"])
 
         # Simulate process restart with a brand new MaoStore pointing to same state_dir
@@ -138,8 +141,14 @@ class TestTaskDAG(unittest.TestCase):
         return str(path)
 
     def _complete_task(self, task_id: str, summary: str = "Done") -> dict:
-        disp = self.store.create_dispatch(task_id)
-        return self.store.record_receipt(disp["dispatch_id"], "succeeded", summary)
+        disp = new_dispatch(self.store, task_id)
+        claim_receipt(self.store, disp["dispatch_id"], "succeeded", summary)
+        return finish_report(self.store, disp)
+
+    def _reject_for_retry(self, dispatch):
+        dispatch_id = dispatch["dispatch_id"]
+        self.store.reject_dispatch(dispatch_id, reason="Fixture rejection")
+        self.store.release_workspace(dispatch["workspace_id"], dispatch_id, dispatch["generation"])
 
     def test_initial_task_readiness_states(self) -> None:
         t_no_deps = self.store.create_task(self.run["run_id"], "a", self._brief("a"), task_id="A")
@@ -216,15 +225,16 @@ class TestTaskDAG(unittest.TestCase):
             self.run["run_id"], "down", self._brief("down"), depends_on=["UP"], task_id="DOWN"
         )
 
-        d1 = self.store.create_dispatch("UP")
-        res_fail = self.store.record_receipt(d1["dispatch_id"], "failed", "Upstream crashed")
+        d1 = new_dispatch(self.store, "UP")
+        res_fail = claim_receipt(self.store, d1["dispatch_id"], "failed", "Upstream crashed")
         self.assertEqual(res_fail["unblocked_tasks"], [])
+        self._reject_for_retry(d1)
         self.assertEqual(self.store.get_task("UP")["status"], "failed")
         self.assertEqual(self.store.get_task("DOWN")["status"], "pending")
 
         # Retrying UP and succeeding promotes DOWN
         d2 = self.store.create_dispatch("UP", retry_of=d1["dispatch_id"], change_summary="Fixed bug")
-        res_ok = self.store.record_receipt(d2["dispatch_id"], "succeeded", "Upstream recovered")
+        res_ok = finish_report(self.store, d2)
         self.assertEqual(res_ok["unblocked_tasks"], ["DOWN"])
         self.assertEqual(self.store.get_task("DOWN")["status"], "ready")
 
@@ -306,6 +316,11 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def _reject_for_retry(self, dispatch):
+        dispatch_id = dispatch["dispatch_id"]
+        self.store.reject_dispatch(dispatch_id, reason="Fixture rejection")
+        self.store.release_workspace(dispatch["workspace_id"], dispatch_id, dispatch["generation"])
+
     def test_deterministic_ids_retry_chain_and_task_dir_reuse(self) -> None:
         task = self.store.create_task(
             self.run["run_id"],
@@ -316,7 +331,7 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
         )
         today = utc_today_str()
 
-        d1 = self.store.create_dispatch(task["task_id"])
+        d1 = new_dispatch(self.store, task["task_id"])
         self.assertRegex(d1["dispatch_id"], rf"^{re.escape(today)}-report-01-[0-9a-f]{{8}}$")
         self.assertRegex(d1["launch_token"], r"^[0-9a-f]{32}$")
         self.assertEqual(d1["attempt"], 1)
@@ -325,7 +340,7 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
         self.assertEqual(d1["task_dir"], str(self.task_dir))
 
         # Fail attempt 1
-        self.store.record_receipt(d1["dispatch_id"], "failed", "Timed out on section 3")
+        self._reject_for_retry(d1)
 
         # Attempt 2 with explicit retry_of and change_summary
         d2 = self.store.create_dispatch(
@@ -343,7 +358,7 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
         self.assertEqual(d2["retry_chain"], [d1["dispatch_id"], d2["dispatch_id"]])
 
         # Fail attempt 2
-        self.store.record_receipt(d2["dispatch_id"], "failed", "Partial failure")
+        self._reject_for_retry(d2)
 
         # Attempt 3 without explicit retry_of auto-links to attempt 2
         d3 = self.store.create_dispatch(
@@ -369,7 +384,32 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
             self.run["run_id"], "other", str(other_brief), task_id="t-other"
         )
         with self.assertRaises(ValidationError):
-            self.store.create_dispatch(other["task_id"], retry_of=d1["dispatch_id"])
+            new_dispatch(self.store, other["task_id"], retry_of=d1["dispatch_id"])
+
+    def test_three_operational_failures_require_reopen_before_retry(self) -> None:
+        task = self.store.create_task(self.run["run_id"], "breaker", str(self.brief_path))
+        task_id = task["task_id"]
+        dispatch = new_dispatch(self.store, task_id, read=True)
+        for failures in range(1, 4):
+            dispatch_id = dispatch["dispatch_id"]
+            self.store.register_worker(
+                dispatch_id, adapter="generic", workdir=dispatch["task_dir"], command=["fixture"],
+                log_file=str(self.tmp_dir / f"attempt-{failures}.log"), status="running",
+            )
+            claim_receipt(self.store, dispatch_id, "failed", "Worker claim")
+            ended = self.store.settle_worker_and_dispatch(
+                dispatch_id, "timed_out", termination_reason="timeout",
+                exit_confirmed_at="2026-12-18T01:00:00Z",
+            )
+            self.assertEqual(ended["dispatch"]["failure_count"], failures)
+            self._reject_for_retry(dispatch)
+            if failures < 3:
+                dispatch = self.store.create_dispatch(task_id, retry_of=dispatch_id)
+        self.assertEqual(self.store.get_dispatch(dispatch_id)["status"], "circuit_broken")
+        with self.assertRaises(BlockedError):
+            self.store.create_dispatch(task_id, retry_of=dispatch_id)
+        self.store.reopen_task(task_id, notes="Fixed the runtime issue")
+        self.assertEqual(self.store.create_dispatch(task_id)["failure_count"], 0)
 
     def test_dispatch_guards_and_stale_receipt_rejection(self) -> None:
         t_up = self.store.create_task(
@@ -388,13 +428,14 @@ class TestDispatchAndRetrySemantics(unittest.TestCase):
             self.store.create_dispatch(t_down["task_id"])
 
         # Create dispatch 1, then supersede with dispatch 2 -> stale d1 cannot settle task
-        d1 = self.store.create_dispatch(t_up["task_id"])
+        d1 = new_dispatch(self.store, t_up["task_id"])
+        self._reject_for_retry(d1)
         d2 = self.store.create_dispatch(t_up["task_id"], retry_of=d1["dispatch_id"])
         with self.assertRaises(ConflictError):
-            self.store.record_receipt(d1["dispatch_id"], "succeeded", "Late stale receipt")
+            claim_receipt(self.store, d1["dispatch_id"], "succeeded", "Late stale receipt")
 
         # Settle d2 -> task is now completed -> further dispatch rejected with ConflictError
-        self.store.record_receipt(d2["dispatch_id"], "succeeded", "Fresh receipt")
+        finish_report(self.store, d2)
         self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "completed")
         with self.assertRaises(ConflictError):
             self.store.create_dispatch(t_up["task_id"])

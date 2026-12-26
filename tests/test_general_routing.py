@@ -22,8 +22,9 @@ from mao.cli import main
 from mao.db import MaoStore, _SCHEMA_STATEMENTS
 from mao.errors import BlockedError, ConflictError, MaoError, SafetyError
 from mao.failures import classify_failure
-from mao.models import FAILURE_CLASSES, SCHEMA_VERSION
+from mao.models import FAILURE_CLASSES
 from mao.preflight import preflight
+from tests.dispatch_fixtures import claim_receipt, new_dispatch
 
 
 class RoutingTest(unittest.TestCase):
@@ -191,12 +192,17 @@ class LedgerTest(RoutingTest):
         self.store.create_run("examples", run_id="run")
 
     def dispatch(self, name):
-        task = self.store.create_task("run", name, str(self.root / "TASK.md"))
-        return self.store.create_dispatch(task["task_id"], dispatch_id=name)["dispatch_id"]
+        folder = self.root / f"task-{name}"
+        folder.mkdir()
+        brief = folder / "TASK.md"
+        brief.write_text("Fixture brief")
+        task = self.store.create_task("run", name, str(brief))
+        return new_dispatch(self.store, task["task_id"], dispatch_id=name, read=True)["dispatch_id"]
 
     def worker(self, name):
+        dispatch_id = self.dispatch(name)
         return self.store.register_worker(
-            self.dispatch(name), adapter="generic", workdir=str(self.root), command=["true"],
+            dispatch_id, adapter="generic", workdir=self.store.get_dispatch(dispatch_id)["task_dir"], command=["true"],
             log_file=str(self.root / (name + ".log")),
         )["worker_id"]
 
@@ -223,11 +229,12 @@ class LedgerTest(RoutingTest):
         ]:
             worker = self.worker(name)
             settled = self.store.settle_worker_and_dispatch(
-                worker, "timed_out" if name == "late" else "exited", dispatch_status="failed",
-                termination_reason=reason, increment_failure=True, circuit_break_threshold=1,
+                worker, "timed_out" if name == "late" else "exited",
+                termination_reason=reason,
             )
-            self.assertEqual(settled["dispatch"]["status"], "circuit_broken")
-            self.assertFalse(self.store.claim_dispatch_terminal(name, "failed")[0])
+            self.assertEqual(settled["dispatch"]["status"], "unverified")
+            self.assertEqual(settled["dispatch"]["failure_count"], 1)
+            self.assertFalse(self.store.settle_worker_and_dispatch(worker, "exited")["claimed_worker"])
             rows = self.store.list_failures(dispatch_id=name)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["failure_class"], expected)
@@ -268,88 +275,27 @@ class LedgerTest(RoutingTest):
         rows = self.store.list_failures(dispatch_id="refused")
         self.assertEqual([row["failure_class"] for row in rows], ["TRUNCATION"])
 
-    def test_explicit_failed_receipt_does_not_guess_quality_or_increment_breaker(self):
-        for name, message, expected in [
-            ("quota", "quota exceeded PRIVATE", "QUOTA"),
-            ("429", "API error 429", "QUOTA"),
-            ("infra", "Permission denied", "INFRA"),
-            ("late", "Operation timed out", "TRUNCATION"),
-            ("bug", "tests failed", None),
-        ]:
-            self.store.record_receipt(self.dispatch(name), "failed", message)
-            self.assertEqual(self.store.get_dispatch(name)["failure_count"], 0)
-            rows = self.store.list_failures(dispatch_id=name)
-            if expected:
-                self.assertEqual(rows[0]["source"], "receipt")
-                self.assertEqual(rows[0]["failure_class"], expected)
-                self.assertNotIn("PRIVATE", json.dumps(rows))
-            else:
-                self.assertFalse(rows)
-        self.store.record_receipt(self.dispatch("ok"), "succeeded", "fixed HTTP 429")
-        self.assertFalse(self.store.list_failures(dispatch_id="ok"))
+    def test_worker_receipt_text_does_not_supply_a_failure_signal(self):
+        for name, status, message in (
+            ("quota", "failed", "reported API error 429"),
+            ("infra", "failed", "reported permission denied"),
+            ("late", "failed", "reported operation timed out"),
+            ("ok", "succeeded", "reported HTTP 429 fixed"),
+        ):
+            dispatch_id = self.dispatch(name)
+            claim_receipt(self.store, dispatch_id, status, message)
+            self.assertEqual(self.store.get_dispatch(dispatch_id)["failure_count"], 0)
+            self.assertFalse(self.store.list_failures(dispatch_id=dispatch_id))
 
     def test_ledger_rolls_back_with_settlement(self):
-        self.dispatch("retry")
+        worker = self.worker("retry")
         with self.assertRaises(RuntimeError):
             with self.store._connect(write=True):
-                self.store.claim_dispatch_terminal("retry", "failed", last_failure="HTTP 429")
-                self.assertEqual(self.store.list_failures()[0]["failure_class"], "QUOTA")
+                self.store.settle_worker_and_dispatch(worker, "exited", termination_reason="spawn_failed")
+                self.assertEqual(self.store.list_failures()[0]["failure_class"], "INFRA")
                 raise RuntimeError("rollback")
         self.assertEqual(self.store.get_dispatch("retry")["status"], "created")
         self.assertEqual(self.store.list_failures(), [])
-
-    def v6_fixture(self):
-        # v7 only adds three tables and their indexes. Strip all of them to get
-        # a populated v6 WAL database, including provenance and a real receipt.
-        self.worker("legacy")
-        self.store.record_receipt("legacy", "succeeded", "original")
-        settle_exited_worker(self.store, worker_id="wrk-legacy", exit_code=0)
-        with closing(sqlite3.connect(self.store.db_path)) as conn:
-            conn.executescript("""
-                DROP TABLE failure_ledger;
-                DROP TABLE pool_reservations;
-                DROP TABLE quota_pools;
-                PRAGMA user_version = 6;
-            """)
-            return self.snapshot(conn)
-
-    @staticmethod
-    def snapshot(conn):
-        return {
-            table: conn.execute(f"SELECT * FROM {table}").fetchall()
-            for table in ("runs", "tasks", "dispatches", "workers", "receipts", "messages")
-        }
-
-    def test_v6_migration_preserves_rows_and_is_idempotent(self):
-        original = self.v6_fixture()
-        self.assertTrue(all(original.values()))
-        dry_run = MaoStore.inspect_upgrade_conflicts(self.state)
-        self.assertEqual(dry_run["schema_version"], 6)
-        self.assertEqual(dry_run["missing_tables"], ["failure_ledger", "pool_reservations", "quota_pools"])
-        upgraded = MaoStore(self.state)
-        entry = upgraded.record_failure("QUALITY", "review result", dispatch_id="legacy")
-        upgraded.create_pool("demo", 1)
-        upgraded.reserve_pool("demo", "plan")
-        reopened = MaoStore(self.state)
-        self.assertEqual(reopened.list_failures(), [entry])
-        self.assertEqual(reopened.get_pool("demo")["active_units"], 1)
-        with closing(sqlite3.connect(reopened.db_path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
-            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(self.snapshot(conn), original)
-        self.assertTrue(MaoStore.inspect_upgrade_conflicts(self.state)["already_current"])
-
-    def test_incomplete_migration_never_stamps_version_and_recovery_works(self):
-        original = self.v6_fixture()
-        incomplete = tuple(sql for sql in _SCHEMA_STATEMENTS if "idx_pool_active" not in sql)
-        with mock.patch("mao.db._SCHEMA_STATEMENTS", incomplete), self.assertRaises(MaoError):
-            MaoStore(self.state)
-        before = MaoStore.inspect_upgrade_conflicts(self.state)
-        self.assertEqual(before["schema_version"], 6)
-        self.assertEqual(len(before["missing_tables"]), 3)
-        self.assertEqual(self.cli("db", "recover-upgrade")["schema_version"], SCHEMA_VERSION)
-        with closing(sqlite3.connect(self.store.db_path)) as conn:
-            self.assertEqual(self.snapshot(conn), original)
 
 
 class PoolTest(RoutingTest):

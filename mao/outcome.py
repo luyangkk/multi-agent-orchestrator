@@ -1,4 +1,4 @@
-"""Validation and digests for the outcome-v2 protocol."""
+"""Validation and digests for TaskSpec outcomes and settlement."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from mao.errors import ConflictError, ValidationError
 from mao.models import open_regular_nofollow, validate_safe_id
 
 
-PROTOCOLS = ("one-v1", "outcome-v2")
 COMPLETIONS = ("complete", "no_op", "partial", "failed", "unknown")
 REVIEW_VERDICTS = ("pass", "fail", "waived")
 EFFECT_STATES = ("planned", "approved", "in_flight", "confirmed", "failed", "unknown", "unmediated")
@@ -126,7 +125,7 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
     canonical_json(spec)
     spec = dict(_object(
         spec, "TaskSpec", "family workspace required_outcomes checks",
-        "profile allow_no_op partial_policy effects risk",
+        "profile allow_no_op partial_policy effects risk probe",
     ))
     _identifier(spec["family"], "family")
     if "profile" in spec:
@@ -150,6 +149,16 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
     for check in spec["checks"]:
         if type(check["required"]) is not bool:
             raise ValidationError("checks.required must be a boolean")
+    if "probe" in spec:
+        binding = _object(spec["probe"], "probe", "suite_version suite_sha256 case_id probe_run_id unit_id effort")
+        for key in ("suite_version", "case_id", "probe_run_id", "unit_id", "effort"):
+            _identifier(binding[key], f"probe.{key}")
+        require_digest(binding["suite_sha256"], "probe.suite_sha256")
+        if not any(
+            check["id"] == "review" and check["kind"] in ("reviewer", "human") and check["required"]
+            for check in spec["checks"]
+        ):
+            raise ValidationError("Probe TaskSpec requires an independent 'review' check")
 
     spec["effects"] = _items(spec.get("effects", []), "effects", "id kind target action risk", "params")
     from mao.effect_providers import validate_effect
@@ -179,7 +188,7 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
 def dispatch_plan(spec: dict[str, Any], spec_sha: str) -> dict[str, Any]:
     """Describe a frozen TaskSpec for offline routing without copying provider params."""
     return {
-        "protocol": "outcome-v2", "spec_sha": spec_sha, "family": spec["family"],
+        "spec_sha": spec_sha, "family": spec["family"],
         "profile": spec.get("profile"),
         "checks": [{key: check[key] for key in ("id", "kind", "required")} for check in spec["checks"]],
         "effects": [{key: effect[key] for key in ("id", "kind", "target", "action", "risk")} for effect in spec["effects"]],
@@ -247,4 +256,4 @@ def roots_overlap(left: str, right: str) -> bool:
 
 
 def settlement_seal(subject_digest: str, reviews: list[dict[str, Any]], receipt: dict[str, Any] | None) -> str:
-    return digest({"protocol": "outcome-v2", "subject": subject_digest, "reviews": reviews, "receipt": receipt})
+    return digest({"domain": "mao.settlement", "subject": subject_digest, "reviews": reviews, "receipt": receipt})

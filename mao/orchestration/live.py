@@ -165,7 +165,7 @@ def observe_workflow(store: MaoStore, run_id: str) -> dict:
                 current = next((row for row in dispatches if row["dispatch_id"] == task["current_dispatch_id"]),
                                dispatches[-1])
                 worker = current.get("worker")
-                require(current["protocol"] == "outcome-v2", "Managed workflows require outcome-v2 dispatches")
+                require(current.get("spec_sha") is not None, "Managed workflows require TaskSpec-bound dispatches")
                 for previous in dispatches:
                     actual = previous.get("worker")
                     if actual is not None:

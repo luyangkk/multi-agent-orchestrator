@@ -19,10 +19,10 @@ from mao.db import MaoStore, _EFFECT_EVENTS_TABLE_SQL
 from mao.effect_providers import CommandExecutor, MockExecutor
 from mao.effects import EffectBroker, EffectReadback, EffectService, audit_digest
 from mao.errors import BlockedError, ConflictError, SafetyError, ValidationError
-from tests.test_outcome_v2 import OutcomeV2Fixture
+from tests.test_outcome import OutcomeFixture
 
 
-class EffectTests(OutcomeV2Fixture):
+class EffectTests(OutcomeFixture):
     def effect(self, effect_id="write", *, kind="mock", target="fixture", action="update", risk="low", **params):
         return {"id": effect_id, "kind": kind, "target": target, "action": action, "risk": risk, "params": params}
 
@@ -424,6 +424,7 @@ class EffectTests(OutcomeV2Fixture):
             conn.execute("DROP TABLE effect_events")
             conn.execute(legacy_ddl)
             conn.execute("CREATE INDEX idx_effect_events_intent ON effect_events(dispatch_id, effect_id, id)")
+            conn.execute("ALTER TABLE dispatches ADD COLUMN protocol TEXT NOT NULL DEFAULT 'outcome-v2'")
             conn.execute("PRAGMA user_version = 14")
             row = self.store._insert_effect_intent_conn(conn, identifier, "write", "legacy:1", definition)
             self.store._append_effect_event_conn(conn, row, "approved", "operator", {})

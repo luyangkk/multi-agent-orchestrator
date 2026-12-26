@@ -1,4 +1,4 @@
-"""Requests and coordination for outcome-v2 effect executors."""
+"""Requests and coordination for outcome effect executors."""
 
 from __future__ import annotations
 

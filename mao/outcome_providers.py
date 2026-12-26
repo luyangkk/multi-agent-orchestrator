@@ -1,4 +1,4 @@
-"""Static provider registration and dispatch for outcome-v2."""
+"""Static provider registration and dispatch for outcome evidence."""
 
 from __future__ import annotations
 

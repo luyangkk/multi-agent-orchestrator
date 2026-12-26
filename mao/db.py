@@ -17,9 +17,11 @@ import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 import threading
+import time
 from typing import Any, Callable, Iterator
 
-from mao import outcome as outcome_v2
+from mao import outcome
+from mao.outcome import digest as _outcome_digest
 from mao import effects, outcome_git, outcome_providers, task_profiles
 from mao.outcome_files import CollectionError, read_structured, relative_paths
 from mao.adapters import (
@@ -54,7 +56,6 @@ from mao.models import (
     TASK_STATUSES,
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
-    VERIFICATION_STATUSES,
     WORKER_STATUSES,
     canonicalize_local_path,
     normalize_system_alias,
@@ -164,7 +165,11 @@ def _format_breaker_error(
         details=details,
     )
 
-_V11_DISPATCHES_TABLE_SQL = """
+_DISPATCH_BINDING_COLUMNS = (
+    "spec_version", "spec_sha", "task_md_sha", "workspace_id",
+    "generation", "launch_spec_hash",
+)
+_DISPATCHES_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS dispatches (
         dispatch_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL REFERENCES tasks(task_id),
@@ -185,17 +190,28 @@ _V11_DISPATCHES_TABLE_SQL = """
         launch_token TEXT,
         upstream_dispatches_json TEXT,
         prior_worker_override INTEGER NOT NULL DEFAULT 0 CHECK(prior_worker_override IN (0, 1)),
-        prior_worker_override_json TEXT
+        prior_worker_override_json TEXT,
+        spec_version INTEGER CHECK(spec_version > 0),
+        spec_sha TEXT CHECK(length(spec_sha) = 64),
+        task_md_sha TEXT CHECK(length(task_md_sha) = 64),
+        workspace_id TEXT REFERENCES workspaces(id),
+        generation INTEGER CHECK(generation > 0),
+        launch_spec_hash TEXT CHECK(length(launch_spec_hash) = 64),
+        launch_spec_json TEXT,
+        FOREIGN KEY (task_id, spec_version) REFERENCES task_specs(task_id, version),
+        CHECK(spec_version IS NOT NULL AND spec_sha IS NOT NULL AND task_md_sha IS NOT NULL
+              AND workspace_id IS NOT NULL AND generation IS NOT NULL AND launch_spec_hash IS NOT NULL
+              AND launch_token IS NOT NULL AND upstream_dispatches_json IS NOT NULL)
     )
 """
 
-_V11_WORKERS_TABLE_SQL = """
+_WORKERS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS workers (
         worker_id TEXT PRIMARY KEY,
         dispatch_id TEXT NOT NULL UNIQUE REFERENCES dispatches(dispatch_id),
         task_id TEXT NOT NULL REFERENCES tasks(task_id),
         run_id TEXT NOT NULL REFERENCES runs(run_id),
-        adapter TEXT NOT NULL CHECK(adapter IN ('claude','agy','generic')),
+        adapter TEXT NOT NULL CHECK(adapter IN ('claude','agy','codex','generic')),
         host TEXT NOT NULL DEFAULT 'local',
         workdir TEXT NOT NULL,
         model TEXT,
@@ -230,32 +246,6 @@ _V11_WORKERS_TABLE_SQL = """
         worktree_claim_id INTEGER REFERENCES worktree_claims(claim_id)
     )
 """
-
-_DISPATCH_BINDING_COLUMNS = (
-    "protocol", "spec_version", "spec_sha", "task_md_sha", "workspace_id",
-    "generation", "launch_spec_hash",
-)
-_DISPATCHES_TABLE_SQL = _V11_DISPATCHES_TABLE_SQL.replace(
-    "prior_worker_override_json TEXT",
-    """prior_worker_override_json TEXT,
-        protocol TEXT NOT NULL DEFAULT 'one-v1' CHECK(protocol IN ('one-v1','outcome-v2')),
-        spec_version INTEGER CHECK(spec_version > 0),
-        spec_sha TEXT CHECK(length(spec_sha) = 64),
-        task_md_sha TEXT CHECK(length(task_md_sha) = 64),
-        workspace_id TEXT REFERENCES workspaces(id),
-        generation INTEGER CHECK(generation > 0),
-        launch_spec_hash TEXT CHECK(length(launch_spec_hash) = 64),
-        launch_spec_json TEXT,
-        FOREIGN KEY (task_id, spec_version) REFERENCES task_specs(task_id, version),
-        CHECK(protocol = 'one-v1' OR (
-            spec_version IS NOT NULL AND spec_sha IS NOT NULL AND task_md_sha IS NOT NULL
-            AND workspace_id IS NOT NULL AND generation IS NOT NULL AND launch_spec_hash IS NOT NULL
-            AND launch_token IS NOT NULL AND upstream_dispatches_json IS NOT NULL
-        ))""",
-)
-_WORKERS_TABLE_SQL = _V11_WORKERS_TABLE_SQL.replace(
-    "'claude','agy','generic'", "'claude','agy','codex','generic'"
-)
 
 _EFFECT_EVENTS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS effect_events (
@@ -839,7 +829,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-_DB_SCHEMA_VERSION = 15
+_DB_SCHEMA_VERSION = 16
 
 _REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
     "probe_suites": frozenset({"suite_version", "suite_sha256", "content_json", "sealed_at"}),
@@ -1405,8 +1395,8 @@ _OUTCOME_REQUIRED_COLUMNS = {
     "outcome_settlements": "dispatch_id decision input_sha result_json created_at",
 }
 _OUTCOME_REQUIRED_CONSTRAINTS = {
-    "dispatches": ("CHECK(protocol IN ('one-v1','outcome-v2'))", "REFERENCES workspaces(id)",
-                   "REFERENCES task_specs(task_id, version)", "CHECK(protocol = 'one-v1'"),
+    "dispatches": ("CHECK(spec_version IS NOT NULL", "REFERENCES workspaces(id)",
+                   "REFERENCES task_specs(task_id, version)"),
     "receipts": ("CHECK(length(launch_token_sha) = 64)",),
     "workers": ("CHECK(adapter IN ('claude','agy','codex','generic'))",),
     "task_specs": ("PRIMARY KEY (task_id, version)", "REFERENCES tasks(task_id)", "CHECK(length(spec_sha) = 64)"),
@@ -1437,10 +1427,6 @@ _OUTCOME_REQUIRED_TRIGGERS = {
 }
 
 
-_V11_REQUIRED_TABLE_COLUMNS = dict(_REQUIRED_TABLE_COLUMNS)
-_V11_REQUIRED_TABLE_DDL_TOKENS = dict(_REQUIRED_TABLE_DDL_TOKENS)
-_V11_REQUIRED_INDEXES = _REQUIRED_INDEXES
-_V11_REQUIRED_INDEX_SPECS = dict(_REQUIRED_INDEX_SPECS)
 _REQUIRED_TABLE_COLUMNS.update(
     (table, frozenset(cols.split())) for table, cols in _OUTCOME_REQUIRED_COLUMNS.items()
 )
@@ -1793,9 +1779,7 @@ def _table_columns_conn(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(r["name"]) for r in rows}
 
 
-def _inspect_schema_gaps_conn(
-    conn: sqlite3.Connection, *, include_outcome: bool = True
-) -> dict[str, Any]:
+def _inspect_schema_gaps_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     """Read-only check of the required tables, columns, CHECK constraints, and indexes."""
     master_rows = conn.execute(
         "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')"
@@ -1817,17 +1801,15 @@ def _inspect_schema_gaps_conn(
         elif obj_type == "trigger":
             existing_triggers[name] = str(r["sql"] or "")
 
-    required_columns = _REQUIRED_TABLE_COLUMNS if include_outcome else _V11_REQUIRED_TABLE_COLUMNS
-    required_constraints = _REQUIRED_TABLE_DDL_TOKENS if include_outcome else _V11_REQUIRED_TABLE_DDL_TOKENS
-    required_indexes = _REQUIRED_INDEXES if include_outcome else _V11_REQUIRED_INDEXES
-    index_specs = _REQUIRED_INDEX_SPECS if include_outcome else _V11_REQUIRED_INDEX_SPECS
-    missing_triggers = []
-    if include_outcome:
-        missing_triggers = sorted(
-            name for name, clause in _OUTCOME_REQUIRED_TRIGGERS.items()
-            if clause not in existing_triggers.get(name, "")
-            or "RAISE(ABORT, 'observations are append-only')" not in existing_triggers[name]
-        )
+    required_columns = _REQUIRED_TABLE_COLUMNS
+    required_constraints = _REQUIRED_TABLE_DDL_TOKENS
+    required_indexes = _REQUIRED_INDEXES
+    index_specs = _REQUIRED_INDEX_SPECS
+    missing_triggers = sorted(
+        name for name, clause in _OUTCOME_REQUIRED_TRIGGERS.items()
+        if clause not in existing_triggers.get(name, "")
+        or "RAISE(ABORT, 'observations are append-only')" not in existing_triggers[name]
+    )
 
     missing_tables = sorted(t for t in required_columns if t not in existing_tables)
     missing_indexes = sorted(idx for idx in required_indexes if idx not in existing_indexes)
@@ -1858,6 +1840,8 @@ def _inspect_schema_gaps_conn(
             continue
         ddl = existing_tables[table]
         absent = [tok for tok in required_tokens if tok not in ddl]
+        if table == "dispatches" and "protocol" in _table_columns_conn(conn, table):
+            absent.append("drop:protocol")
         if absent:
             missing_constraints[table] = absent
 
@@ -2179,6 +2163,45 @@ def _build_upgrade_conflict_error(
     )
 
 
+_CORE_TABLES = ("runs", "tasks", "dispatches", "workers", "messages", "worktrees", "probe_results")
+
+
+def _reject_legacy_state_conn(conn: sqlite3.Connection) -> None:
+    """Fail fast on pre-v12 databases or databases holding legacy dispatches."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    has_existing_tables = any(_table_exists_conn(conn, t) for t in _CORE_TABLES)
+    legacy = has_existing_tables and version < 12
+    if not legacy and _table_exists_conn(conn, "dispatches"):
+        cols = _table_columns_conn(conn, "dispatches")
+        if "protocol" in cols:
+            legacy = conn.execute(
+                "SELECT 1 FROM dispatches WHERE protocol != 'outcome-v2' LIMIT 1"
+            ).fetchone() is not None
+        elif version < 16:
+            legacy = conn.execute("SELECT 1 FROM dispatches LIMIT 1").fetchone() is not None
+        elif "spec_version" in cols:
+            legacy = conn.execute(
+                "SELECT 1 FROM dispatches WHERE spec_version IS NULL LIMIT 1"
+            ).fetchone() is not None
+    if legacy:
+        raise ConflictError(
+            "This state directory contains legacy dispatch state. Use a new --state-dir.",
+            details={"reason": "legacy_dispatch_state"},
+        )
+
+
+def open_store(state_dir: str | Path) -> MaoStore:
+    """Open a MaoStore, retrying briefly when a competing opener is switching to WAL."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return MaoStore(state_dir)
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "database is locked" or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
+
+
 class MaoStore:
     """SQLite-backed state store and DAG coordinator for mao."""
 
@@ -2218,6 +2241,7 @@ class MaoStore:
                     f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}",
                     details={"reason": "schema_too_new", "schema_version": version},
                 )
+            _reject_legacy_state_conn(conn)
             gaps = _inspect_schema_gaps_conn(conn)
             if version < SCHEMA_VERSION or not gaps["is_complete"]:
                 raise MaoError(
@@ -2333,355 +2357,6 @@ class MaoStore:
         conn.execute(f"DROP TABLE {table}")
         conn.execute(f"ALTER TABLE {temp_table} RENAME TO {table}")
 
-    def _migrate_v0_to_v2(self, conn: sqlite3.Connection) -> None:
-        """Upgrade a pre-versioned (v0) mao database to schema v2 without data loss."""
-        if self._table_exists(conn, "dispatches"):
-            disp_cols = self._table_columns(conn, "dispatches")
-            disp_ddl = self._table_ddl(conn, "dispatches")
-            if (
-                not {"failure_count", "last_failure", "progress_note", "progress_updated_at"}.issubset(disp_cols)
-                or "'circuit_broken'" not in disp_ddl
-            ):
-                self._rebuild_table_preserving_columns(
-                    conn, "dispatches", _DISPATCHES_TABLE_SQL
-                )
-
-        if self._table_exists(conn, "workers"):
-            wrk_cols = self._table_columns(conn, "workers")
-            wrk_ddl = self._table_ddl(conn, "workers")
-            if (
-                not {"prompt_prefix", "supervisor_pid", "termination_reason"}.issubset(wrk_cols)
-                or "'abandoned'" not in wrk_ddl
-            ):
-                self._rebuild_table_preserving_columns(
-                    conn, "workers", _WORKERS_TABLE_SQL
-                )
-
-        if self._table_exists(conn, "messages"):
-            msg_cols = self._table_columns(conn, "messages")
-            if "thread_id" not in msg_cols:
-                conn.execute("ALTER TABLE messages ADD COLUMN thread_id TEXT")
-            if "reply_to" not in msg_cols:
-                conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
-
-    def _migrate_v2_to_v3(
-        self, conn: sqlite3.Connection, *, backfill_created_at: bool = True
-    ) -> None:
-        """Upgrade a schema v2 database to schema v3 without data loss."""
-        if self._table_exists(conn, "workers"):
-            wrk_cols = self._table_columns(conn, "workers")
-            added_created_at = "created_at" not in wrk_cols
-            if added_created_at:
-                conn.execute("ALTER TABLE workers ADD COLUMN created_at TEXT")
-            if (backfill_created_at or added_created_at) and self._table_exists(
-                conn, "dispatches"
-            ):
-                conn.execute(
-                    "UPDATE workers SET created_at = ("
-                    "  SELECT d.created_at FROM dispatches d WHERE d.dispatch_id = workers.dispatch_id"
-                    ") WHERE created_at IS NULL"
-                )
-
-    def _migrate_v3_to_v4(self, conn: sqlite3.Connection) -> None:
-        """Upgrade a schema v3 database to schema v4 adding numeric CHECK constraints."""
-        if self._table_exists(conn, "dispatches"):
-            disp_ddl = self._table_ddl(conn, "dispatches")
-            if "CHECK(attempt >= 1)" not in disp_ddl or "CHECK(failure_count >= 0)" not in disp_ddl:
-                self._rebuild_table_preserving_columns(
-                    conn, "dispatches", _DISPATCHES_TABLE_SQL
-                )
-
-        if self._table_exists(conn, "workers"):
-            wrk_ddl = self._table_ddl(conn, "workers")
-            if (
-                "CHECK(timeout_sec > 0)" not in wrk_ddl
-                or "CHECK(stall_timeout_sec > 0)" not in wrk_ddl
-            ):
-                self._rebuild_table_preserving_columns(
-                    conn, "workers", _WORKERS_TABLE_SQL
-                )
-
-    def _migrate_v4_to_v5(self, conn: sqlite3.Connection) -> None:
-        """Upgrade a schema v4 database to schema v5 adding launch_token and upstream provenance."""
-        if self._table_exists(conn, "dispatches"):
-            disp_cols = self._table_columns(conn, "dispatches")
-            if "launch_token" not in disp_cols:
-                conn.execute("ALTER TABLE dispatches ADD COLUMN launch_token TEXT")
-            if "upstream_dispatches_json" not in disp_cols:
-                conn.execute(
-                    "ALTER TABLE dispatches ADD COLUMN upstream_dispatches_json TEXT"
-                )
-
-    def _migrate_v5_to_v6(
-        self, conn: sqlite3.Connection, *, backfill_confirmed_exits: bool = True
-    ) -> None:
-        """Upgrade a schema v5 database to schema v6 adding termination_pending, exit_confirmed_at, process_start_token, and prior-worker overrides."""
-        if self._table_exists(conn, "dispatches"):
-            disp_cols = self._table_columns(conn, "dispatches")
-            if "prior_worker_override" not in disp_cols:
-                conn.execute(
-                    "ALTER TABLE dispatches ADD COLUMN prior_worker_override "
-                    "INTEGER NOT NULL DEFAULT 0 CHECK(prior_worker_override IN (0, 1))"
-                )
-            if "prior_worker_override_json" not in disp_cols:
-                conn.execute(
-                    "ALTER TABLE dispatches ADD COLUMN prior_worker_override_json TEXT"
-                )
-
-        if self._table_exists(conn, "workers"):
-            wrk_cols = self._table_columns(conn, "workers")
-            if "termination_pending" not in wrk_cols:
-                conn.execute(
-                    "ALTER TABLE workers ADD COLUMN termination_pending "
-                    "INTEGER NOT NULL DEFAULT 0 CHECK(termination_pending IN (0, 1))"
-                )
-            added_exit_confirmed_at = "exit_confirmed_at" not in wrk_cols
-            if added_exit_confirmed_at:
-                conn.execute("ALTER TABLE workers ADD COLUMN exit_confirmed_at TEXT")
-            if "process_start_token" not in wrk_cols:
-                conn.execute("ALTER TABLE workers ADD COLUMN process_start_token TEXT")
-
-            if backfill_confirmed_exits or added_exit_confirmed_at:
-                # Backfill exit_confirmed_at strictly for unambiguously confirmed exits:
-                # spawn_failed (never launched) and confirmed remote normal_exit (< 128, != 124).
-                # Leave ambiguous pre-claim supervisor_crashed / startup_timeout and local/remote
-                # stopped/timed_out/abandoned/124/>=128 rows NULL so live checks/guards apply.
-                conn.execute(
-                    "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
-                    "WHERE exit_confirmed_at IS NULL "
-                    "AND status IN ('exited', 'released') "
-                    "AND termination_reason = 'spawn_failed'"
-                )
-                conn.execute(
-                    "UPDATE workers SET exit_confirmed_at = COALESCE(ended_at, created_at) "
-                    "WHERE exit_confirmed_at IS NULL "
-                    "AND host != 'local' "
-                    "AND status IN ('exited', 'released') "
-                    "AND termination_reason = 'normal_exit' "
-                    "AND exit_code IS NOT NULL AND exit_code >= 0 AND exit_code < 128 AND exit_code != 124"
-                )
-
-    def _migrate_v10_to_v11(self, conn: sqlite3.Connection, *, version: int) -> None:
-        """Repair pre-release Batch 5 draft v11 tables/indexes without data loss.
-
-        Pre-fix Batch 5 draft DBs stamped user_version = 11 may have:
-        - probe_baselines missing eval_seq, anchor_result_id, stale_anchor_result_id, evaluated_runs_json
-        - idx_probe_results_dispatch created as a non-unique index on probe_results(dispatch_id)
-        - worktrees CHECK constraint lacking 'creating', 'removing', 'reconcile_needed'
-        """
-        if (
-            self._table_exists(conn, "dispatch_evidence")
-            and "legacy_probe_label" not in self._table_columns(conn, "dispatch_evidence")
-        ):
-            conn.execute(
-                "ALTER TABLE dispatch_evidence ADD COLUMN legacy_probe_label "
-                "INTEGER NOT NULL DEFAULT 0 CHECK(legacy_probe_label IN (0, 1))"
-            )
-            if version == 10:
-                linked_result_guard = (
-                    "AND NOT EXISTS (SELECT 1 FROM probe_results p "
-                    "WHERE p.dispatch_id = dispatch_evidence.dispatch_id)"
-                    if self._table_exists(conn, "probe_results")
-                    else ""
-                )
-                conn.execute(
-                    "UPDATE dispatch_evidence SET legacy_probe_label = 1 "
-                    "WHERE (mode = 'probe' OR substr(acceptance_version, 1, 6) = 'probe-') "
-                    + linked_result_guard
-                )
-
-        for table, column, data_type in (
-            # Historical claims may already have been replaced. Preserve them for explicit release.
-            ("workers", "worktree_claim_id", "INTEGER REFERENCES worktree_claims(claim_id)"),
-            ("probe_runs", "started_after_drift_event_id", "INTEGER"),
-            ("probe_results", "drift_policy_json", "TEXT"),
-        ):
-            if self._table_exists(conn, table) and column not in self._table_columns(conn, table):
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {data_type}")
-
-        if self._table_exists(conn, "probe_baselines"):
-            pb_cols = self._table_columns(conn, "probe_baselines")
-            added_cols: set[str] = set()
-            if "eval_seq" not in pb_cols:
-                conn.execute(
-                    "ALTER TABLE probe_baselines ADD COLUMN eval_seq "
-                    "INTEGER NOT NULL DEFAULT 1 CHECK(eval_seq >= 1)"
-                )
-                added_cols.add("eval_seq")
-            if "anchor_result_id" not in pb_cols:
-                conn.execute(
-                    "ALTER TABLE probe_baselines ADD COLUMN anchor_result_id "
-                    "INTEGER NOT NULL DEFAULT 0 CHECK(anchor_result_id >= 0)"
-                )
-                added_cols.add("anchor_result_id")
-            if "stale_anchor_result_id" not in pb_cols:
-                conn.execute(
-                    "ALTER TABLE probe_baselines ADD COLUMN stale_anchor_result_id INTEGER"
-                )
-                added_cols.add("stale_anchor_result_id")
-            if "evaluated_runs_json" not in pb_cols:
-                conn.execute(
-                    "ALTER TABLE probe_baselines ADD COLUMN evaluated_runs_json "
-                    "TEXT NOT NULL DEFAULT '[]'"
-                )
-                added_cols.add("evaluated_runs_json")
-
-            if added_cols:
-                has_probe_results = self._table_exists(conn, "probe_results")
-                has_drift_events = self._table_exists(conn, "probe_drift_events")
-                baseline_rows = conn.execute(
-                    "SELECT unit_id, effort, dimension, suite_version, "
-                    "baseline_run_id, latest_run_id, stale "
-                    "FROM probe_baselines"
-                ).fetchall()
-                for brow in baseline_rows:
-                    b_unit = str(brow["unit_id"])
-                    b_effort = str(brow["effort"])
-                    b_dim = str(brow["dimension"])
-                    b_sv = str(brow["suite_version"])
-                    b_base_run = str(brow["baseline_run_id"])
-                    b_latest_run = str(brow["latest_run_id"])
-                    b_stale = bool(brow["stale"])
-
-                    runs: list[str] = []
-                    if b_base_run:
-                        runs.append(b_base_run)
-                    if has_drift_events:
-                        last_reset = conn.execute(
-                            "SELECT MAX(event_id) AS max_id FROM probe_drift_events "
-                            "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
-                            "AND event_type = 'baseline_reset'",
-                            (b_unit, b_effort, b_dim, b_sv),
-                        ).fetchone()
-                        after_event_id = (
-                            int(last_reset["max_id"])
-                            if (last_reset is not None and last_reset["max_id"] is not None)
-                            else 0
-                        )
-                        ev_rows = conn.execute(
-                            "SELECT probe_run_id FROM probe_drift_events "
-                            "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
-                            "AND event_id > ? AND probe_run_id IS NOT NULL "
-                            "AND event_type IN ('baseline_established', 'drift_frozen', 'drift_cleared_by_probe') "
-                            "ORDER BY event_id ASC",
-                            (b_unit, b_effort, b_dim, b_sv, after_event_id),
-                        ).fetchall()
-                        for er in ev_rows:
-                            rid = str(er["probe_run_id"])
-                            if rid and rid not in runs:
-                                runs.append(rid)
-                    if b_latest_run and b_latest_run not in runs:
-                        runs.append(b_latest_run)
-
-                    eval_seq = max(1, len(runs))
-                    anchor_result_id = 0
-                    stale_anchor_result_id: int | None = None
-                    if has_probe_results:
-                        if runs:
-                            placeholders = ",".join("?" for _ in runs)
-                            max_res = conn.execute(
-                                f"SELECT MAX(probe_result_id) AS max_id FROM probe_results "
-                                f"WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
-                                f"AND probe_run_id IN ({placeholders})",
-                                (b_unit, b_effort, b_dim, b_sv, *runs),
-                            ).fetchone()
-                            if max_res is not None and max_res["max_id"] is not None:
-                                anchor_result_id = int(max_res["max_id"])
-                        if b_stale:
-                            stale_res = conn.execute(
-                                "SELECT MAX(probe_result_id) AS max_id FROM probe_results "
-                                "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ? "
-                                "AND probe_run_id = ?",
-                                (b_unit, b_effort, b_dim, b_sv, b_latest_run),
-                            ).fetchone()
-                            if stale_res is not None and stale_res["max_id"] is not None:
-                                stale_anchor_result_id = int(stale_res["max_id"])
-                            else:
-                                stale_anchor_result_id = anchor_result_id
-
-                    evaluated_runs_json = json.dumps(runs, sort_keys=True, separators=(",", ":"))
-                    set_clauses: list[str] = []
-                    params: list[Any] = []
-                    if "eval_seq" in added_cols:
-                        set_clauses.append("eval_seq = ?")
-                        params.append(eval_seq)
-                    if "anchor_result_id" in added_cols:
-                        set_clauses.append("anchor_result_id = ?")
-                        params.append(anchor_result_id)
-                    if "stale_anchor_result_id" in added_cols:
-                        set_clauses.append("stale_anchor_result_id = ?")
-                        params.append(stale_anchor_result_id)
-                    if "evaluated_runs_json" in added_cols:
-                        set_clauses.append("evaluated_runs_json = ?")
-                        params.append(evaluated_runs_json)
-                    if set_clauses:
-                        params.extend([b_unit, b_effort, b_dim, b_sv])
-                        conn.execute(
-                            f"UPDATE probe_baselines SET {', '.join(set_clauses)} "
-                            "WHERE unit_id = ? AND effort = ? AND dimension = ? AND suite_version = ?",
-                            tuple(params),
-                        )
-
-        if self._table_exists(conn, "probe_results"):
-            idx_row = conn.execute(
-                "SELECT tbl_name, sql FROM sqlite_master "
-                "WHERE type = 'index' AND name = 'idx_probe_results_dispatch'"
-            ).fetchone()
-            if idx_row is not None:
-                mismatches = _validate_index_definition_conn(
-                    conn,
-                    "idx_probe_results_dispatch",
-                    str(idx_row["tbl_name"] or ""),
-                    str(idx_row["sql"] or ""),
-                    _REQUIRED_INDEX_SPECS["idx_probe_results_dispatch"],
-                )
-                # Only repair the exact pre-release Batch 5 draft shape (non-unique index on probe_results(dispatch_id)).
-                # Any wrong-table/wrong-column/partial mismatch stays untouched so post-migration validation fails closed.
-                if mismatches == ["unique:False!=True"]:
-                    dup_rows = conn.execute(
-                        "SELECT dispatch_id, COUNT(*) AS cnt FROM probe_results "
-                        "GROUP BY dispatch_id HAVING COUNT(*) > 1 "
-                        "ORDER BY dispatch_id ASC"
-                    ).fetchall()
-                    if dup_rows:
-                        dups = [
-                            {"dispatch_id": str(r["dispatch_id"]), "count": int(r["cnt"])}
-                            for r in dup_rows
-                        ]
-                        raise ConflictError(
-                            f"Cannot rebuild idx_probe_results_dispatch as UNIQUE: found {len(dups)} "
-                            "dispatch_id(s) with multiple probe_results rows",
-                            details={
-                                "reason": "duplicate_probe_result_dispatch_ids",
-                                "duplicates": dups,
-                            },
-                        )
-                    conn.execute("DROP INDEX idx_probe_results_dispatch")
-                    conn.execute(
-                        "CREATE UNIQUE INDEX idx_probe_results_dispatch ON probe_results(dispatch_id)"
-                    )
-
-        if self._table_exists(conn, "worktrees"):
-            wt_ddl = self._table_ddl(conn, "worktrees")
-            if any(tok not in wt_ddl for tok in ("'creating'", "'removing'", "'reconcile_needed'")):
-                wt_idx_row = conn.execute(
-                    "SELECT tbl_name, sql FROM sqlite_master "
-                    "WHERE type = 'index' AND name = 'idx_worktrees_active_path'"
-                ).fetchone()
-                wt_idx_invalid = False
-                if wt_idx_row is not None:
-                    wt_idx_invalid = bool(
-                        _validate_index_definition_conn(
-                            conn,
-                            "idx_worktrees_active_path",
-                            str(wt_idx_row["tbl_name"] or ""),
-                            str(wt_idx_row["sql"] or ""),
-                            _REQUIRED_INDEX_SPECS["idx_worktrees_active_path"],
-                        )
-                    )
-                if not wt_idx_invalid:
-                    self._rebuild_table_preserving_columns(conn, "worktrees", _WORKTREES_TABLE_SQL)
-
     def _run_schema_migrations(
         self,
         conn: sqlite3.Connection,
@@ -2692,59 +2367,19 @@ class MaoStore:
     ) -> None:
         if not has_existing_tables:
             return
-        # Snapshot pre-migration column presence so table-rebuild migrations (v0->v2 / v3->v4)
-        # do not mask missing columns that still require one-time data backfills.
-        pre_worker_cols = (
-            self._table_columns(conn, "workers")
-            if self._table_exists(conn, "workers")
-            else set()
-        )
-        need_created_at_backfill = version < 3 or (
-            bool(pre_worker_cols) and "created_at" not in pre_worker_cols
-        )
-        need_exit_confirmed_backfill = version < 6 or (
-            bool(pre_worker_cols) and "exit_confirmed_at" not in pre_worker_cols
-        )
-
-        repair_legacy = repair_schema and not _inspect_schema_gaps_conn(
-            conn, include_outcome=False
-        )["is_complete"]
-        if repair_legacy or version < 2:
-            self._migrate_v0_to_v2(conn)
-        if repair_legacy or version < 3:
-            self._migrate_v2_to_v3(
-                conn, backfill_created_at=need_created_at_backfill
-            )
-        if repair_legacy or version < 4:
-            self._migrate_v3_to_v4(conn)
-        if repair_legacy or version < 5:
-            self._migrate_v4_to_v5(conn)
-        if repair_legacy or version < 6:
-            self._migrate_v5_to_v6(
-                conn, backfill_confirmed_exits=need_exit_confirmed_backfill
-            )
-        if repair_legacy or version < 11:
-            self._migrate_v10_to_v11(conn, version=version)
-
-        if repair_schema or version < 12:
-            self._migrate_v11_to_v12(conn)
+        _reject_legacy_state_conn(conn)
         if self._table_exists(conn, "dispatches") and "launch_spec_json" not in self._table_columns(conn, "dispatches"):
             conn.execute("ALTER TABLE dispatches ADD COLUMN launch_spec_json TEXT")
-        if self._table_exists(conn, "effect_events") and "'confirmed'" not in self._table_ddl(conn, "effect_events"):
-            self._rebuild_table_preserving_columns(conn, "effect_events", _EFFECT_EVENTS_TABLE_SQL)
-
-    def _migrate_v11_to_v12(self, conn: sqlite3.Connection) -> None:
-        if self._table_exists(conn, "receipts") and "launch_token_sha" not in self._table_columns(conn, "receipts"):
-            conn.execute(
-                "ALTER TABLE receipts ADD COLUMN launch_token_sha TEXT CHECK(length(launch_token_sha) = 64)"
-            )
         for table, ddl in (("dispatches", _DISPATCHES_TABLE_SQL), ("workers", _WORKERS_TABLE_SQL)):
             if not self._table_exists(conn, table):
                 continue
             current = self._table_ddl(conn, table)
             if all(token in current for token in _OUTCOME_REQUIRED_CONSTRAINTS[table]) and (
                 table != "dispatches"
-                or set(_DISPATCH_BINDING_COLUMNS) <= self._table_columns(conn, table)
+                or (
+                    set(_DISPATCH_BINDING_COLUMNS) <= self._table_columns(conn, table)
+                    and "protocol" not in self._table_columns(conn, table)
+                )
             ):
                 continue
             definitions = conn.execute(
@@ -2755,6 +2390,8 @@ class MaoStore:
             self._rebuild_table_preserving_columns(conn, table, ddl)
             for definition in definitions:
                 conn.execute(definition["sql"])
+        if self._table_exists(conn, "effect_events") and "'confirmed'" not in self._table_ddl(conn, "effect_events"):
+            self._rebuild_table_preserving_columns(conn, "effect_events", _EFFECT_EVENTS_TABLE_SQL)
 
     @classmethod
     def inspect_upgrade_conflicts(
@@ -2779,6 +2416,7 @@ class MaoStore:
                 raise MaoError(
                     f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                 )
+            _reject_legacy_state_conn(conn)
             has_active_index = _has_index_conn(conn, "idx_workers_one_active_per_task")
             schema_gaps = _inspect_schema_gaps_conn(conn)
             conflicts = _inspect_duplicate_active_workers_conn(conn, force=force)
@@ -2908,6 +2546,7 @@ class MaoStore:
                     raise MaoError(
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
+                _reject_legacy_state_conn(conn)
                 has_existing_tables = any(
                     helper._table_exists(conn, t)
                     for t in (
@@ -3072,6 +2711,7 @@ class MaoStore:
                     raise MaoError(
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
+                _reject_legacy_state_conn(check_conn)
                 gaps = _inspect_schema_gaps_conn(check_conn)
                 if version == SCHEMA_VERSION and gaps["is_complete"]:
                     jmode = str(check_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
@@ -3098,6 +2738,7 @@ class MaoStore:
                     raise MaoError(
                         f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
                     )
+                _reject_legacy_state_conn(conn)
                 has_existing_tables = any(
                     self._table_exists(conn, t)
                     for t in (
@@ -3386,10 +3027,7 @@ class MaoStore:
             row["prior_worker_override_json"] if "prior_worker_override_json" in keys else None
         )
         override_details = json.loads(override_raw) if override_raw is not None else None
-        binding = (
-            {column: row[column] for column in _DISPATCH_BINDING_COLUMNS}
-            if "protocol" in keys and row["protocol"] == "outcome-v2" else {}
-        )
+        binding = {column: row[column] for column in _DISPATCH_BINDING_COLUMNS} if "spec_version" in keys else {}
         if row["launch_spec_json"] is not None:
             binding["launch_spec_hash"] = row["launch_spec_hash"]
         return {
@@ -3460,7 +3098,10 @@ class MaoStore:
             "SELECT td.depends_on_task_id "
             "FROM task_dependencies td "
             "JOIN tasks dep ON dep.task_id = td.depends_on_task_id "
-            "WHERE td.task_id = ? AND dep.status != 'completed' "
+            "LEFT JOIN dispatches d ON d.dispatch_id = dep.current_dispatch_id "
+            "LEFT JOIN outcomes o ON o.dispatch_id = d.dispatch_id "
+            "WHERE td.task_id = ? AND (dep.status != 'completed' OR dep.verification_status != 'verified' "
+            "OR d.status IS NOT 'completed' OR o.state IS NOT 'sealed' OR o.seal IS NULL) "
             "ORDER BY td.depends_on_task_id ASC",
             (task_id,),
         ).fetchall()
@@ -3480,10 +3121,10 @@ class MaoStore:
         ).fetchall()
         return {str(r["depends_on_task_id"]): r["current_dispatch_id"] for r in rows}
 
-    def _has_ingestable_dispatch_conn(
+    def _current_dispatch_awaiting_settlement_conn(
         self, conn: sqlite3.Connection, task_row: sqlite3.Row
     ) -> sqlite3.Row | None:
-        """Return task's current dispatch row if it is active or eligible for receipt ingestion."""
+        """Return the current attempt while it is active or eligible for acceptance."""
         curr_disp_id = task_row["current_dispatch_id"]
         if curr_disp_id is None:
             return None
@@ -3492,11 +3133,6 @@ class MaoStore:
             (curr_disp_id,),
         ).fetchone()
         if disp_row is None:
-            return None
-        if conn.execute(
-            "SELECT 1 FROM receipts WHERE dispatch_id = ? LIMIT 1",
-            (curr_disp_id,),
-        ).fetchone():
             return None
         worker_row = conn.execute(
             "SELECT worker_id, host, status, termination_reason FROM workers WHERE dispatch_id = ?",
@@ -3509,14 +3145,6 @@ class MaoStore:
         ):
             return None
         if disp_row["status"] in ("created", "running", "stalled", "unverified"):
-            return disp_row
-        if (
-            disp_row["status"] == "circuit_broken"
-            and worker_row is not None
-            and worker_row["host"] != "local"
-            and worker_row["status"] in ("exited", "released")
-            and worker_row["termination_reason"] == "normal_exit"
-        ):
             return disp_row
         return None
 
@@ -3798,9 +3426,8 @@ class MaoStore:
         reason = _require_non_empty_str(reason, "reason")
         with self._connect(write=True) as conn:
             if dispatch_id is not None:
-                dispatch = self._get_dispatch_row(conn, dispatch_id)
-                if dispatch["protocol"] == "outcome-v2":
-                    self._outcome_coordinator()
+                self._get_dispatch_row(conn, dispatch_id)
+                self._outcome_coordinator()
             return self._insert_failure_conn(conn, dispatch_id, failure_class, "manual", reason)
 
     def list_failures(
@@ -4131,7 +3758,7 @@ class MaoStore:
                 "SELECT 1 FROM workspace_claims c JOIN dispatches d ON d.dispatch_id = c.dispatch_id "
                 "WHERE d.run_id = ? AND c.state = 'active' LIMIT 1", (run_id,),
             ).fetchone():
-                raise ConflictError("Cannot complete a run with an active outcome-v2 workspace claim")
+                raise ConflictError("Cannot complete a run with an active workspace claim")
             if not force:
                 unfinished = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM tasks "
@@ -4238,7 +3865,6 @@ class MaoStore:
                     f"Task with slug {slug_clean!r} already exists in run {run_id!r}"
                 )
 
-            all_deps_completed = True
             for dep_id in deps:
                 if dep_id == final_task_id:
                     raise CycleError(
@@ -4256,10 +3882,7 @@ class MaoStore:
                         f"Dependency task {dep_id!r} belongs to run {dep_row['run_id']!r}, "
                         f"not {run_id!r}"
                     )
-                if dep_row["status"] != "completed":
-                    all_deps_completed = False
-
-            initial_status = "ready" if (not deps or all_deps_completed) else "pending"
+            initial_status = "pending" if deps else "ready"
 
             try:
                 conn.execute(
@@ -4291,6 +3914,8 @@ class MaoStore:
                     (final_task_id, dep_id),
                 )
 
+            if deps and not self._unmet_dependencies(conn, final_task_id):
+                conn.execute("UPDATE tasks SET status = 'ready' WHERE task_id = ?", (final_task_id,))
             row = self._get_task_row(conn, final_task_id)
             return self._hydrate_task(conn, row)
 
@@ -4324,22 +3949,22 @@ class MaoStore:
                         "termination_pending": bool(active_worker["termination_pending"]),
                     },
                 )
-            ingestable_disp = self._has_ingestable_dispatch_conn(conn, task_row)
-            if ingestable_disp is None:
-                ingestable_disp = conn.execute(
+            open_dispatch = self._current_dispatch_awaiting_settlement_conn(conn, task_row)
+            if open_dispatch is None:
+                open_dispatch = conn.execute(
                     "SELECT dispatch_id, task_id, status FROM dispatches "
                     "WHERE task_id = ? AND status IN ('created', 'running', 'stalled') LIMIT 1",
                     (task_id,),
                 ).fetchone()
-            if ingestable_disp is not None:
+            if open_dispatch is not None:
                 raise ConflictError(
                     f"Cannot add dependency to task {task_id!r} while dispatch "
-                    f"{ingestable_disp['dispatch_id']!r} is {ingestable_disp['status']!r} "
+                    f"{open_dispatch['dispatch_id']!r} is {open_dispatch['status']!r} "
                     "(settle or reopen the task before modifying its dependencies).",
                     details={
                         "task_id": task_id,
-                        "dispatch_id": ingestable_disp["dispatch_id"],
-                        "dispatch_status": ingestable_disp["status"],
+                        "dispatch_id": open_dispatch["dispatch_id"],
+                        "dispatch_status": open_dispatch["status"],
                     },
                 )
             self._check_cycle_from(conn, task_id, depends_on_task_id)
@@ -4349,7 +3974,7 @@ class MaoStore:
                 "VALUES (?, ?)",
                 (task_id, depends_on_task_id),
             )
-            if task_row["status"] == "ready" and dep_row["status"] != "completed":
+            if task_row["status"] == "ready" and self._unmet_dependencies(conn, task_id):
                 conn.execute(
                     "UPDATE tasks SET status = 'pending', updated_at = ? WHERE task_id = ?",
                     (utc_now_iso(), task_id),
@@ -4491,49 +4116,6 @@ class MaoStore:
         with self._connect(write=True) as conn:
             return self._recompute_readiness_conn(conn, run_id)
 
-    def verify_task(
-        self, task_id: str, status: str = "verified", notes: str = ""
-    ) -> dict[str, Any]:
-        _validate_enum(status, VERIFICATION_STATUSES, "verification status")
-        if not isinstance(notes, str):
-            raise ValidationError("notes must be a string")
-
-        now = utc_now_iso()
-        with self._connect(write=True) as conn:
-            task_row = self._get_task_row(conn, task_id)
-            target_dispatch_id = task_row["current_dispatch_id"]
-
-            if target_dispatch_id is not None and self._get_dispatch_row(conn, target_dispatch_id)[
-                "protocol"
-            ] == "outcome-v2":
-                raise ConflictError("Use dispatch finish to verify an outcome-v2 task")
-            if target_dispatch_id is None and conn.execute(
-                "SELECT 1 FROM task_specs WHERE task_id = ? LIMIT 1", (task_id,),
-            ).fetchone():
-                raise ConflictError("Use dispatch finish to verify a task with a TaskSpec")
-
-            receipt_row = None
-            if target_dispatch_id is not None:
-                receipt_row = conn.execute(
-                    "SELECT * FROM receipts WHERE dispatch_id = ?",
-                    (target_dispatch_id,),
-                ).fetchone()
-
-            if status == "verified" and receipt_row is None:
-                raise ValidationError(
-                    "Cannot verify task without a completion receipt on its current dispatch"
-                )
-
-            conn.execute(
-                "UPDATE tasks SET verification_status = ?, verification_notes = ?, "
-                "updated_at = ? WHERE task_id = ?",
-                (status, notes, now, task_id),
-            )
-            if receipt_row is not None:
-                self._update_receipt_verification_conn(conn, receipt_row, status, notes, now)
-
-            return self._hydrate_task(conn, self._get_task_row(conn, task_id))
-
     def reopen_task(
         self,
         task_id: str,
@@ -4560,7 +4142,7 @@ class MaoStore:
                 "SELECT 1 FROM workspace_claims c JOIN dispatches d ON d.dispatch_id = c.dispatch_id "
                 "WHERE d.task_id = ? AND c.state = 'active'", (task_id,),
             ).fetchone():
-                raise ConflictError("Settle the active outcome-v2 dispatch and release its workspace before reopening")
+                raise ConflictError("Settle the active dispatch and release its workspace before reopening")
             active_worker = conn.execute(
                 "SELECT worker_id, status, termination_pending FROM workers "
                 "WHERE task_id = ? AND (status IN ('starting', 'running', 'stalled') OR termination_pending = 1) LIMIT 1",
@@ -4638,7 +4220,7 @@ class MaoStore:
                 for did in downstream_ids:
                     d_row = dep_row_by_id.get(did)
                     if d_row is not None:
-                        ing = self._has_ingestable_dispatch_conn(conn, d_row)
+                        ing = self._current_dispatch_awaiting_settlement_conn(conn, d_row)
                         if ing is not None:
                             ingestable_downstream[did] = str(ing["dispatch_id"])
 
@@ -4882,7 +4464,7 @@ class MaoStore:
     def _outcome_coordinator() -> None:
         from mao.contracts import _coordinator_only
 
-        _coordinator_only("This outcome-v2 operation requires a coordinator process")
+        _coordinator_only("This operation requires a coordinator process")
 
     def set_task_spec(
         self, task_id: str, spec: Any, *, version: int | None = None,
@@ -4890,7 +4472,7 @@ class MaoStore:
         self._outcome_coordinator()
         if version is not None:
             _require_positive_int(version, "version")
-        raw, sha = outcome_v2.canonical_task_spec(spec)
+        raw, sha = outcome.canonical_task_spec(spec)
         parsed = json.loads(raw)
         outcome_providers.git_exclusions(parsed)
         for item in parsed["required_outcomes"]:
@@ -4957,10 +4539,10 @@ class MaoStore:
     def _workspace_identity(root: str, host: str, identity: dict[str, Any]) -> str:
         value = dict(identity)
         if host == "local":
-            value["filesystem"] = outcome_v2.local_workspace_identity(root)
+            value["filesystem"] = outcome.local_workspace_identity(root)
         elif not value:
             raise ValidationError("Non-local workspace registration requires provider identity")
-        return outcome_v2.canonical_json(value)
+        return outcome.canonical_json(value)
 
     def register_workspace(
         self, workspace_id: str, kind: str, root: str, *, host: str = "local",
@@ -4969,7 +4551,7 @@ class MaoStore:
     ) -> dict[str, Any]:
         self._outcome_coordinator()
         workspace_id = validate_safe_id(workspace_id, "workspace_id")
-        _validate_enum(kind, outcome_v2.WORKSPACE_KINDS, "workspace kind")
+        _validate_enum(kind, outcome.WORKSPACE_KINDS, "workspace kind")
         host = _require_non_empty_str(host, "host").lower()
         root = _require_non_empty_str(root, "root")
         if host == "local":
@@ -5052,7 +4634,7 @@ class MaoStore:
             "WHERE c.state = 'active' AND w.host = ?", (host,),
         ):
             other_identity = json.loads(other["identity_json"])
-            if outcome_v2.roots_overlap(root, other["root"]) or (
+            if outcome.roots_overlap(root, other["root"]) or (
                 identity is not None and (
                     identity == other_identity or
                     ("filesystem" in identity and identity["filesystem"] == other_identity.get("filesystem"))
@@ -5062,7 +4644,7 @@ class MaoStore:
         if host == "local":
             for row in conn.execute(
                 "SELECT d.*, w.workdir FROM workers w JOIN dispatches d USING (dispatch_id) "
-                "WHERE d.protocol = 'outcome-v2' AND w.host = 'local' AND ("
+                "WHERE w.host = 'local' AND ("
                 "w.status IN ('starting','running','stalled') OR w.termination_pending = 1 "
                 "OR (w.pid IS NOT NULL AND w.exit_confirmed_at IS NULL))",
             ):
@@ -5070,7 +4652,7 @@ class MaoStore:
                 if launch is None or "workspace-write" not in launch["descriptor"]["capabilities"]:
                     continue
                 task_root = Path(launch["receipt_file"]).parent.resolve()
-                if not task_root.is_relative_to(row["workdir"]) and outcome_v2.roots_overlap(root, str(task_root)):
+                if not task_root.is_relative_to(row["workdir"]) and outcome.roots_overlap(root, str(task_root)):
                     raise ConflictError("Workspace overlaps an active worker's protocol directory")
 
     def _claim_workspace_conn(
@@ -5103,7 +4685,7 @@ class MaoStore:
             workdir = worker["workdir"]
             if workspace["host"] == "local":
                 workdir = os.path.realpath(workdir)
-            if outcome_v2.roots_overlap(workspace["root"], workdir):
+            if outcome.roots_overlap(workspace["root"], workdir):
                 raise ConflictError("Workspace overlaps an active or unconfirmed worker directory")
         if workspace["host"] == "local":
             for legacy in conn.execute(
@@ -5111,7 +4693,7 @@ class MaoStore:
                 "OR EXISTS (SELECT 1 FROM worktree_claims c WHERE c.worktree_id = w.worktree_id "
                 "AND c.status IN ('active','stale'))",
             ):
-                if outcome_v2.roots_overlap(workspace["root"], legacy["worktree_path"]):
+                if outcome.roots_overlap(workspace["root"], legacy["worktree_path"]):
                     raise ConflictError("Workspace overlaps an active or stale worktree claim")
         dispatch = self._get_dispatch_row(conn, dispatch_id)
         ctx = self._collector_context_conn(conn, dispatch, workspace)
@@ -5129,7 +4711,7 @@ class MaoStore:
         if baseline is not None:
             conn.execute(
                 "INSERT INTO workspace_baselines (dispatch_id, root, payload_json) VALUES (?, ?, ?)",
-                (dispatch_id, workspace["root"], outcome_v2.canonical_json(baseline)),
+                (dispatch_id, workspace["root"], outcome.canonical_json(baseline)),
             )
         claim = conn.execute("SELECT * FROM workspace_claims WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
         return dict(claim, access=ctx["access"])
@@ -5195,16 +4777,16 @@ class MaoStore:
             ):
                 raise BlockedError("Reconcile unresolved effects before releasing the workspace")
             if worker is not None and worker["status"] != "released":
-                self.release_worker(worker["worker_id"], update_worktree_claim=True)
+                self.release_worker(worker["worker_id"])
             return self._release_workspace_conn(conn, dispatch, utc_now_iso())
 
     def _active_outcome_dispatch(
         self, conn: sqlite3.Connection, dispatch_id: str, *, launch_token: str | None = None,
-        authenticate_worker: bool = False,
+        authenticate_worker: bool = False, ssh_projection: bool = False,
     ) -> tuple[sqlite3.Row, sqlite3.Row]:
         dispatch = self._get_dispatch_row(conn, dispatch_id)
-        if dispatch["protocol"] != "outcome-v2":
-            raise ConflictError("Operation requires an outcome-v2 dispatch")
+        if not ssh_projection and self._ssh_dispatch_link_conn(conn, dispatch_id) is not None:
+            raise ConflictError("This dispatch is owned by its SSH execution host")
         if authenticate_worker:
             self._require_outcome_token(dispatch, launch_token)
         task = self._get_task_row(conn, dispatch["task_id"])
@@ -5222,44 +4804,62 @@ class MaoStore:
         return dispatch, workspace
 
     @staticmethod
+    def _ssh_dispatch_link_conn(conn: sqlite3.Connection, dispatch_id: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT response_json FROM mutation_receipts WHERE request_id = ? "
+            "AND method = 'dispatch.ssh.link' AND state = 'completed'",
+            (f"\x00dispatch.ssh.link:{dispatch_id}",),
+        ).fetchone()
+        return json.loads(row["response_json"]) if row is not None else None
+
+    def get_ssh_dispatch_link(self, dispatch_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            link = self._ssh_dispatch_link_conn(conn, dispatch_id)
+            if link is None:
+                return None
+            executor = conn.execute(
+                "SELECT response_json FROM mutation_receipts WHERE request_id = ? "
+                "AND method = 'dispatch.ssh.execution' AND state = 'completed'",
+                (f"\x00dispatch.ssh.execution:{dispatch_id}",),
+            ).fetchone()
+            return {**link, **(json.loads(executor["response_json"]) if executor is not None else {})}
+
+    @staticmethod
     def _require_outcome_token(dispatch: sqlite3.Row, launch_token: str | None) -> None:
         if (
             not isinstance(launch_token, str) or not launch_token.isascii()
             or not secrets.compare_digest(launch_token, dispatch["launch_token"])
         ):
-            raise ValidationError("A matching launch_token is required for outcome-v2")
+            raise ValidationError(
+                "A matching launch_token is required",
+                details={"reason": "launch_token_required" if launch_token is None else "launch_token_mismatch"},
+            )
 
     def _outcome_binding_conn(
-        self, conn: sqlite3.Connection, task: sqlite3.Row, protocol: str, spec_version: int | None,
+        self, conn: sqlite3.Connection, task: sqlite3.Row, spec_version: int | None,
         workspace_id: str | None, override_prior_worker: bool,
-    ) -> tuple[sqlite3.Row | None, sqlite3.Row | None, str | None]:
+    ) -> tuple[sqlite3.Row, sqlite3.Row, str]:
         task_id = task["task_id"]
-        if protocol == "one-v1":
-            if spec_version is not None or workspace_id is not None or conn.execute(
-                "SELECT 1 FROM task_specs WHERE task_id = ? LIMIT 1", (task_id,),
-            ).fetchone():
-                raise ConflictError("A task with a TaskSpec or workspace binding requires outcome-v2")
-            return None, None, None
         self._outcome_coordinator()
         if override_prior_worker:
-            raise ValidationError("outcome-v2 requires confirmed prior worker exit")
+            raise ValidationError("Dispatch requires confirmed prior worker exit")
         if conn.execute(
             "SELECT 1 FROM workspace_claims c JOIN dispatches d ON d.dispatch_id = c.dispatch_id "
             "WHERE d.task_id = ? AND c.state = 'active'", (task_id,),
         ).fetchone():
             raise ConflictError("Task already has a dispatch with an active workspace claim")
-        workspace = self._workspace_row(conn, _require_non_empty_str(workspace_id, "workspace_id"))
         spec = self._task_spec_row(conn, task_id, spec_version)
         frozen = json.loads(spec["spec_json"])
         self._assert_effect_retry_conn(conn, task, frozen)
         expected = frozen["workspace"]
+        workspace = self._workspace_row(conn, workspace_id or expected["ref"])
         if workspace["kind"] != expected["kind"] or expected["ref"] not in (workspace["id"], workspace["root"]):
             raise ConflictError("Workspace registration does not match the TaskSpec workspace")
         if workspace["kind"] == "task_dir" and workspace["root"] != (
             os.path.realpath(task["task_dir"]) if workspace["host"] == "local" else task["task_dir"]
         ):
             raise ConflictError("task_dir workspace must match the task directory")
-        return spec, workspace, outcome_v2.brief_sha(task["brief_path"])
+        return spec, workspace, outcome.brief_sha(task["brief_path"])
 
     @staticmethod
     def _outcome_upstream_conn(
@@ -5280,9 +4880,9 @@ class MaoStore:
         dispatch_id: str, spec_sha: str, task_md_sha: str,
         workspace: sqlite3.Row, upstream: dict[str, Any],
     ) -> str:
-        return outcome_v2.digest({
+        return outcome.digest({
             "dispatch_id": dispatch_id,
-            "protocol": "outcome-v2",
+            "domain": "mao.launch",
             "spec_sha": spec_sha,
             "task_md_sha": task_md_sha,
             "workspace": {k: workspace[k] for k in (
@@ -5294,7 +4894,7 @@ class MaoStore:
     def _assert_outcome_launch_binding(
         self, conn: sqlite3.Connection, dispatch: sqlite3.Row, workspace: sqlite3.Row,
     ) -> None:
-        brief_sha = outcome_v2.brief_sha(dispatch["brief_path"])
+        brief_sha = outcome.brief_sha(dispatch["brief_path"])
         manifest = self._stored_launch_spec(dispatch)
         binding_hash = manifest["outcome_binding_hash"] if manifest else dispatch["launch_spec_hash"]
         if brief_sha != dispatch["task_md_sha"] or binding_hash != self._outcome_launch_hash(
@@ -5308,8 +4908,8 @@ class MaoStore:
         raw = dispatch["launch_spec_json"]
         if raw is None:
             return None
-        spec = outcome_v2.parse_json(raw)
-        if not isinstance(spec, dict) or outcome_v2.digest(spec) != dispatch["launch_spec_hash"]:
+        spec = outcome.parse_json(raw)
+        if not isinstance(spec, dict) or outcome.digest(spec) != dispatch["launch_spec_hash"]:
             raise ConflictError("Frozen LaunchSpec hash mismatch")
         return dict(spec, launch_spec_hash=dispatch["launch_spec_hash"])
 
@@ -5353,11 +4953,9 @@ class MaoStore:
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
         override_prior_worker: bool = False,
-        protocol: str = "one-v1",
         spec_version: int | None = None,
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
-        _validate_enum(protocol, outcome_v2.PROTOCOLS, "protocol")
         if spec_version is not None:
             _require_positive_int(spec_version, "spec_version")
         if not isinstance(change_summary, str):
@@ -5403,10 +5001,8 @@ class MaoStore:
                 from mao.orchestration.live import managed_task_checks
 
                 checks = managed_task_checks(managed, task_id)
-                if checks and protocol != "outcome-v2":
-                    raise ConflictError("Requirement-linked tasks require outcome-v2")
             spec, workspace, task_md_sha = self._outcome_binding_conn(
-                conn, task_row, protocol, spec_version, workspace_id, override_prior_worker,
+                conn, task_row, spec_version, workspace_id, override_prior_worker,
             )
             if checks:
                 actual = {check["id"]: check for check in json.loads(spec["spec_json"])["checks"]}
@@ -5541,24 +5137,7 @@ class MaoStore:
                 resolved_retry_of = None
                 inherited_failures = 0
 
-            # Guard against overlapping duplicate agents: verify every prior worker on this
-            # task without exit_confirmed_at is confirmed exited, or require explicit audited override.
-            previously_overridden_ids: set[str] = set()
-            for ov_row in conn.execute(
-                "SELECT prior_worker_override_json FROM dispatches "
-                "WHERE task_id = ? AND prior_worker_override = 1 "
-                "AND prior_worker_override_json IS NOT NULL",
-                (task_id,),
-            ).fetchall():
-                try:
-                    ov_parsed = json.loads(ov_row["prior_worker_override_json"])
-                    if isinstance(ov_parsed, dict):
-                        for item in ov_parsed.get("overridden_workers") or []:
-                            if isinstance(item, dict) and item.get("worker_id"):
-                                previously_overridden_ids.add(str(item["worker_id"]))
-                except (json.JSONDecodeError, TypeError):
-                    pass
-
+            # Every prior worker must have exited before the task runs again.
             unconfirmed_rows = conn.execute(
                 "SELECT * FROM workers "
                 "WHERE task_id = ? AND status NOT IN ('starting', 'running', 'stalled') "
@@ -5588,8 +5167,6 @@ class MaoStore:
                         (now, w_obj["worker_id"]),
                     )
                     continue
-                if liveness == "unverifiable" and w_obj["worker_id"] in previously_overridden_ids:
-                    continue
                 blocking_workers.append(
                     {
                         "worker_id": w_obj["worker_id"],
@@ -5606,33 +5183,14 @@ class MaoStore:
                     }
                 )
 
-            override_flag = 0
-            override_json: str | None = None
             if blocking_workers:
-                if not override_prior_worker:
-                    summary_parts = [
-                        f"{bw['worker_id']} (status={bw['status']}, liveness={bw['liveness']}, host={bw['host']})"
-                        for bw in blocking_workers
-                    ]
-                    raise ConflictError(
-                        f"Cannot dispatch task {task_id!r} while prior worker(s) are still live or unverifiable: "
-                        f"{', '.join(summary_parts)}. "
-                        "Confirm the prior process group has exited (or stop it) before retrying, "
-                        "or pass --override-prior-worker to record an explicit audited override.",
-                        details={
-                            "task_id": task_id,
-                            "reason": "prior_worker_not_confirmed_exited",
-                            "blocking_workers": blocking_workers,
-                        },
-                    )
-                override_flag = 1
-                override_json = json.dumps(
-                    {
-                        "overridden_workers": blocking_workers,
-                        "overridden_at": now,
-                        "change_summary": change_summary,
+                raise ConflictError(
+                    f"Cannot dispatch task {task_id!r} until its prior workers have confirmed exit",
+                    details={
+                        "task_id": task_id,
+                        "reason": "prior_worker_not_confirmed_exited",
+                        "blocking_workers": blocking_workers,
                     },
-                    sort_keys=True,
                 )
 
             if explicit_id is not None:
@@ -5657,27 +5215,10 @@ class MaoStore:
             launch_token = secrets.token_hex(16)
             upstream_snapshot = self._upstream_dispatch_snapshot_conn(conn, task_id)
             upstream_snapshot_json = json.dumps(upstream_snapshot, sort_keys=True)
-            launch_spec_hash = (
-                self._outcome_launch_hash(
-                    final_dispatch_id, spec["spec_sha"], task_md_sha, workspace,
-                    self._outcome_upstream_conn(conn, task_id),
-                )
-                if spec is not None else None
+            launch_spec_hash = self._outcome_launch_hash(
+                final_dispatch_id, spec["spec_sha"], task_md_sha, workspace,
+                self._outcome_upstream_conn(conn, task_id),
             )
-
-            # Retire any prior unstarted 'created' dispatch on this task when superseding it.
-            retired_rows = conn.execute(
-                "SELECT dispatch_id FROM dispatches WHERE task_id = ? AND status = 'created'",
-                (task_id,),
-            ).fetchall()
-            conn.execute(
-                "UPDATE dispatches SET status = 'stopped', ended_at = COALESCE(ended_at, ?), "
-                "progress_note = NULL, progress_updated_at = NULL "
-                "WHERE task_id = ? AND status = 'created'",
-                (now, task_id),
-            )
-            for retired in retired_rows:
-                self._close_questions_for_dispatch_conn(conn, retired["dispatch_id"], now=now)
 
             try:
                 conn.execute(
@@ -5685,9 +5226,9 @@ class MaoStore:
                     "(dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
                     "task_dir, brief_path, status, failure_count, launch_token, "
                     "upstream_dispatches_json, prior_worker_override, prior_worker_override_json, "
-                    "created_at, protocol, spec_version, spec_sha, task_md_sha, workspace_id, generation, "
+                    "created_at, spec_version, spec_sha, task_md_sha, workspace_id, generation, "
                     "launch_spec_hash) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         final_dispatch_id,
                         task_id,
@@ -5700,15 +5241,14 @@ class MaoStore:
                         inherited_failures,
                         launch_token,
                         upstream_snapshot_json,
-                        override_flag,
-                        override_json,
+                        0,
+                        None,
                         dispatch_timestamp(),
-                        protocol,
-                        spec["version"] if spec is not None else None,
-                        spec["spec_sha"] if spec is not None else None,
+                        spec["version"],
+                        spec["spec_sha"],
                         task_md_sha,
-                        workspace_id,
-                        workspace["generation"] if workspace is not None else None,
+                        workspace["id"],
+                        workspace["generation"],
                         launch_spec_hash,
                     ),
                 )
@@ -5720,38 +5260,11 @@ class MaoStore:
                 "updated_at = ? WHERE task_id = ?",
                 (final_dispatch_id, now, task_id),
             )
-            if workspace is not None:
-                self._claim_workspace_conn(conn, workspace, final_dispatch_id, workspace["generation"])
-                conn.execute(
-                    "UPDATE tasks SET verification_status = 'unverified', verification_notes = NULL WHERE task_id = ?",
-                    (task_id,),
-                )
-            if override_flag:
-                ov_desc = ", ".join(
-                    f"{bw['worker_id']} ({bw['status']}/{bw['liveness']}@{bw['host']})"
-                    for bw in blocking_workers
-                )
-                self._send_message_conn(
-                    conn,
-                    task_row["run_id"],
-                    "info",
-                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                    sender=DEFAULT_COORDINATOR_RECIPIENT,
-                    task_id=task_id,
-                    dispatch_id=final_dispatch_id,
-                    subject=f"Prior worker liveness override: {task_row['slug']}",
-                    body=(
-                        f"Dispatch {final_dispatch_id} created with explicit --override-prior-worker "
-                        f"while prior worker(s) were not confirmed exited: {ov_desc}."
-                    ),
-                    payload={
-                        "reason": "prior_worker_override",
-                        "dispatch_id": final_dispatch_id,
-                        "task_id": task_id,
-                        "overridden_workers": blocking_workers,
-                        "change_summary": change_summary,
-                    },
-                )
+            self._claim_workspace_conn(conn, workspace, final_dispatch_id, workspace["generation"])
+            conn.execute(
+                "UPDATE tasks SET verification_status = 'unverified', verification_notes = NULL WHERE task_id = ?",
+                (task_id,),
+            )
             return self._hydrate_dispatch(
                 conn, self._get_dispatch_row(conn, final_dispatch_id)
             )
@@ -5792,10 +5305,9 @@ class MaoStore:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
             row = self._get_dispatch_row(conn, dispatch_id)
-            if row["protocol"] == "outcome-v2":
-                self._active_outcome_dispatch(conn, dispatch_id)
-                if status not in ("running", "stalled", "unverified"):
-                    raise ConflictError("Use dispatch finish or reject to settle outcome-v2")
+            self._active_outcome_dispatch(conn, dispatch_id)
+            if status not in ("running", "stalled", "unverified"):
+                raise ConflictError("Use dispatch finish or reject to settle a dispatch")
             current_status = row["status"]
             allowed = _LEGAL_DISPATCH_TRANSITIONS.get(current_status, frozenset())
             if status not in allowed:
@@ -5851,73 +5363,37 @@ class MaoStore:
                 )
             return self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
 
-    def claim_dispatch_terminal(
-        self,
-        dispatch_id: str,
-        status: str,
-        *,
-        ended_at: str | None = None,
-        last_failure: str | None = None,
-        increment_failure: bool = False,
-        circuit_break_threshold: int = DEFAULT_CIRCUIT_BREAK_FAILURES,
-    ) -> tuple[bool, dict[str, Any]]:
-        """Atomically settle an unsettled dispatch; returns (claimed, dispatch)."""
+    def claim_dispatch_terminal(self, dispatch_id: str, status: str) -> tuple[bool, dict[str, Any]]:
         _validate_enum(status, TERMINAL_DISPATCH_STATUSES, "terminal dispatch status")
-        now = ended_at or dispatch_timestamp()
-        with self._connect(write=True) as conn:
-            row = self._get_dispatch_row(conn, dispatch_id)
-            if row["protocol"] == "outcome-v2":
-                if status == "completed":
-                    raise ConflictError("Use dispatch finish to settle outcome-v2")
-                return False, self._hydrate_dispatch(conn, row)
-            if row["status"] in TERMINAL_DISPATCH_STATUSES:
-                return False, self._hydrate_dispatch(conn, row)
-            failure_count = int(row["failure_count"])
-            target_status = status
-            if increment_failure:
-                failure_count += 1
-                if failure_count >= circuit_break_threshold:
-                    # Remote SSH workers skip local receipt auto-ingestion, so an
-                    # unverified exit must not auto-trip circuit_broken and lock out
-                    # manual `mao receipt ingest`. Retries remain blocked by
-                    # create_dispatch() until receipt ingestion or explicit reopen.
-                    defer_remote_break = False
-                    if status == "unverified":
-                        w_row = conn.execute(
-                            "SELECT host FROM workers WHERE dispatch_id = ?",
-                            (dispatch_id,),
-                        ).fetchone()
-                        if w_row is not None and w_row["host"] != "local":
-                            defer_remote_break = True
-                    if not defer_remote_break:
-                        target_status = "circuit_broken"
-            new_last_failure = last_failure if last_failure is not None else row["last_failure"]
-            cur = conn.execute(
-                "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
-                "failure_count = ?, last_failure = ?, progress_note = NULL, progress_updated_at = NULL "
-                "WHERE dispatch_id = ? AND status IN ('created', 'running', 'stalled')",
-                (target_status, now, failure_count, new_last_failure, dispatch_id),
-            )
-            claimed = cur.rowcount == 1
-            if claimed:
-                # Classify the original signal even if this claim trips the breaker.
-                self._record_settlement_failure_conn(conn, dispatch_id, status, new_last_failure)
-                self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
-            return claimed, self._hydrate_dispatch(conn, self._get_dispatch_row(conn, dispatch_id))
+        with self._connect() as conn:
+            self._get_dispatch_row(conn, dispatch_id)
+        raise ConflictError("Use dispatch finish or reject to settle a dispatch")
 
-    def mark_outcome_worker_ended(self, dispatch_id: str, ended_at: str) -> None:
+    def mark_outcome_worker_ended(
+        self, dispatch_id: str, ended_at: str, *, last_failure: str | None = None,
+    ) -> None:
         """Close process tracking while leaving the outcome and claim open for settlement."""
         with self._connect(write=True) as conn:
+            self._get_dispatch_row(conn, dispatch_id)
+            worker = self._outcome_worker_row(conn, dispatch_id)
+            if worker is None or worker["status"] not in TERMINAL_WORKER_STATUSES:
+                return
+            signal = classify_failure(
+                last_failure or "", termination_reason=worker["termination_reason"],
+                missing_receipt=worker["exit_code"] not in (0, None) and not self.has_receipt(dispatch_id),
+                log_file=worker["log_file"],
+            )
             updated = conn.execute(
                 "UPDATE dispatches SET status = 'unverified', ended_at = COALESCE(ended_at, ?), "
+                "failure_count = failure_count + ?, last_failure = COALESCE(?, last_failure), "
                 "progress_note = NULL, progress_updated_at = NULL "
-                "WHERE dispatch_id = ? AND protocol = 'outcome-v2' "
-                "AND status IN ('created', 'running', 'stalled') "
-                "AND EXISTS (SELECT 1 FROM workers WHERE dispatch_id = dispatches.dispatch_id "
-                "AND status IN ('exited', 'stopped', 'timed_out', 'abandoned', 'released'))",
-                (ended_at, dispatch_id),
+                "WHERE dispatch_id = ? "
+                "AND status IN ('created', 'running', 'stalled')",
+                (ended_at, int(signal is not None), last_failure or (signal[1] if signal else None), dispatch_id),
             )
             if updated.rowcount:
+                if signal is not None:
+                    self._insert_failure_conn(conn, dispatch_id, signal[0], "settlement", signal[1])
                 self._close_questions_for_dispatch_conn(conn, dispatch_id, now=ended_at)
 
     # ------------------------------------------------------------------
@@ -6000,33 +5476,30 @@ class MaoStore:
         with self._connect(write=True) as conn:
             dispatch_row = self._get_dispatch_row(conn, dispatch_id)
             task_row = self._get_task_row(conn, dispatch_row["task_id"])
+            if host_clean != "local":
+                raise ValidationError("Use dispatch ssh for managed remote report execution")
 
-            if dispatch_row["protocol"] == "outcome-v2":
-                _, workspace = self._active_outcome_dispatch(conn, dispatch_id)
-                self._assert_workspace_identity(workspace)
-                if host_clean == "local":
-                    workdir_clean = os.path.realpath(workdir_clean)
-                if (host_clean, workdir_clean) != (workspace["host"], workspace["root"]):
-                    raise ConflictError("Worker directory does not match the frozen workspace")
-                if skip_permissions:
-                    raise ValidationError("outcome-v2 does not allow skipping worker permissions")
-                spec = self._outcome_spec_conn(conn, dispatch_row)
-                if launch_spec is not None:
-                    validate_launch_requirements(launch_spec.descriptor, spec)
-                elif adapter in ("generic", "claude", "agy"):
-                    validate_launch_requirements(
-                        describe_adapter(adapter, host=host_clean, permission_mode=permission_mode), spec,
-                    )
-                if self._unmet_dependencies(conn, task_row["task_id"]) or (
-                    self._upstream_dispatch_snapshot_conn(conn, task_row["task_id"])
-                    != json.loads(dispatch_row["upstream_dispatches_json"])
-                ):
-                    raise BlockedError("Worker start requires unchanged, completed upstream dependencies")
-                self._assert_outcome_launch_binding(conn, dispatch_row, workspace)
-            else:
-                self._assert_no_workspace_overlap_conn(
-                    conn, host_clean.lower(), os.path.realpath(workdir_clean) if host_clean == "local" else workdir_clean,
+            _, workspace = self._active_outcome_dispatch(conn, dispatch_id)
+            self._assert_workspace_identity(workspace)
+            if host_clean == "local":
+                workdir_clean = os.path.realpath(workdir_clean)
+            if (host_clean, workdir_clean) != (workspace["host"], workspace["root"]):
+                raise ConflictError("Worker directory does not match the frozen workspace")
+            if skip_permissions:
+                raise ValidationError("Managed dispatch does not allow skipping worker permissions")
+            spec = self._outcome_spec_conn(conn, dispatch_row)
+            if launch_spec is not None:
+                validate_launch_requirements(launch_spec.descriptor, spec)
+            elif adapter in ("generic", "claude", "agy"):
+                validate_launch_requirements(
+                    describe_adapter(adapter, host=host_clean, permission_mode=permission_mode), spec,
                 )
+            if self._unmet_dependencies(conn, task_row["task_id"]) or (
+                self._upstream_dispatch_snapshot_conn(conn, task_row["task_id"])
+                != json.loads(dispatch_row["upstream_dispatches_json"])
+            ):
+                raise BlockedError("Worker start requires unchanged, completed upstream dependencies")
+            self._assert_outcome_launch_binding(conn, dispatch_row, workspace)
 
             if dispatch_row["status"] != "created":
                 raise ConflictError(
@@ -6054,9 +5527,12 @@ class MaoStore:
                 )
 
             if status in _ACTIVE_WORKER_STATUSES:
+                run = self._get_run_row(conn, dispatch_row["run_id"])
+                if run["status"] != "active":
+                    raise ConflictError(f"Cannot start a worker in {run['status']!r} run {run['run_id']!r}")
                 open_gates = self._open_gate_ids(
                     conn, dispatch_row["task_id"],
-                    exclude_effects_for=dispatch_id if dispatch_row["protocol"] == "outcome-v2" else None,
+                    exclude_effects_for=dispatch_id,
                 )
                 if open_gates or task_row["status"] == "blocked":
                     raise BlockedError(
@@ -6091,7 +5567,7 @@ class MaoStore:
                     "task_id": task_row["task_id"], "run_id": task_row["run_id"], "host": host_clean,
                     "workdir": workdir_clean, "exec_command": cmd_list, "log_file": log_file_clean,
                     "result_file": result_file, "launch_token": dispatch_row["launch_token"],
-                    "protocol": dispatch_row["protocol"], "outcome_binding_hash": dispatch_row["launch_spec_hash"],
+                    "outcome_binding_hash": dispatch_row["launch_spec_hash"],
                     "timeout_sec": timeout_sec, "stall_timeout_sec": stall_timeout_sec,
                     "skip_permissions": skip_permissions,
                 }
@@ -6099,7 +5575,7 @@ class MaoStore:
                     raise ConflictError("Worker registration does not match the rendered LaunchSpec")
                 if dispatch_row["launch_spec_json"] is not None:
                     raise ConflictError("LaunchSpec is already frozen")
-                if dispatch_row["protocol"] == "outcome-v2" and "workspace-write" in launch_spec.descriptor.capabilities:
+                if "workspace-write" in launch_spec.descriptor.capabilities:
                     task_root = Path(manifest["receipt_file"]).parent.resolve()
                     if not task_root.is_relative_to(workdir_clean):
                         self._assert_no_workspace_overlap_conn(conn, host_clean, str(task_root))
@@ -6108,14 +5584,14 @@ class MaoStore:
                             "status IN ('starting','running','stalled') OR termination_pending = 1 "
                             "OR (pid IS NOT NULL AND exit_confirmed_at IS NULL))",
                         ):
-                            if outcome_v2.roots_overlap(str(task_root), os.path.realpath(occupied_worker["workdir"])):
+                            if outcome.roots_overlap(str(task_root), os.path.realpath(occupied_worker["workdir"])):
                                 raise ConflictError("Protocol directory overlaps an active worker's workspace")
                 assert_distinct_launch_paths(
                     launch_paths(manifest), occupied=self._active_launch_paths_conn(conn),
                 )
                 conn.execute(
                     "UPDATE dispatches SET launch_spec_hash = ?, launch_spec_json = ? WHERE dispatch_id = ?",
-                    (spec_hash, outcome_v2.canonical_json(manifest), dispatch_id),
+                    (spec_hash, outcome.canonical_json(manifest), dispatch_id),
                 )
 
             try:
@@ -6188,7 +5664,6 @@ class MaoStore:
         dispatch_id: str | None = None,
         allow_supersede_created: bool = True,
         override_prior_worker: bool = False,
-        protocol: str = "one-v1",
         spec_version: int | None = None,
         workspace_id: str | None = None,
         on_before_commit: Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], None] | None = None,
@@ -6196,12 +5671,12 @@ class MaoStore:
         """Atomically create a dispatch and register its worker in one write transaction."""
         with self._connect(write=True) as conn:
             existing = None
-            if protocol == "outcome-v2" and dispatch_id is not None:
+            if dispatch_id is not None:
                 self._outcome_coordinator()
                 existing = conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
             if existing is not None:
                 if (
-                    existing["task_id"] != task_id or existing["protocol"] != protocol
+                    existing["task_id"] != task_id
                     or (spec_version is not None and existing["spec_version"] != spec_version)
                     or (workspace_id is not None and existing["workspace_id"] != workspace_id)
                     or retry_of is not None or change_summary or override_prior_worker
@@ -6216,7 +5691,6 @@ class MaoStore:
                     dispatch_id=dispatch_id,
                     allow_supersede_created=allow_supersede_created,
                     override_prior_worker=override_prior_worker,
-                    protocol=protocol,
                     spec_version=spec_version,
                     workspace_id=workspace_id,
                 )
@@ -6416,7 +5890,7 @@ class MaoStore:
                     (now, supervisor_pid, actual_worker_id),
                 )
                 return False, _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
-            if disp_row["protocol"] == "outcome-v2" and disp_row["launch_spec_json"] is not None:
+            if disp_row["launch_spec_json"] is not None:
                 _, workspace = self._active_outcome_dispatch(conn, row["dispatch_id"])
                 self._assert_workspace_identity(workspace)
                 self._assert_outcome_launch_binding(conn, disp_row, workspace)
@@ -6461,15 +5935,6 @@ class MaoStore:
             actual_worker_id = row["worker_id"]
             disp_row = self._get_dispatch_row(conn, row["dispatch_id"])
             if disp_row["status"] in TERMINAL_DISPATCH_STATUSES:
-                return False, _deserialize_worker(row)
-            has_rcpt = (
-                conn.execute(
-                    "SELECT 1 FROM receipts WHERE dispatch_id = ? LIMIT 1",
-                    (row["dispatch_id"],),
-                ).fetchone()
-                is not None
-            )
-            if has_rcpt and disp_row["protocol"] == "one-v1":
                 return False, _deserialize_worker(row)
             cur = conn.execute(
                 "UPDATE workers SET status = 'stalled', stalled_alerted = 1 "
@@ -6565,7 +6030,6 @@ class MaoStore:
         worker_or_dispatch_id: str,
         worker_status: str,
         *,
-        dispatch_status: str | None = None,
         allowed_from: tuple[str, ...] = ACTIVE_WORKER_STATUSES,
         exit_code: int | None = None,
         ended_at: str | None = None,
@@ -6573,22 +6037,14 @@ class MaoStore:
         last_log_size: int | None = None,
         last_result_size: int | None = None,
         last_failure: str | None = None,
-        increment_failure: bool = False,
-        circuit_break_threshold: int = DEFAULT_CIRCUIT_BREAK_FAILURES,
-        mark_task_failed: bool = True,
-        task_only_if_statuses: tuple[str, ...] | None = None,
-        respect_open_gates: bool = True,
-        skip_dispatch_if_receipt: bool = False,
         termination_pending: bool | None = None,
         exit_confirmed_at: str | None = None,
-        release_worktree_reason: str | None = None,
-        mark_worktree_stale_reason: str | None = None,
         message_builder: Callable[
             [dict[str, Any], dict[str, Any], bool], dict[str, Any] | None
         ]
         | None = None,
     ) -> dict[str, Any]:
-        """Atomically settle worker, dispatch, task, questions, and optional message in one transaction."""
+        """Atomically record worker exit and preserve the attempt for independent settlement."""
         now = ended_at or utc_now_iso()
         with self._connect(write=True) as conn:
             claimed_worker, worker = self.claim_worker_terminal(
@@ -6608,43 +6064,14 @@ class MaoStore:
             if not claimed_worker:
                 return {
                     "claimed_worker": False,
-                    "claimed_dispatch": False,
-                    "task_failed": False,
                     "has_receipt": has_rcpt,
                     "worker": worker,
                     "dispatch": self.get_dispatch(dispatch_id),
                     "message": None,
                 }
 
-            claimed_dispatch = False
-            task_failed = False
-            if dispatch_status is not None and not (skip_dispatch_if_receipt and has_rcpt):
-                claimed_dispatch, dispatch = self.claim_dispatch_terminal(
-                    dispatch_id,
-                    dispatch_status,
-                    ended_at=now,
-                    last_failure=last_failure,
-                    increment_failure=increment_failure,
-                    circuit_break_threshold=circuit_break_threshold,
-                )
-                if mark_task_failed and claimed_dispatch:
-                    task_failed = self.mark_task_failed_if_current(
-                        worker["task_id"],
-                        dispatch_id,
-                        only_if_statuses=task_only_if_statuses,
-                        respect_open_gates=respect_open_gates,
-                    )
-            else:
-                dispatch = self.get_dispatch(dispatch_id)
-
-            if release_worktree_reason is not None:
-                self._update_worker_worktree_claim_conn(
-                    conn, worker["worker_id"], dispatch_id, reason=release_worktree_reason, released_at=now,
-                )
-            elif mark_worktree_stale_reason is not None:
-                self._update_worker_worktree_claim_conn(
-                    conn, worker["worker_id"], dispatch_id, reason=mark_worktree_stale_reason,
-                )
+            self.mark_outcome_worker_ended(dispatch_id, now, last_failure=last_failure)
+            dispatch = self.get_dispatch(dispatch_id)
 
             message: dict[str, Any] | None = None
             if message_builder is not None:
@@ -6654,8 +6081,6 @@ class MaoStore:
 
             return {
                 "claimed_worker": True,
-                "claimed_dispatch": claimed_dispatch,
-                "task_failed": task_failed,
                 "has_receipt": has_rcpt,
                 "worker": worker,
                 "dispatch": dispatch,
@@ -6692,40 +6117,23 @@ class MaoStore:
                 )
             return _deserialize_worker(self._get_worker_row(conn, actual_worker_id))
 
-    @staticmethod
-    def _update_worker_worktree_claim_conn(
-        conn: sqlite3.Connection,
-        worker_id: str,
-        dispatch_id: str,
-        *,
-        reason: str,
-        released_at: str | None = None,
-    ) -> None:
-        conn.execute(
-            "UPDATE worktree_claims SET status = ?, released_at = ?, release_reason = ? "
-            "WHERE claim_id = (SELECT worktree_claim_id FROM workers WHERE worker_id = ?) "
-            "AND owner_dispatch_id = ? AND status = 'active'",
-            ("released" if released_at is not None else "stale", released_at, reason, worker_id, dispatch_id),
-        )
-
     def release_worker(
         self,
         worker_or_dispatch_id: str,
         *,
         mark_exit_confirmed: bool = False,
-        update_worktree_claim: bool = False,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect(write=True) as conn:
             row = self._get_worker_row(conn, worker_or_dispatch_id)
             dispatch = self._get_dispatch_row(conn, row["dispatch_id"])
-            if dispatch["protocol"] == "outcome-v2" and dispatch["status"] != "completed":
+            if dispatch["status"] != "completed":
                 self._outcome_coordinator()
                 if not conn.execute(
                     "SELECT 1 FROM outcome_settlements WHERE dispatch_id = ? AND decision = 'rejected'",
                     (dispatch["dispatch_id"],),
                 ).fetchone():
-                    raise ConflictError("Release outcome-v2 through dispatch finish or after rejection")
+                    raise ConflictError("Release workspace claims through dispatch finish or after rejection")
                 self._require_outcome_worker_exit(row)
             if row["status"] in _ACTIVE_WORKER_STATUSES or bool(row["termination_pending"]):
                 raise ConflictError(
@@ -6749,14 +6157,6 @@ class MaoStore:
                     "UPDATE workers SET status = 'released', released_at = COALESCE(released_at, ?), "
                     "ended_at = COALESCE(ended_at, ?) WHERE worker_id = ?",
                     (now, now, row["worker_id"]),
-                )
-            if update_worktree_claim and row["status"] != "released":
-                self._update_worker_worktree_claim_conn(
-                    conn,
-                    row["worker_id"],
-                    row["dispatch_id"],
-                    reason="worker_released" if mark_exit_confirmed else "worker_released_unverifiable",
-                    released_at=now if mark_exit_confirmed else None,
                 )
             return _deserialize_worker(self._get_worker_row(conn, row["worker_id"]))
 
@@ -7334,74 +6734,18 @@ class MaoStore:
             task_row = self._get_task_row(conn, task_id)
             remaining_open = self._open_gate_ids(conn, task_id)
 
-            invalidated_dispatch_id: str | None = None
-            if not remaining_open and task_row["status"] == "blocked":
-                new_task_status: str | None = None
-                curr_disp_id = task_row["current_dispatch_id"]
-                unmet_deps = self._unmet_dependencies(conn, task_id)
-                if curr_disp_id is not None:
-                    worker_row = conn.execute(
-                        "SELECT status FROM workers WHERE dispatch_id = ?",
-                        (curr_disp_id,),
-                    ).fetchone()
-                    disp_row = conn.execute(
-                        "SELECT status, upstream_dispatches_json, protocol FROM dispatches WHERE dispatch_id = ?",
-                        (curr_disp_id,),
-                    ).fetchone()
-                    provenance_stale = False
-                    if disp_row is not None and disp_row["upstream_dispatches_json"] is not None:
-                        expected_up = json.loads(disp_row["upstream_dispatches_json"])
-                        actual_up = self._upstream_dispatch_snapshot_conn(conn, task_id)
-                        if actual_up != expected_up:
-                            provenance_stale = True
-                    if disp_row is not None and disp_row["protocol"] == "outcome-v2":
-                        new_task_status = task_row["pre_block_status"] or "dispatched"
-                    elif worker_row is not None and worker_row["status"] in ("running", "stalled"):
-                        new_task_status = "running"
-                    elif worker_row is not None and worker_row["status"] == "starting":
-                        new_task_status = "pending" if unmet_deps else "dispatched"
-                    elif disp_row is not None and disp_row["status"] in ("running", "stalled"):
-                        new_task_status = "running"
-                    elif disp_row is not None and disp_row["status"] == "created":
-                        if unmet_deps or provenance_stale:
-                            conn.execute(
-                                "UPDATE dispatches SET status = 'stopped', "
-                                "ended_at = COALESCE(ended_at, ?), "
-                                "last_failure = COALESCE(last_failure, ?), "
-                                "progress_note = NULL, progress_updated_at = NULL "
-                                "WHERE dispatch_id = ? AND status = 'created'",
-                                (
-                                    now,
-                                    "Invalidated on gate resolution due to unmet or changed upstream dependencies",
-                                    curr_disp_id,
-                                ),
-                            )
-                            self._close_questions_for_dispatch_conn(conn, curr_disp_id, now=now)
-                            invalidated_dispatch_id = curr_disp_id
-                            new_task_status = "pending" if unmet_deps else "ready"
-                        else:
-                            new_task_status = "dispatched"
-
-                if new_task_status is None:
-                    if not unmet_deps:
-                        new_task_status = "ready"
-                    else:
-                        new_task_status = "pending"
-
-                if invalidated_dispatch_id is not None:
-                    conn.execute(
-                        "UPDATE tasks SET status = ?, pre_block_status = NULL, "
-                        "current_dispatch_id = NULL, updated_at = ? WHERE task_id = ?",
-                        (new_task_status, now, task_id),
-                    )
+            new_task_status = task_row["status"]
+            if not remaining_open and new_task_status == "blocked":
+                if self._unmet_dependencies(conn, task_id):
+                    new_task_status = "pending"
+                elif task_row["current_dispatch_id"] is not None:
+                    new_task_status = task_row["pre_block_status"] or "dispatched"
                 else:
-                    conn.execute(
-                        "UPDATE tasks SET status = ?, pre_block_status = NULL, "
-                        "updated_at = ? WHERE task_id = ?",
-                        (new_task_status, now, task_id),
-                    )
-            else:
-                new_task_status = task_row["status"]
+                    new_task_status = "ready"
+                conn.execute(
+                    "UPDATE tasks SET status = ?, pre_block_status = NULL, updated_at = ? WHERE task_id = ?",
+                    (new_task_status, now, task_id),
+                )
 
             body = f"Resolution: {resolution_clean}"
             if notes:
@@ -7413,8 +6757,6 @@ class MaoStore:
                 "notes": notes,
                 "task_status": new_task_status,
             }
-            if invalidated_dispatch_id is not None:
-                gate_payload["invalidated_dispatch_id"] = invalidated_dispatch_id
             self._send_message_conn(
                 conn,
                 gate_row["run_id"],
@@ -7460,7 +6802,7 @@ class MaoStore:
         spec = json.loads(row["spec_json"])
         if (
             row["spec_sha"] != dispatch["spec_sha"]
-            or outcome_v2.digest(spec) != dispatch["spec_sha"]
+            or outcome.digest(spec) != dispatch["spec_sha"]
         ):
             raise ConflictError("Frozen TaskSpec digest changed")
         return spec
@@ -7481,7 +6823,7 @@ class MaoStore:
     def declare_outcome(
         self, dispatch_id: str, completion: str, declaration: dict[str, Any], *, launch_token: str,
     ) -> dict[str, Any]:
-        _validate_enum(completion, outcome_v2.COMPLETIONS, "completion")
+        _validate_enum(completion, outcome.COMPLETIONS, "completion")
         with self._connect(write=True) as conn:
             dispatch, _ = self._active_outcome_dispatch(
                 conn, dispatch_id, launch_token=launch_token, authenticate_worker=True,
@@ -7490,7 +6832,7 @@ class MaoStore:
             if worker is not None and worker["status"] in ("stopped", "timed_out", "abandoned", "released"):
                 raise ConflictError("Worker can no longer declare an outcome")
             spec = self._outcome_spec_conn(conn, dispatch)
-            raw = outcome_v2.canonical_declaration(declaration, spec)
+            raw = outcome.canonical_declaration(declaration, spec)
             previous = conn.execute(
                 "SELECT completion FROM outcomes WHERE dispatch_id = ?", (dispatch_id,),
             ).fetchone()
@@ -7522,7 +6864,7 @@ class MaoStore:
                 raise ConflictError("Outcome ingestion requires a worker with confirmed exit")
             self._require_outcome_worker_exit(worker)
             self._assert_workspace_identity(workspace)
-            path = outcome_v2.declaration_path(workspace["root"], dispatch_id)
+            path = outcome.declaration_path(workspace["root"], dispatch_id)
             try:
                 payload = read_structured(
                     workspace["root"], json.loads(workspace["identity_json"])["filesystem"],
@@ -7530,7 +6872,7 @@ class MaoStore:
                 )
             except CollectionError as exc:
                 raise ValidationError(f"Invalid outcome declaration file: {exc}") from exc
-            envelope = outcome_v2._object(
+            envelope = outcome._object(
                 payload["value"], "outcome file", "dispatch_id launch_token completion declaration",
             )
             if envelope["dispatch_id"] != dispatch["dispatch_id"]:
@@ -7547,7 +6889,7 @@ class MaoStore:
         return json.loads(row["payload_json"]) if row else None
 
     def _collector_scope(self) -> str:
-        return outcome_v2.digest(str(self.state_dir.resolve()))
+        return outcome.digest(str(self.state_dir.resolve()))
 
     def _collector_context_conn(
         self, conn: sqlite3.Connection, dispatch: sqlite3.Row, workspace: sqlite3.Row,
@@ -7565,7 +6907,7 @@ class MaoStore:
             task_dir = Path(row["task_dir"])
             paths.add(str(task_dir / f"{identifier}.receipt.json"))
             if row["workspace_id"] == workspace["id"]:
-                paths.add(str(outcome_v2.declaration_path(root, identifier)))
+                paths.add(str(outcome.declaration_path(root, identifier)))
             if row["log_file"]:
                 paths.add(row["log_file"])
             manifest = self._stored_launch_spec(row)
@@ -7595,8 +6937,8 @@ class MaoStore:
         collector_version = _require_non_empty_str(collector_version, "collector_version")
         if error is not None:
             error = _require_non_empty_str(error, "error")
-        actual = outcome_v2.digest(payload)
-        if digest is not None and outcome_v2.require_digest(digest, "digest") != actual:
+        actual = outcome.digest(payload)
+        if digest is not None and outcome.require_digest(digest, "digest") != actual:
             raise ValidationError("Observation digest does not match its payload")
         with self._connect(write=True) as conn:
             dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
@@ -7660,7 +7002,7 @@ class MaoStore:
         item_id: str, collector: str, version: str, payload: Any, error: str | None, *, deduplicate: bool = False,
     ) -> dict[str, Any]:
         dispatch_id = declared["dispatch_id"]
-        raw = outcome_v2.canonical_json(payload)
+        raw = outcome.canonical_json(payload)
         actual = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         now = utc_now_iso()
         latest = self._latest_observations_conn(conn, declared)
@@ -7712,7 +7054,7 @@ class MaoStore:
                 current = outcome_providers.observe(ctx, {**item, **claims[key]}, provider, dry=True)
             except (CollectionError, ValidationError) as exc:
                 raise ConflictError(f"Outcome collection drift for {key!r}: {exc}") from exc
-            if outcome_v2.digest(current) != row["digest"]:
+            if outcome.digest(current) != row["digest"]:
                 raise ConflictError(f"Outcome collection drift for {key!r}")
 
     def _merge_deliveries_conn(
@@ -7724,8 +7066,6 @@ class MaoStore:
         deliveries = []
         for dispatch_id in dispatch_ids:
             dispatch = self._get_dispatch_row(conn, dispatch_id)
-            if dispatch["protocol"] != "outcome-v2":
-                raise ValidationError("Merge check requires outcome-v2 Git deliveries")
             if integrate:
                 task = self._get_task_row(conn, dispatch["task_id"])
                 if self._open_gate_ids(conn, dispatch["task_id"]):
@@ -7755,7 +7095,7 @@ class MaoStore:
                 "dispatch_id": dispatch_id, "ref": outcome_git.delivery_ref(dispatch_id), "snapshot": snapshots.pop(),
             })
         common_dir, filesystem = common
-        if outcome_v2.local_workspace_identity(common_dir) != filesystem:
+        if outcome.local_workspace_identity(common_dir) != filesystem:
             raise ConflictError("Git common directory identity changed")
         return outcome_git.Git(common_dir, common=True), deliveries
 
@@ -7765,7 +7105,7 @@ class MaoStore:
         with self._connect(write=True) as conn:
             git, deliveries = self._merge_deliveries_conn(conn, dispatch_ids, integrate=integrate)
             target_ref, _ = outcome_git.target_commit(git, target)
-            key = outcome_v2.digest({"repository": git.path, "target_ref": target_ref, "dispatch_ids": dispatch_ids})
+            key = outcome.digest({"repository": git.path, "target_ref": target_ref, "dispatch_ids": dispatch_ids})
             expected = None
             if integrate:
                 prior = conn.execute("SELECT payload_json FROM outcome_merge_checks WHERE plan_key = ?", (key,)).fetchone()
@@ -7782,7 +7122,7 @@ class MaoStore:
             conn.execute(
                 "INSERT INTO outcome_merge_checks (plan_key, payload_json) VALUES (?, ?) "
                 "ON CONFLICT(plan_key) DO UPDATE SET payload_json = excluded.payload_json",
-                (key, outcome_v2.canonical_json(result)),
+                (key, outcome.canonical_json(result)),
             )
             return result
 
@@ -7801,7 +7141,7 @@ class MaoStore:
                 directory = identity["common_dir"]
                 if common_dir is not None and common_dir != directory:
                     continue
-                if outcome_v2.local_workspace_identity(directory) != identity["common_identity"]:
+                if outcome.local_workspace_identity(directory) != identity["common_identity"]:
                     raise ConflictError("Cannot clean delivery refs from a replaced Git repository")
                 git = outcome_git.Git(directory, common=True)
                 if os.fsencode(root) in git.worktree_roots():
@@ -7856,7 +7196,7 @@ class MaoStore:
         effects = self._list_effects_conn(conn, dispatch_id)
         effect_results = self._effect_results_conn(conn, dispatch)
         disposition = self._effect_disposition(effect_results)
-        subject = outcome_v2.digest({
+        subject = outcome.digest({
             "dispatch_id": dispatch_id,
             "launch_spec_hash": dispatch["launch_spec_hash"],
             "spec_sha": dispatch["spec_sha"],
@@ -7875,7 +7215,7 @@ class MaoStore:
                 "receipt_id", "outcome", "summary", "files_changed_json", "remaining_work",
                 "launch_token_sha", "created_at",
             )}
-            seal = outcome_v2.settlement_seal(
+            seal = outcome.settlement_seal(
                 subject, [review for review in reviews if review["subject_digest"] == subject], receipt_evidence,
             )
         return {
@@ -7886,6 +7226,14 @@ class MaoStore:
     def get_outcome(self, dispatch_id: str) -> dict[str, Any]:
         with self._connect() as conn:
             dispatch = self._get_dispatch_row(conn, dispatch_id)
+            if self._ssh_dispatch_link_conn(conn, dispatch_id) is not None:
+                settled = conn.execute(
+                    "SELECT result_json FROM outcome_settlements WHERE dispatch_id = ? AND decision = 'accepted'",
+                    (dispatch_id,),
+                ).fetchone()
+                if settled is None:
+                    raise BlockedError("Read pending SSH outcome evidence from the execution host")
+                return json.loads(settled["result_json"])["remote_evidence"]
             declared = self._outcome_row(conn, dispatch_id)
             return {
                 **self._outcome_json_row(declared, "declared_json"),
@@ -7925,8 +7273,8 @@ class MaoStore:
         self._outcome_coordinator()
         check_id = validate_safe_id(check_id, "check_id")
         reviewer = _require_non_empty_str(reviewer, "reviewer")
-        _validate_enum(verdict, outcome_v2.REVIEW_VERDICTS, "verdict")
-        outcome_v2.require_digest(subject_digest, "subject_digest")
+        _validate_enum(verdict, outcome.REVIEW_VERDICTS, "verdict")
+        outcome.require_digest(subject_digest, "subject_digest")
         notes = _require_non_empty_str(notes, "notes")
         with self._connect(write=True) as conn:
             dispatch, workspace = self._active_outcome_dispatch(conn, dispatch_id)
@@ -7983,7 +7331,7 @@ class MaoStore:
             "effect_id": ledger["effect_id"], "result": result,
             "audit_id_digest": last["event"].get("audit_id_digest"),
         }
-        if (observation is not None and observation["digest"] == outcome_v2.digest(expected)
+        if (observation is not None and observation["digest"] == outcome.digest(expected)
                 and json.loads(observation["payload_json"]) == expected):
             return result
         return "unknown"
@@ -8003,7 +7351,7 @@ class MaoStore:
                 continue
             results[effect_id] = {
                 "status": self._effect_ledger_status(conn, ledger) if ledger else "not_applied",
-                "dispatch_id": dispatch["dispatch_id"], "definition_sha": outcome_v2.digest(effect),
+                "dispatch_id": dispatch["dispatch_id"], "definition_sha": outcome.digest(effect),
                 "compensates": effect.get("params", {}).get("compensates"),
             }
         for effect_id, row in ledgers.items():
@@ -8018,7 +7366,7 @@ class MaoStore:
     ) -> dict[str, dict[str, Any]]:
         results: dict[str, dict[str, Any]] = {}
         for prior in conn.execute(
-            "SELECT * FROM dispatches WHERE task_id = ? AND protocol = 'outcome-v2' "
+            "SELECT * FROM dispatches WHERE task_id = ? "
             "AND (? IS NULL OR attempt < ?) ORDER BY attempt", (task_id, attempt, attempt),
         ):
             results = self._effect_results_conn(conn, prior, results)
@@ -8048,7 +7396,7 @@ class MaoStore:
         current = {effect["id"]: effect for effect in spec["effects"]}
         for effect_id, result in earlier.items():
             if result["status"] == "applied" and not result["compensates"] and (
-                effect_id not in current or outcome_v2.digest(current[effect_id]) != result["definition_sha"]
+                effect_id not in current or outcome.digest(current[effect_id]) != result["definition_sha"]
             ):
                 raise BlockedError("Retry must preserve the definitions of already applied effects")
         partial = conn.execute(
@@ -8086,7 +7434,7 @@ class MaoStore:
         cur = conn.execute(
             "INSERT INTO effect_events (dispatch_id, effect_id, state, actor, event_json, observation_id, "
             "observation_floor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (intent["dispatch_id"], intent["effect_id"], state, actor, outcome_v2.canonical_json(payload),
+            (intent["dispatch_id"], intent["effect_id"], state, actor, outcome.canonical_json(payload),
              observation_id, observation_floor, utc_now_iso()),
         )
         return self._outcome_json_row(conn.execute(
@@ -8099,7 +7447,7 @@ class MaoStore:
         conn.execute(
             "INSERT INTO effect_intents (dispatch_id, effect_id, intent_json, intent_sha, idempotency_key, "
             "created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (dispatch_id, effect_id, outcome_v2.canonical_json(binding), outcome_v2.digest(binding), key,
+            (dispatch_id, effect_id, outcome.canonical_json(binding), outcome.digest(binding), key,
              utc_now_iso()),
         )
         return self._effect_rows_conn(conn, dispatch_id, effect_id)[0]
@@ -8121,8 +7469,6 @@ class MaoStore:
                 (key, dispatch_id, effect_id),
             ).fetchall()
             dispatch = self._get_dispatch_row(conn, dispatch_id)
-            if dispatch["protocol"] != "outcome-v2":
-                raise ConflictError("Effect intents require an outcome-v2 dispatch")
             if launch_token is not None:
                 self._active_outcome_dispatch(
                     conn, dispatch_id, launch_token=launch_token, authenticate_worker=True,
@@ -8136,12 +7482,12 @@ class MaoStore:
             binding = {
                 "mode": "managed", "dispatch_id": dispatch_id, "effect_id": effect_id,
                 "spec_sha": dispatch["spec_sha"], "generation": dispatch["generation"],
-                "args_digest": outcome_v2.digest(params), "definition_sha": outcome_v2.digest(effect),
+                "args_digest": outcome.digest(params), "definition_sha": outcome.digest(effect),
                 "target": effect["target"], "action": effect["action"], "risk": effect["risk"], "kind": effect["kind"],
                 "idempotency_key": key, "max_calls": max_calls, "compensates": compensates,
                 "credential_ref": effects.credential_reference(params.get("credential_ref")),
             }
-            if args_digest is not None and outcome_v2.require_digest(args_digest, "args_digest") != binding["args_digest"]:
+            if args_digest is not None and outcome.require_digest(args_digest, "args_digest") != binding["args_digest"]:
                 raise ConflictError("Effect arguments changed. A fresh intent and gate are required")
             if existing:
                 saved = json.loads(existing[0]["intent_json"])
@@ -8164,7 +7510,7 @@ class MaoStore:
             gate_question = (
                 f"Approve effect {effect_id} ({binding['risk']}) to {binding['action']} at {binding['target']} "
                 f"with key {key}, argument digest {binding['args_digest']}, expiry {binding['expires_at']}, "
-                f"and call limit {max_calls}? Intent digest {outcome_v2.digest(binding)}."
+                f"and call limit {max_calls}? Intent digest {outcome.digest(binding)}."
             )
             self._create_gate(
                 dispatch["task_id"], gate_question, category=effects.gate_category(binding["action"]),
@@ -8238,11 +7584,11 @@ class MaoStore:
             effect = self._frozen_effect(self._outcome_spec_conn(conn, dispatch), effect_id)
             params = effect.get("params", {})
             if (
-                intent["idempotency_key"] != key or outcome_v2.digest(binding) != intent["intent_sha"]
-                or binding["definition_sha"] != outcome_v2.digest(effect)
-                or binding["args_digest"] != outcome_v2.digest(params)
+                intent["idempotency_key"] != key or outcome.digest(binding) != intent["intent_sha"]
+                or binding["definition_sha"] != outcome.digest(effect)
+                or binding["args_digest"] != outcome.digest(params)
                 or binding["spec_sha"] != dispatch["spec_sha"] or binding["generation"] != dispatch["generation"]
-                or (args_digest is not None and outcome_v2.require_digest(args_digest, "args_digest") != binding["args_digest"])
+                or (args_digest is not None and outcome.require_digest(args_digest, "args_digest") != binding["args_digest"])
             ):
                 raise ConflictError("Effect request has a different binding")
             if readback and last["state"] not in ("confirmed", "failed"):
@@ -8365,7 +7711,7 @@ class MaoStore:
                 _, event = self._effect_rows_conn(conn, dispatch_id, row_id)
             except NotFoundError:
                 intent = self._insert_effect_intent_conn(
-                    conn, dispatch_id, row_id, f"$unmediated:{outcome_v2.digest([dispatch_id, effect_id])}", {
+                    conn, dispatch_id, row_id, f"$unmediated:{outcome.digest([dispatch_id, effect_id])}", {
                         "mode": "unmediated", "effect_id": effect_id, "risk": frozen.get("risk", "high"),
                         "target": frozen.get("target"), "action": frozen.get("action"),
                         "spec_sha": dispatch["spec_sha"], "generation": dispatch["generation"],
@@ -8423,8 +7769,6 @@ class MaoStore:
     def _settlement_replay_conn(
         self, conn: sqlite3.Connection, dispatch: sqlite3.Row, decision: str, input_sha: str,
     ) -> dict[str, Any] | None:
-        if dispatch["protocol"] != "outcome-v2":
-            raise ConflictError("Operation requires an outcome-v2 dispatch")
         if self._get_task_row(conn, dispatch["task_id"])["current_dispatch_id"] != dispatch["dispatch_id"]:
             raise ConflictError("Settlement requires the current dispatch")
         existing = conn.execute(
@@ -8443,7 +7787,7 @@ class MaoStore:
     ) -> None:
         conn.execute(
             "INSERT INTO outcome_settlements (dispatch_id, decision, input_sha, result_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?)", (dispatch_id, decision, input_sha, outcome_v2.canonical_json(result), now),
+            "VALUES (?, ?, ?, ?, ?)", (dispatch_id, decision, input_sha, outcome.canonical_json(result), now),
         )
 
     def _require_outcome_evidence_conn(
@@ -8493,14 +7837,14 @@ class MaoStore:
                 if effect.get("params", {}).get("compensates"):
                     continue
                 result = results[effect["id"]]
-                if result["status"] != "applied" or result["definition_sha"] != outcome_v2.digest(effect):
+                if result["status"] != "applied" or result["definition_sha"] != outcome.digest(effect):
                     raise BlockedError(f"Effect {effect['id']!r} lacks confirmed independent readback")
 
     def finish_outcome_dispatch(self, dispatch_id: str, *, seal: str, notes: str) -> dict[str, Any]:
         self._outcome_coordinator()
         notes = _require_non_empty_str(notes, "notes")
-        outcome_v2.require_digest(seal, "seal")
-        input_sha = outcome_v2.digest({"seal": seal, "notes": notes})
+        outcome.require_digest(seal, "seal")
+        input_sha = outcome.digest({"seal": seal, "notes": notes})
         with self._connect(write=True) as conn:
             dispatch = self._get_dispatch_row(conn, dispatch_id)
             replay = self._settlement_replay_conn(conn, dispatch, "accepted", input_sha)
@@ -8520,7 +7864,7 @@ class MaoStore:
             if receipt is None:
                 if not self._outcome_receipt_optional(dispatch):
                     raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
-            elif receipt["outcome"] != "succeeded" or receipt["launch_token_sha"] != outcome_v2.digest(dispatch["launch_token"]):
+            elif receipt["outcome"] != "succeeded" or receipt["launch_token_sha"] != outcome.digest(dispatch["launch_token"]):
                 raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
             if self._open_gate_ids(conn, task_id):
                 raise BlockedError("Finish requires all task gates resolved")
@@ -8542,35 +7886,44 @@ class MaoStore:
                 "UPDATE outcomes SET state = 'sealed', seal = ?, updated_at = ? WHERE dispatch_id = ?",
                 (seal, now, dispatch_id),
             )
-            conn.execute(
-                "UPDATE dispatches SET status = 'completed', ended_at = COALESCE(ended_at, ?), "
-                "progress_note = NULL, progress_updated_at = NULL WHERE dispatch_id = ?", (now, dispatch_id),
-            )
-            conn.execute(
-                "UPDATE tasks SET status = 'completed', verification_status = 'verified', verification_notes = ?, "
-                "pre_block_status = NULL, updated_at = ? WHERE task_id = ? AND current_dispatch_id = ?",
-                (notes, now, task_id, dispatch_id),
-            )
-            conn.execute(
-                "UPDATE receipts SET verification_status = 'verified', verification_notes = ?, "
-                "verified_at = ? WHERE dispatch_id = ?", (notes, now, dispatch_id),
-            )
-            self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
-            self.release_worker(worker["worker_id"], update_worktree_claim=True)
-            claim = self._release_workspace_conn(conn, dispatch, now)
-            unblocked = self._recompute_readiness_conn(conn, run_id)
-            message = self._send_message_conn(
-                conn, run_id, "worker_done", task_id=task_id, dispatch_id=dispatch_id,
-                subject="Accepted outcome", body=notes, payload={"decision": "accepted", "seal": seal},
-            )
-            result = {
-                "dispatch_id": dispatch_id, "task_id": task_id, "run_id": run_id,
-                "decision": "accepted", "seal": seal, "verification_status": "verified",
-                "workspace_claim": claim, "worker_released": True,
-                "unblocked_tasks": unblocked, "message": message,
-            }
+            result = self._complete_outcome_conn(conn, dispatch, seal, notes, now, worker_id=worker["worker_id"])
             self._store_outcome_settlement(conn, dispatch_id, "accepted", input_sha, result, now)
             return result
+
+    def _complete_outcome_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, seal: str, notes: str, now: str,
+        *, worker_id: str | None,
+    ) -> dict[str, Any]:
+        dispatch_id, task_id, run_id = dispatch["dispatch_id"], dispatch["task_id"], dispatch["run_id"]
+        conn.execute(
+            "UPDATE dispatches SET status = 'completed', ended_at = COALESCE(ended_at, ?), "
+            "failure_count = 0, last_failure = NULL, "
+            "progress_note = NULL, progress_updated_at = NULL WHERE dispatch_id = ?", (now, dispatch_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'completed', verification_status = 'verified', verification_notes = ?, "
+            "pre_block_status = NULL, updated_at = ? WHERE task_id = ? AND current_dispatch_id = ?",
+            (notes, now, task_id, dispatch_id),
+        )
+        conn.execute(
+            "UPDATE receipts SET verification_status = 'verified', verification_notes = ?, "
+            "verified_at = ? WHERE dispatch_id = ?", (notes, now, dispatch_id),
+        )
+        self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
+        if worker_id is not None:
+            self.release_worker(worker_id)
+        claim = self._release_workspace_conn(conn, dispatch, now)
+        unblocked = self._recompute_readiness_conn(conn, run_id)
+        message = self._send_message_conn(
+            conn, run_id, "worker_done", task_id=task_id, dispatch_id=dispatch_id,
+            subject="Accepted outcome", body=notes, payload={"decision": "accepted", "seal": seal},
+        )
+        return {
+            "dispatch_id": dispatch_id, "task_id": task_id, "run_id": run_id,
+            "decision": "accepted", "seal": seal, "verification_status": "verified",
+            "workspace_claim": claim, "worker_released": True,
+            "unblocked_tasks": unblocked, "message": message,
+        }
 
     def reject_dispatch(
         self, dispatch_id: str, *, reason: str, actor: str = DEFAULT_COORDINATOR_RECIPIENT,
@@ -8578,7 +7931,7 @@ class MaoStore:
         self._outcome_coordinator()
         reason = _require_non_empty_str(reason, "reason")
         actor = _require_non_empty_str(actor, "actor")
-        input_sha = outcome_v2.digest({"reason": reason, "actor": actor})
+        input_sha = outcome.digest({"reason": reason, "actor": actor})
         with self._connect(write=True) as conn:
             dispatch = self._get_dispatch_row(conn, dispatch_id)
             replay = self._settlement_replay_conn(conn, dispatch, "rejected", input_sha)
@@ -8586,34 +7939,41 @@ class MaoStore:
                 return replay
             self._active_outcome_dispatch(conn, dispatch_id)
             self._assert_independent_actor_conn(conn, dispatch_id, actor)
-            task_id, run_id = dispatch["task_id"], dispatch["run_id"]
             now = utc_now_iso()
-            conn.execute(
-                "UPDATE dispatches SET status = 'failed', ended_at = COALESCE(ended_at, ?), last_failure = ?, "
-                "progress_note = NULL, progress_updated_at = NULL WHERE dispatch_id = ?",
-                (now, reason, dispatch_id),
-            )
-            # Keep an open gate effective while recording the rejection as the task's restored status.
-            conn.execute(
-                "UPDATE tasks SET status = CASE WHEN status = 'blocked' THEN 'blocked' ELSE 'failed' END, "
-                "pre_block_status = CASE WHEN status = 'blocked' THEN 'failed' ELSE NULL END, "
-                "verification_status = 'unverified', verification_notes = NULL, updated_at = ? "
-                "WHERE task_id = ? AND current_dispatch_id = ?",
-                (now, task_id, dispatch_id),
-            )
-            self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
-            message = self._send_message_conn(
-                conn, run_id, "info", sender=actor, task_id=task_id, dispatch_id=dispatch_id,
-                subject="Rejected outcome", body=reason,
-                payload={"decision": "rejected", "reason": reason, "generation": dispatch["generation"]},
-            )
-            result = {
-                "dispatch_id": dispatch_id, "decision": "rejected", "reason": reason,
-                "actor": actor, "message": message,
-                "effect_disposition": self._effect_disposition(self._effect_results_conn(conn, dispatch)),
-            }
+            result = self._reject_outcome_conn(conn, dispatch, reason, actor, now)
             self._store_outcome_settlement(conn, dispatch_id, "rejected", input_sha, result, now)
             return result
+
+    def _reject_outcome_conn(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, reason: str, actor: str, now: str,
+    ) -> dict[str, Any]:
+        dispatch_id = dispatch["dispatch_id"]
+        task_id, run_id = dispatch["task_id"], dispatch["run_id"]
+        status = "circuit_broken" if dispatch["failure_count"] >= DEFAULT_CIRCUIT_BREAK_FAILURES else "failed"
+        conn.execute(
+            "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), last_failure = ?, "
+            "progress_note = NULL, progress_updated_at = NULL WHERE dispatch_id = ?",
+            (status, now, reason, dispatch_id),
+        )
+        # Keep an open gate effective while recording the rejection as the task's restored status.
+        conn.execute(
+            "UPDATE tasks SET status = CASE WHEN status = 'blocked' THEN 'blocked' ELSE 'failed' END, "
+            "pre_block_status = CASE WHEN status = 'blocked' THEN 'failed' ELSE NULL END, "
+            "verification_status = 'unverified', verification_notes = NULL, updated_at = ? "
+            "WHERE task_id = ? AND current_dispatch_id = ?",
+            (now, task_id, dispatch_id),
+        )
+        self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
+        message = self._send_message_conn(
+            conn, run_id, "info", sender=actor, task_id=task_id, dispatch_id=dispatch_id,
+            subject="Rejected outcome", body=reason,
+            payload={"decision": "rejected", "reason": reason, "generation": dispatch["generation"]},
+        )
+        return {
+            "dispatch_id": dispatch_id, "decision": "rejected", "reason": reason,
+            "actor": actor, "message": message,
+            "effect_disposition": self._effect_disposition(self._effect_results_conn(conn, dispatch)),
+        }
 
     def record_receipt(
         self,
@@ -8639,32 +7999,7 @@ class MaoStore:
             dispatch_row = self._get_dispatch_row(conn, dispatch_id)
             task_id = dispatch_row["task_id"]
             run_id = dispatch_row["run_id"]
-            task_row = self._get_task_row(conn, task_id)
-
-            is_outcome_v2 = dispatch_row["protocol"] == "outcome-v2"
-            if is_outcome_v2:
-                self._active_outcome_dispatch(
-                    conn, dispatch_id, launch_token=token_clean, authenticate_worker=True,
-                )
-
-            elif token_clean is not None:
-                expected_token = (
-                    dispatch_row["launch_token"]
-                    if "launch_token" in dispatch_row.keys()
-                    else None
-                )
-                if not expected_token or not secrets.compare_digest(token_clean, expected_token):
-                    raise ValidationError(
-                        f"Receipt launch_token mismatch for dispatch {dispatch_id!r}",
-                        details={
-                            "dispatch_id": dispatch_id,
-                            "reason": "launch_token_mismatch",
-                        },
-                    )
-
-            if dispatch_id != task_row["current_dispatch_id"]:
-                raise ConflictError("Stale dispatch cannot settle task")
-
+            self._active_outcome_dispatch(conn, dispatch_id, launch_token=token_clean, authenticate_worker=True)
             if conn.execute(
                 "SELECT 1 FROM receipts WHERE dispatch_id = ?", (dispatch_id,)
             ).fetchone():
@@ -8675,29 +8010,6 @@ class MaoStore:
                 "FROM workers WHERE dispatch_id = ?",
                 (dispatch_id,),
             ).fetchone()
-
-            # Enforce terminal dispatch/worker fencing: abandoned, stopped, timed_out,
-            # failed, completed, and circuit_broken dispatches can never be overwritten
-            # by a late receipt. Only active ('created'/'running'/'stalled') dispatches,
-            # an 'unverified' dispatch awaiting manual receipt ingestion, or a legacy
-            # remote normal-exit dispatch marked circuit_broken before receipt ingest
-            # may record a receipt.
-            allow_remote_cb_ingest = (
-                dispatch_row["status"] == "circuit_broken"
-                and worker_row is not None
-                and worker_row["host"] != "local"
-                and worker_row["status"] in ("exited", "released")
-                and worker_row["termination_reason"] == "normal_exit"
-            )
-            if (
-                dispatch_row["status"] in ("completed", "failed", "stopped", "circuit_broken")
-                and not allow_remote_cb_ingest
-            ):
-                raise ConflictError(
-                    f"Cannot record receipt for settled dispatch {dispatch_id!r} "
-                    f"(status={dispatch_row['status']!r})",
-                    details={"dispatch_id": dispatch_id, "status": dispatch_row["status"]},
-                )
 
             if worker_row is not None and worker_row["status"] in (
                 "stopped",
@@ -8711,57 +8023,6 @@ class MaoStore:
                         "status": worker_row["status"],
                     },
                 )
-
-            if outcome == "succeeded" and not is_outcome_v2:
-                open_gates = self._open_gate_ids(conn, task_id)
-                if open_gates:
-                    raise BlockedError(
-                        f"Cannot record succeeded receipt for task {task_id!r} while open gate(s) exist",
-                        details={
-                            "task_id": task_id,
-                            "dispatch_id": dispatch_id,
-                            "open_gate_ids": open_gates,
-                        },
-                    )
-                unmet_deps = self._unmet_dependencies(conn, task_id)
-                if unmet_deps:
-                    raise ConflictError(
-                        f"Cannot record succeeded receipt for dispatch {dispatch_id!r} on task {task_id!r}: "
-                        f"upstream dependency task(s) are not completed ({', '.join(unmet_deps)})",
-                        details={
-                            "task_id": task_id,
-                            "dispatch_id": dispatch_id,
-                            "reason": "unmet_dependencies",
-                            "unmet_dependencies": unmet_deps,
-                        },
-                    )
-                upstream_raw = (
-                    dispatch_row["upstream_dispatches_json"]
-                    if "upstream_dispatches_json" in dispatch_row.keys()
-                    else None
-                )
-                if upstream_raw is not None:
-                    expected_upstream = json.loads(upstream_raw)
-                    actual_upstream = self._upstream_dispatch_snapshot_conn(conn, task_id)
-                    if actual_upstream != expected_upstream:
-                        mismatched = sorted(
-                            dep_id
-                            for dep_id in (set(expected_upstream) | set(actual_upstream))
-                            if expected_upstream.get(dep_id) != actual_upstream.get(dep_id)
-                        )
-                        raise ConflictError(
-                            f"Cannot record succeeded receipt for dispatch {dispatch_id!r} on task {task_id!r}: "
-                            f"upstream dependency provenance changed for {', '.join(mismatched)} "
-                            "(re-run this task against the updated upstream output).",
-                            details={
-                                "task_id": task_id,
-                                "dispatch_id": dispatch_id,
-                                "reason": "upstream_provenance_mismatch",
-                                "expected_upstream_dispatches": expected_upstream,
-                                "actual_upstream_dispatches": actual_upstream,
-                                "mismatched_dependencies": mismatched,
-                            },
-                        )
 
             receipt_id = f"rcpt-{dispatch_id}"
             try:
@@ -8780,111 +8041,16 @@ class MaoStore:
                         json.dumps(files_list),
                         remaining_work,
                         now,
-                        outcome_v2.digest(token_clean) if is_outcome_v2 else None,
+                        _outcome_digest(token_clean),
                     ),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ConflictError("Receipt already recorded for dispatch") from exc
 
-            if is_outcome_v2:
-                return {
-                    "receipt": _deserialize_receipt(self._get_receipt_row(conn, dispatch_id)),
-                    "unblocked_tasks": [],
-                    "message": None,
-                }
-
-            settled_status = "completed" if outcome == "succeeded" else "failed"
-            if outcome == "failed":
-                signal = classify_failure(summary_clean)
-                if signal:
-                    self._insert_failure_conn(conn, dispatch_id, signal[0], "receipt", signal[1])
-            ended_at = dispatch_timestamp()
-            if settled_status == "completed" and dispatch_row["status"] in (
-                "unverified",
-                "circuit_broken",
-            ):
-                conn.execute(
-                    "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
-                    "failure_count = 0, last_failure = NULL, "
-                    "progress_note = NULL, progress_updated_at = NULL "
-                    "WHERE dispatch_id = ?",
-                    (settled_status, ended_at, dispatch_id),
-                )
-            elif settled_status == "failed" and dispatch_row["status"] in (
-                "unverified",
-                "circuit_broken",
-            ):
-                # Explicit worker outcome='failed' receipts must not advance the
-                # circuit breaker: roll back the unverified failure_count penalty
-                # and replace the stale unverified last_failure text with the summary.
-                current_fc = int(dispatch_row["failure_count"])
-                inherited_fc = 0
-                if dispatch_row["retry_of"] is not None:
-                    parent_row = conn.execute(
-                        "SELECT failure_count FROM dispatches WHERE dispatch_id = ?",
-                        (dispatch_row["retry_of"],),
-                    ).fetchone()
-                    if parent_row is not None:
-                        inherited_fc = int(parent_row["failure_count"])
-                restored_fc = (
-                    max(inherited_fc, current_fc - 1)
-                    if current_fc > inherited_fc
-                    else current_fc
-                )
-                conn.execute(
-                    "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
-                    "failure_count = ?, last_failure = ?, "
-                    "progress_note = NULL, progress_updated_at = NULL "
-                    "WHERE dispatch_id = ?",
-                    (settled_status, ended_at, restored_fc, summary_clean, dispatch_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE dispatches SET status = ?, ended_at = COALESCE(ended_at, ?), "
-                    "progress_note = NULL, progress_updated_at = NULL "
-                    "WHERE dispatch_id = ?",
-                    (settled_status, ended_at, dispatch_id),
-                )
-            self._close_questions_for_dispatch_conn(conn, dispatch_id, now=now)
-            conn.execute(
-                "UPDATE tasks SET status = ?, pre_block_status = NULL, "
-                "verification_status = 'unverified', verification_notes = NULL, "
-                "updated_at = ? WHERE task_id = ?",
-                (settled_status, now, task_id),
-            )
-
-            sender = worker_row["worker_id"] if worker_row is not None else dispatch_id
-
-            msg = self._send_message_conn(
-                conn,
-                run_id,
-                "worker_done",
-                recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                sender=sender,
-                task_id=task_id,
-                dispatch_id=dispatch_id,
-                subject=f"Task {task_row['slug']} {outcome}",
-                body=summary_clean,
-                payload={
-                    "dispatch_id": dispatch_id,
-                    "task_id": task_id,
-                    "outcome": outcome,
-                    "summary": summary_clean,
-                    "files_changed": files_list,
-                    "remaining_work": remaining_work,
-                },
-            )
-
-            promoted = (
-                self._recompute_readiness_conn(conn, run_id)
-                if outcome == "succeeded"
-                else []
-            )
-            receipt = _deserialize_receipt(self._get_receipt_row(conn, dispatch_id))
             return {
-                "receipt": receipt,
-                "unblocked_tasks": promoted,
-                "message": msg,
+                "receipt": _deserialize_receipt(self._get_receipt_row(conn, dispatch_id)),
+                "unblocked_tasks": [],
+                "message": None,
             }
 
     def get_receipt(self, dispatch_id: str) -> dict[str, Any]:
@@ -8910,41 +8076,6 @@ class MaoStore:
             ).fetchall()
             return [_deserialize_receipt(r) for r in rows]
 
-    def _update_receipt_verification_conn(
-        self, conn: sqlite3.Connection, receipt_row: sqlite3.Row, status: str, notes: str, now: str,
-    ) -> None:
-        from mao.probes import reconcile_probe_receipt_conn
-
-        verified_at = now if status in ("verified", "internal-only") else None
-        conn.execute(
-            "UPDATE receipts SET verification_status = ?, verification_notes = ?, "
-            "verified_at = ? WHERE receipt_id = ?",
-            (status, notes, verified_at, receipt_row["receipt_id"]),
-        )
-        reconcile_probe_receipt_conn(self, conn, receipt_row["dispatch_id"])
-
-    def verify_receipt(
-        self, dispatch_id: str, status: str = "verified", notes: str = ""
-    ) -> dict[str, Any]:
-        _validate_enum(status, VERIFICATION_STATUSES, "verification status")
-        if not isinstance(notes, str):
-            raise ValidationError("notes must be a string")
-
-        now = utc_now_iso()
-        with self._connect(write=True) as conn:
-            if self._get_dispatch_row(conn, dispatch_id)["protocol"] == "outcome-v2":
-                raise ConflictError("Use dispatch finish to verify an outcome-v2 receipt")
-            receipt_row = self._get_receipt_row(conn, dispatch_id)
-            self._update_receipt_verification_conn(conn, receipt_row, status, notes, now)
-            conn.execute(
-                "UPDATE tasks SET verification_status = ?, verification_notes = ?, "
-                "updated_at = ? WHERE task_id = ? AND current_dispatch_id = ?",
-                (status, notes, now, receipt_row["task_id"], receipt_row["dispatch_id"]),
-            )
-            return _deserialize_receipt(
-                self._get_receipt_row(conn, receipt_row["dispatch_id"])
-            )
-
     def has_receipt(self, dispatch_id: str) -> bool:
         with self._connect(write=False) as conn:
             row = conn.execute(
@@ -8952,39 +8083,6 @@ class MaoStore:
                 (dispatch_id,),
             ).fetchone()
             return row is not None
-
-    def mark_task_failed_if_current(
-        self,
-        task_id: str,
-        dispatch_id: str,
-        *,
-        only_if_statuses: tuple[str, ...] | None = None,
-        respect_open_gates: bool = True,
-    ) -> bool:
-        """Atomically mark task 'failed' if dispatch_id is still current and task is unsettled."""
-        now = utc_now_iso()
-        with self._connect(write=True) as conn:
-            row = conn.execute(
-                "SELECT status, current_dispatch_id FROM tasks WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
-            if row is None:
-                return False
-            if row["current_dispatch_id"] != dispatch_id:
-                return False
-            if self._get_dispatch_row(conn, dispatch_id)["protocol"] == "outcome-v2":
-                return False
-            if row["status"] == "completed":
-                return False
-            if only_if_statuses is not None and row["status"] not in only_if_statuses:
-                return False
-            if respect_open_gates and self._open_gate_ids(conn, task_id):
-                return False
-            conn.execute(
-                "UPDATE tasks SET status = 'failed', updated_at = ? WHERE task_id = ?",
-                (now, task_id),
-            )
-            return True
 
     # ------------------------------------------------------------------
     # Mutation Idempotency Receipts (--request-id)

@@ -18,23 +18,21 @@ from mao.adapters import CODEX_SANDBOX_MODES
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
-from mao.db import MaoStore
+from mao.db import MaoStore, open_store
 from mao.effects import EffectService
-from mao.errors import MaoError, SafetyError, ValidationError
+from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
 from mao.evidence import (
     DEFAULT_WINDOW_DAYS,
     EVIDENCE_DIMENSIONS,
     EVIDENCE_ROLES,
-    VERDICTS,
-    VERDICT_SOURCES,
     compute_stats,
     export_evidence,
     list_evidence,
     record_evidence,
-    record_verdict,
 )
 from mao.models import (
     ADAPTER_NAMES,
+    CAPABILITIES,
     DEFAULT_COORDINATOR_RECIPIENT,
     DEFAULT_STALL_TIMEOUT_SEC,
     DEFAULT_TIMEOUT_SEC,
@@ -47,14 +45,11 @@ from mao.models import (
     RECEIPT_OUTCOMES,
     RUN_STATUSES,
     TASK_STATUSES,
-    VERIFICATION_STATUSES,
     WORKER_STATUSES,
-    canonicalize_local_path,
     normalize_task_path,
     open_regular_nofollow,
     read_bounded_utf8_fd,
 )
-from mao.one import CAPABILITIES, FINISH_STATUSES, dispatch_one, finish_dispatch
 from mao.orchestration import cli as workflow_cli
 from mao.preflight import DEFAULT_TTL, preflight
 from mao.probes import (
@@ -71,9 +66,11 @@ from mao.probes import (
     load_suite,
     plan_probe,
     record_probe_result,
+    render_probe_spec,
     reset_probe_baseline,
 )
 from mao.routing_data import COLLECTION, identifier, validate_site
+from mao import ssh_dispatch
 from mao.selector import plan
 from mao.shadow import (
     PLAN_STATUSES,
@@ -362,7 +359,7 @@ def _add_outcome_parsers(
         parser.add_argument("--dispatch", dest="dispatch_id", required=True)
         parser.add_argument("--generation", type=int, required=True)
 
-    outcomes = commands(sub, "outcome", "Declare, observe, and review outcome-v2 evidence.", "action")
+    outcomes = commands(sub, "outcome", "Declare, observe, and review outcome evidence.", "action")
     declare = outcomes.add_parser("declare", parents=[common])
     declare.add_argument("dispatch_id")
     declare.add_argument("--completion", choices=outcome.COMPLETIONS, required=True)
@@ -392,7 +389,7 @@ def _add_outcome_parsers(
     review.add_argument("--verdict", choices=outcome.REVIEW_VERDICTS, required=True)
     review.add_argument("--notes", required=True)
 
-    effects = commands(sub, "effect", "Plan, execute and reconcile outcome-v2 effects.", "action")
+    effects = commands(sub, "effect", "Plan, execute and reconcile TaskSpec effects.", "action")
     for action, help_text in (
         ("intent", "Plan an effect and open an approval gate."),
         ("execute", "Invoke an approved effect once."),
@@ -506,19 +503,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ev_rec.add_argument("--acceptance-version", default=None, help="Acceptance suite version tag.")
     p_ev_rec.add_argument("--difficulty", default=None, help="Task difficulty bucket.")
     p_ev_rec.add_argument("--cli-version", default=None, help="Observed CLI version tag.")
-    p_ev_rec.add_argument("--verdict", choices=VERDICTS, default=None, help="Optional independent non-contract verdict.")
-    p_ev_rec.add_argument("--verdict-source", choices=VERDICT_SOURCES, default=None, help="Source of independent verdict.")
-    p_ev_rec.add_argument("--verdict-at", default=None, help="ISO-8601 UTC timestamp for independent verdict.")
     p_ev_rec.add_argument("--notes", default="", help="Short non-sensitive attribution notes.")
-
-    p_ev_verdict = evidence_sub.add_parser("verdict", parents=[common], allow_abbrev=False,
-                                           help="Attach an independent non-contract verdict to an existing attribution.")
-    p_ev_verdict.add_argument("--dispatch", dest="dispatch_id", required=True, help="Existing dispatch ID.")
-    p_ev_verdict.add_argument("--dimension", choices=EVIDENCE_DIMENSIONS, required=True, help="Attributed dimension.")
-    p_ev_verdict.add_argument("--verdict", choices=VERDICTS, required=True, help="Independent verdict.")
-    p_ev_verdict.add_argument("--verdict-source", choices=VERDICT_SOURCES, default=None, help="Source of verdict.")
-    p_ev_verdict.add_argument("--verdict-at", default=None, help="ISO-8601 UTC timestamp for verdict.")
-    p_ev_verdict.add_argument("--notes", default=None, help="Optional non-sensitive notes.")
 
     p_ev_list = evidence_sub.add_parser("list", parents=[common], allow_abbrev=False,
                                         help="List recorded dispatch evidence attributions.")
@@ -620,6 +605,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pr_suite.add_argument("--expected-sha256", default=None)
     p_pr_suite.add_argument("--include-acceptance", action="store_true", default=False)
 
+    p_pr_spec = probe_sub.add_parser("spec", parents=[common], allow_abbrev=False,
+                                     help="Render the report TaskSpec for a probe case.")
+    p_pr_spec.add_argument("--workspace-id", required=True)
+    p_pr_spec.add_argument("--unit", dest="unit_id", required=True)
+    p_pr_spec.add_argument("--effort", default="default")
+    p_pr_spec.add_argument("--case", dest="case_id", required=True)
+    p_pr_spec.add_argument("--probe-run", dest="probe_run_id", required=True)
+    p_pr_spec.add_argument("--suite-version", default=DEFAULT_SUITE_VERSION)
+    p_pr_spec.add_argument("--suite-file", default=None)
+    p_pr_spec.add_argument("--expected-sha256", default=None)
+
     p_pr_plan = probe_sub.add_parser("plan", parents=[common], allow_abbrev=False,
                                      help="Check drift probe eligibility and due cases (read-only unless --reserve).")
     p_pr_plan.add_argument("--unit", dest="unit_id", required=True)
@@ -652,9 +648,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pr_rec.add_argument("--suite-version", default=DEFAULT_SUITE_VERSION)
     p_pr_rec.add_argument("--suite-file", default=None)
     p_pr_rec.add_argument("--expected-sha256", default=None)
-    p_pr_rec.add_argument("--verdict", choices=VERDICTS, default=None)
-    p_pr_rec.add_argument("--verdict-source", choices=VERDICT_SOURCES, default=None)
-    p_pr_rec.add_argument("--verdict-at", default=None)
     p_pr_rec.add_argument("--approver", default=None)
     p_pr_rec.add_argument("--approval-reason", default=None)
     p_pr_rec.add_argument("--approval-expiry", default=None)
@@ -896,16 +889,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_task_dag.add_argument("run_id_pos", nargs="?", default=None, help="Run ID.")
     p_task_dag.add_argument("--run", dest="run_id", default=None, help="Run ID.")
 
-    p_task_verify = task_sub.add_parser("verify", parents=[common], help="Record coordinator verification of a task.")
-    p_task_verify.add_argument("task_id", help="Task ID.")
-    p_task_verify.add_argument(
-        "--status",
-        choices=VERIFICATION_STATUSES,
-        default="verified",
-        help="Verification outcome (default: verified).",
-    )
-    p_task_verify.add_argument("--notes", default="", help="Verification notes / primary-source check summary.")
-
     p_task_reopen = task_sub.add_parser(
         "reopen",
         parents=[common],
@@ -937,24 +920,14 @@ def _build_parser() -> argparse.ArgumentParser:
     disp_sub = p_disp.add_subparsers(dest="action", required=True)
 
     p_disp_create = disp_sub.add_parser(
-        "create", parents=[common, idempotent], help="Create a dispatch attempt for a ready task."
+        "create", parents=[common, idempotent], help="Freeze a dispatch attempt for a ready task with a TaskSpec and workspace."
     )
     p_disp_create.add_argument("--task", dest="task_id", required=True, help="Task ID.")
     p_disp_create.add_argument("--retry-of", default=None, help="Previous dispatch ID being retried.")
     p_disp_create.add_argument("--changes", default="", help="Summary of what changed since prior attempt.")
-    p_disp_create.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
-    p_disp_create.add_argument("--spec-version", type=int, help="TaskSpec version (defaults to latest for outcome-v2).")
-    p_disp_create.add_argument("--workspace-id", help="Registered workspace ID for outcome-v2.")
+    p_disp_create.add_argument("--spec-version", type=int, help="TaskSpec version (defaults to latest for a new dispatch).")
+    p_disp_create.add_argument("--workspace-id", help="Registered workspace ID (defaults to the TaskSpec workspace reference).")
     p_disp_create.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
-    p_disp_create.add_argument(
-        "--override-prior-worker",
-        action="store_true",
-        default=False,
-        help=(
-            "Explicit audited override allowing dispatch when a prior settled worker on this task "
-            "has live or unverifiable liveness (still refuses active or termination-pending workers)."
-        ),
-    )
 
     p_disp_list = disp_sub.add_parser("list", parents=[common], help="List dispatches.")
     p_disp_list.add_argument("--run", dest="run_id", default=None, help="Filter by run ID.")
@@ -974,44 +947,37 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_note.add_argument("--note", default=None, help="Concise live progress note.")
     p_disp_note.add_argument("--note-file", default=None, help="Read progress note from a UTF-8 file.")
 
-    p_disp_one = disp_sub.add_parser(
-        "one", parents=[common, idempotent], allow_abbrev=False,
-        help="Create a single-task run and launch a local worker.",
-    )
-    one_mode = p_disp_one.add_mutually_exclusive_group(required=True)
-    one_mode.add_argument("--demo", action="store_true", help="Run the offline demo and wait for its receipt.")
-    one_mode.add_argument("--agent", choices=ADAPTER_NAMES, help="Local agent adapter.")
-    one_text = p_disp_one.add_mutually_exclusive_group()
-    one_text.add_argument("--text", help="Task text.")
-    one_text.add_argument("--text-file", help="Read task text from a UTF-8 file.")
-    p_disp_one.add_argument("--slug", help="Task slug (defaults to the adapter name).")
-    p_disp_one.add_argument("--model", help="Adapter model override.")
-    p_disp_one.add_argument("--effort", help="Adapter reasoning effort override.")
-    p_disp_one.add_argument("--binary", help="Executable name or path for an owned adapter.")
-    p_disp_one.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
-    p_disp_one.add_argument("--profile",
-                           help="TaskSpec profile for outcome-v2 (defaults to report).")
-    p_disp_one.add_argument(
-        "--cmd", action="extend", nargs="+", metavar="TOK",
-        help="Caller-supplied local command and arguments for generic, with the caller's OS permissions. "
-             "Use --cmd=TOKEN for a token starting with '-'.",
-    )
-    p_disp_one.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, metavar="SEC")
-    p_disp_one.add_argument("--stall-timeout", type=int, metavar="SEC")
-    p_disp_one.add_argument("--wait", action="store_true", help="Wait for the worker to settle.")
+    p_disp_ssh = disp_sub.add_parser("ssh", parents=[common], allow_abbrev=False,
+                                    help="Launch a report task on an SSH execution host.")
+    p_disp_ssh.add_argument("--task", dest="task_id", required=True)
+    p_disp_ssh.add_argument("--host", required=True)
+    p_disp_ssh.add_argument("--remote-root", required=True)
+    p_disp_ssh.add_argument("--remote-mao", default="mao")
+    p_disp_ssh.add_argument("--request-id", required=True)
+    p_disp_ssh.add_argument("--agent", choices=("claude", "agy", "codex"), required=True)
+    p_disp_ssh.add_argument("--spec-version", type=int)
+    p_disp_ssh.add_argument("--model")
+    p_disp_ssh.add_argument("--effort")
+    p_disp_ssh.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
+
+    p_disp_report = disp_sub.add_parser("report", parents=[common], allow_abbrev=False,
+                                       help="Read an independently observed SSH report.")
+    p_disp_report.add_argument("dispatch_id")
+
+    p_disp_executor = disp_sub.add_parser("ssh-executor", parents=[common], allow_abbrev=False,
+                                         help="Serve an internal managed SSH request on the execution host.")
+    p_disp_executor.add_argument("--remote-root", required=True)
 
     p_disp_finish = disp_sub.add_parser(
         "finish", parents=[common], allow_abbrev=False,
-        help="Verify a successful dispatch, release its worker, and close an eligible run.",
+        help="Accept a dispatch with its current seal, release its claim, and advance the DAG.",
     )
-    p_disp_finish.add_argument("dispatch_id", help="Dispatch ID to verify.")
+    p_disp_finish.add_argument("dispatch_id", help="Dispatch ID to accept.")
     p_disp_finish.add_argument("--notes", required=True, help="Independent verification notes.")
-    p_disp_finish.add_argument("--status", choices=FINISH_STATUSES, default="verified")
-
-    p_disp_finish.add_argument("--seal", help="Current candidate_seal from outcome show for outcome-v2.")
+    p_disp_finish.add_argument("--seal", required=True, help="Current candidate_seal from outcome show.")
 
     p_disp_reject = disp_sub.add_parser(
-        "reject", parents=[common], allow_abbrev=False, help="Reject an outcome-v2 dispatch.",
+        "reject", parents=[common], allow_abbrev=False, help="Reject a dispatch and release its workspace.",
     )
     p_disp_reject.add_argument("dispatch_id")
     p_disp_reject.add_argument("--reason", required=True)
@@ -1027,14 +993,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_wrk_start.add_argument("--task", dest="task_id", required=True, help="Task ID to execute.")
     p_wrk_start.add_argument("--agent", choices=ADAPTER_NAMES, required=True, help="Agent adapter.")
-    p_wrk_start.add_argument("--host", default="local", help="Execution host: 'local' or SSH host alias.")
-    p_wrk_start.add_argument("--workdir", default=None, help="Working directory (defaults to task_dir).")
-    p_wrk_start.add_argument(
-        "--worktree",
-        dest="worktree_id",
-        default=None,
-        help="Opt-in local-only registered worktree ID (sets workdir and claims single-writer lock before launch).",
-    )
+    p_wrk_start.add_argument("--workdir", default=None, help="Registered workspace directory (defaults to its root).")
     p_wrk_start.add_argument("--model", default=None, help="Model override for adapter.")
     p_wrk_start.add_argument("--effort", default=None, help="Reasoning effort level for adapter.")
     p_wrk_start.add_argument("--permission-mode", default=None, help="Adapter permission/execution mode.")
@@ -1062,12 +1021,6 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_wrk_start.add_argument(
-        "--dangerously-skip-permissions",
-        action="store_true",
-        default=False,
-        help="Explicit coordinator opt-in to skip all agent permission checks.",
-    )
-    p_wrk_start.add_argument(
         "--timeout",
         dest="timeout_sec",
         type=int,
@@ -1086,11 +1039,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--retry-of", default=None, help="Prior dispatch ID being retried.")
     p_wrk_start.add_argument("--changes", default="", help="Summary of changes since prior attempt.")
     p_wrk_start.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
-    p_wrk_start.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
-    p_wrk_start.add_argument("--spec-version", type=int, help="TaskSpec version for outcome-v2.")
-    p_wrk_start.add_argument("--workspace-id", help="Registered workspace ID for outcome-v2.")
+    p_wrk_start.add_argument("--spec-version", type=int, help="Frozen TaskSpec version to dispatch.")
+    p_wrk_start.add_argument("--workspace-id", help="Registered workspace ID (defaults to the TaskSpec workspace reference).")
     p_wrk_start.add_argument("--binary", default=None, help="Executable name or path for an owned adapter.")
-    p_wrk_start.add_argument("--env-path", default=None, help="Explicit PATH exported on remote SSH hosts.")
     p_wrk_start.add_argument(
         "--prompt-prefix",
         default=None,
@@ -1103,15 +1054,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Command token(s) for generic adapter (repeatable; or pass after '--').",
     )
     p_wrk_start.add_argument("--wait", action="store_true", default=False, help="Wait for worker exit.")
-    p_wrk_start.add_argument(
-        "--override-prior-worker",
-        action="store_true",
-        default=False,
-        help=(
-            "Explicit audited override allowing retry when a prior settled worker on this task "
-            "has live or unverifiable liveness (still refuses active or termination-pending workers)."
-        ),
-    )
     p_wrk_start.add_argument(
         "--dry-run",
         action="store_true",
@@ -1140,7 +1082,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_stop = wrk_sub.add_parser(
         "stop",
         parents=[common],
-        help="Stop an active local worker (or local SSH session for remote workers).",
+        help="Stop a worker on its execution host.",
     )
     p_wrk_stop.add_argument("target", help="Worker ID or dispatch ID.")
     p_wrk_stop.add_argument("--reason", default="Stopped by coordinator", help="Reason for stopping.")
@@ -1148,20 +1090,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_abandon = wrk_sub.add_parser(
         "abandon",
         parents=[common],
-        help="Fence and settle an active worker without killing its underlying process.",
+        help="Fence a local worker while leaving its process running.",
     )
     p_wrk_abandon.add_argument("target", help="Worker ID or dispatch ID.")
     p_wrk_abandon.add_argument("--reason", default="Abandoned by coordinator", help="Reason for abandoning.")
 
-    p_wrk_release = wrk_sub.add_parser("release", parents=[common], help="Release a finished/stopped worker handle.")
+    p_wrk_release = wrk_sub.add_parser("release", parents=[common], help="Release a worker after confirmed exit and dispatch settlement.")
     p_wrk_release.add_argument("target", help="Worker ID or dispatch ID.")
-    p_wrk_release.add_argument(
-        "--force",
-        action="store_true",
-        default=False,
-        help="Force release when liveness is unverifiable (e.g. stopped/timed-out/abandoned remote SSH worker).",
-    )
-
     # ---- msg ----
     p_msg = sub.add_parser("msg", parents=[common], help="Send, ask, reply, list, and acknowledge typed inbox messages.")
     msg_sub = p_msg.add_subparsers(dest="action", required=True)
@@ -1318,7 +1253,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # ---- receipt ----
-    p_rcpt = sub.add_parser("receipt", parents=[common], help="Record, ingest, inspect, and verify completion receipts.")
+    p_rcpt = sub.add_parser("receipt", parents=[common], help="Record, ingest, and inspect worker receipt claims.")
     rcpt_sub = p_rcpt.add_subparsers(dest="action", required=True)
 
     p_rcpt_record = rcpt_sub.add_parser(
@@ -1357,16 +1292,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rcpt_list = rcpt_sub.add_parser("list", parents=[common], help="List completion receipts.")
     p_rcpt_list.add_argument("--run", dest="run_id", default=None, help="Filter by run ID.")
     p_rcpt_list.add_argument("--task", dest="task_id", default=None, help="Filter by task ID.")
-
-    p_rcpt_verify = rcpt_sub.add_parser("verify", parents=[common], help="Record coordinator verification on a receipt.")
-    p_rcpt_verify.add_argument("dispatch_id", help="Dispatch ID.")
-    p_rcpt_verify.add_argument(
-        "--status",
-        choices=VERIFICATION_STATUSES,
-        default="verified",
-        help="Verification status (default: verified).",
-    )
-    p_rcpt_verify.add_argument("--notes", default="", help="Verification notes.")
 
     # ---- request ----
     p_req = sub.add_parser("request", parents=[common], help="Inspect stored idempotent mutation receipts.")
@@ -1641,9 +1566,6 @@ def _handle_evidence(args: argparse.Namespace, store: MaoStore, as_json: bool) -
             acceptance_version=args.acceptance_version,
             difficulty=args.difficulty,
             cli_version=args.cli_version,
-            verdict=args.verdict,
-            verdict_source=args.verdict_source,
-            verdict_at=args.verdict_at,
             notes=args.notes,
         )
         verb = "Replayed" if data["replayed"] else "Recorded"
@@ -1652,20 +1574,6 @@ def _handle_evidence(args: argparse.Namespace, store: MaoStore, as_json: bool) -
             f"(dispatch={data['dispatch_id']}, unit={data['unit_id']}, "
             f"dim={data['dimension']}, family={data['task_family']}, role={data['role']})"
         )
-        _print_output(data, as_json=as_json, human_text=summary)
-        return 0
-    if action == "verdict":
-        data = record_verdict(
-            store,
-            dispatch_id=args.dispatch_id,
-            dimension=args.dimension,
-            verdict=args.verdict,
-            verdict_source=args.verdict_source,
-            verdict_at=args.verdict_at,
-            notes=args.notes,
-        )
-        verb = "Replayed" if data["replayed"] else "Recorded"
-        summary = f"{verb} verdict {data['verdict']} for {data['dispatch_id']} ({data['dimension']})"
         _print_output(data, as_json=as_json, human_text=summary)
         return 0
     if action == "list":
@@ -1919,9 +1827,6 @@ def _handle_probe(args: argparse.Namespace, store: MaoStore, as_json: bool) -> i
             suite_version=args.suite_version,
             suite_file=args.suite_file,
             expected_sha256=args.expected_sha256,
-            verdict=args.verdict,
-            verdict_source=args.verdict_source,
-            verdict_at=args.verdict_at,
             approver=args.approver,
             approval_reason=args.approval_reason,
             approval_expiry=args.approval_expiry,
@@ -2169,6 +2074,22 @@ def _outcome_command(args: argparse.Namespace, store: MaoStore) -> Any:
             return store.reconcile_workspace(args.workspace_id)
         return store.release_workspace(args.workspace_id, args.dispatch_id, args.generation)
     if args.group == "outcome":
+        target = getattr(args, "dispatch_id", None)
+        link = store.get_ssh_dispatch_link(target) if target else None
+        if link is not None:
+            if action in ("show", "ingest"):
+                return ssh_dispatch.ssh_dispatch_operation(store, link, action)
+            if action == "observe":
+                if any(getattr(args, key) is not None for key in
+                       ("file", "value", "item", "collector", "collector_version", "error", "digest")):
+                    raise ValidationError("Managed SSH observes its report with the execution host's collector")
+                return ssh_dispatch.ssh_dispatch_operation(store, link, "observe", request_id=args.request_id)
+            if action == "review":
+                return ssh_dispatch.ssh_dispatch_operation(
+                    store, link, "review", check_id=args.check, subject_digest=args.subject_digest,
+                    reviewer=args.reviewer, verdict=args.verdict, notes=args.notes, request_id=args.request_id,
+                )
+            raise ValidationError("Managed SSH outcome declarations are ingested on the execution host")
         if action == "declare":
             token = args.launch_token
             if token is None and os.environ.get("MAO_DISPATCH_ID") == args.dispatch_id:
@@ -2484,14 +2405,6 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             )
             _print_output(dag, as_json=as_json, human_text=text)
             return 0
-        if action == "verify":
-            task = store.verify_task(args.task_id, status=args.status, notes=args.notes)
-            _print_output(
-                task,
-                as_json=as_json,
-                human_text=f"Task {task['task_id']} verification set to {task['verification_status']}",
-            )
-            return 0
         if action == "reopen":
             task = store.reopen_task(
                 args.task_id,
@@ -2524,9 +2437,25 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
 
     if group == "dispatch":
+        if action == "ssh":
+            _print_output(ssh_dispatch.start_ssh_dispatch(
+                store, task_id=args.task_id, host=args.host, remote_root=args.remote_root,
+                remote_mao=args.remote_mao, request_id=args.request_id, agent=args.agent,
+                spec_version=args.spec_version, model=args.model, effort=args.effort, timeout=args.timeout,
+            ), as_json=as_json)
+            return 0
+        if action == "report":
+            link = store.get_ssh_dispatch_link(args.dispatch_id)
+            if link is None:
+                raise ValidationError("Dispatch report requires a managed SSH dispatch")
+            report = ssh_dispatch.ssh_dispatch_operation(store, link, "report")
+            _print_output(report, as_json=as_json, human_text=report["text"].rstrip("\n"))
+            return 0
         if action == "reject":
+            link = store.get_ssh_dispatch_link(args.dispatch_id)
             _print_output(
-                store.reject_dispatch(args.dispatch_id, reason=args.reason, actor=args.actor),
+                ssh_dispatch.ssh_dispatch_operation(store, link, "reject", reason=args.reason, actor=args.actor)
+                if link else store.reject_dispatch(args.dispatch_id, reason=args.reason, actor=args.actor),
                 as_json=as_json,
             )
             return 0
@@ -2536,16 +2465,10 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "retry_of": args.retry_of,
                 "change_summary": args.changes,
                 "dispatch_id": args.dispatch_id,
-                "override_prior_worker": args.override_prior_worker,
+                "override_prior_worker": False,
             }
-            binding = {}
-            if args.protocol != "one-v1" or args.spec_version is not None or args.workspace_id is not None:
-                binding = {
-                    "protocol": args.protocol,
-                    "spec_version": args.spec_version,
-                    "workspace_id": args.workspace_id,
-                }
-                payload.update(binding)
+            binding = dict(spec_version=args.spec_version, workspace_id=args.workspace_id)
+            payload.update(binding)
             disp, replayed = store.execute_idempotent(
                 args.request_id,
                 "dispatch.create",
@@ -2555,7 +2478,6 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                     retry_of=args.retry_of,
                     change_summary=args.changes,
                     dispatch_id=args.dispatch_id,
-                    override_prior_worker=args.override_prior_worker,
                     **binding,
                 ),
             )
@@ -2589,6 +2511,9 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             return 0
         if action == "show":
             disp = store.get_dispatch(args.dispatch_id)
+            link = store.get_ssh_dispatch_link(args.dispatch_id)
+            if link is not None:
+                disp["ssh"] = {key: link[key] for key in ("host", "remote_root", "binding")}
             note_line = (
                 f"\nProgress Note: {disp['progress_note']} ({disp['progress_updated_at']})"
                 if disp.get("progress_note")
@@ -2615,7 +2540,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 f"Retry Chain: {' -> '.join(disp['retry_chain'])}\n"
                 f"Changes: {disp['change_summary'] or '-'}\n"
                 f"Task Dir: {disp['task_dir']}\n"
-                f"Receipt: {disp['receipt']['outcome'] if disp['receipt'] else 'NONE (unverified)'}"
+                f"Receipt: {disp['receipt']['outcome'] if disp['receipt'] else 'NONE'}"
                 f"{fail_line}{override_line}{note_line}"
             )
             _print_output(disp, as_json=as_json, human_text=text)
@@ -2655,7 +2580,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             req_payload: dict[str, Any] = {
                 "task_id": args.task_id,
                 "adapter": args.agent,
-                "host": args.host,
+                "host": "local",
                 "workdir": args.workdir,
                 "model": args.model,
                 "effort": args.effort,
@@ -2663,7 +2588,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "allowed_tools": allowed,
                 "disallowed_tools": disallowed,
                 "allow_interactive_tools": args.allow_interactive_tools,
-                "dangerously_skip_permissions": args.dangerously_skip_permissions,
+                "dangerously_skip_permissions": False,
                 "timeout_sec": args.timeout_sec,
                 "stall_timeout_sec": args.stall_timeout_sec,
                 "log_file": args.log_file,
@@ -2673,19 +2598,13 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "dispatch_id": args.dispatch_id,
                 "binary": args.binary,
                 "command_template": cmd_tokens if cmd_tokens else None,
-                "env_path": args.env_path,
+                "env_path": None,
                 "prompt_prefix": args.prompt_prefix,
-                "override_prior_worker": args.override_prior_worker,
+                "override_prior_worker": False,
             }
-            for key in ("worktree_id", "sandbox", "spec_version", "workspace_id"):
+            for key in ("sandbox", "spec_version", "workspace_id"):
                 if getattr(args, key) is not None:
                     req_payload[key] = getattr(args, key)
-            if args.protocol != "one-v1":
-                req_payload["protocol"] = args.protocol
-            # Draft v11 hashed an explicit null worktree_id for otherwise unbound requests.
-            worker_legacy_payloads = []
-            if not req_payload.keys() & {"worktree_id", "sandbox", "spec_version", "workspace_id", "protocol"}:
-                worker_legacy_payloads.append(dict(req_payload, worktree_id=None))
             if args.dry_run:
                 res = wm.start_worker(**req_payload, wait=args.wait, dry_run=True)
                 replayed = False
@@ -2695,7 +2614,6 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             else:
                 req_state, cached_res = store.begin_mutation_receipt(
                     args.request_id, "worker.start", req_payload,
-                    legacy_payloads=worker_legacy_payloads,
                 )
                 if req_state == "completed":
                     assert cached_res is not None
@@ -2842,6 +2760,10 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             _print_output({"workers": enriched}, as_json=as_json, human_text=table)
             return 0
         if action == "status":
+            link = store.get_ssh_dispatch_link(args.target)
+            if link is not None:
+                _print_output(ssh_dispatch.ssh_dispatch_operation(store, link, "status"), as_json=as_json)
+                return 0
             st = wm.refresh_worker(args.target)
             w = st["worker"]
             next_str = " ".join(st["next_action"]) if st.get("next_action") else "none"
@@ -2875,6 +2797,10 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             _print_output(data, as_json=as_json, human_text=f"{header}\n---\n{body}")
             return 0
         if action == "stop":
+            link = store.get_ssh_dispatch_link(args.target)
+            if link is not None:
+                _print_output(ssh_dispatch.ssh_dispatch_operation(store, link, "stop", reason=args.reason), as_json=as_json)
+                return 0
             w = wm.stop_worker(args.target, reason=args.reason)
             text = f"Stopped worker {w['worker_id']} [{w['status']}]"
             if w.get("warning"):
@@ -2891,7 +2817,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             )
             return 0
         if action == "release":
-            w = wm.release_worker(args.target, force=args.force)
+            w = wm.release_worker(args.target)
             _print_output(w, as_json=as_json, human_text=f"Released worker {w['worker_id']} at {w['released_at']}")
             return 0
 
@@ -3353,8 +3279,8 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 raise ValidationError(
                     f"Receipt dispatch_id mismatch: expected {args.dispatch_id}, found {file_dispatch}"
                 )
-            outcome = raw.get("outcome")
-            if not isinstance(outcome, str) or outcome not in RECEIPT_OUTCOMES:
+            receipt_outcome = raw.get("outcome")
+            if not isinstance(receipt_outcome, str) or receipt_outcome not in RECEIPT_OUTCOMES:
                 raise ValidationError(
                     f"Receipt JSON 'outcome' must be one of {', '.join(RECEIPT_OUTCOMES)}"
                 )
@@ -3389,7 +3315,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 launch_token = raw_launch_token.strip()
             res = store.record_receipt(
                 dispatch_id=args.dispatch_id,
-                outcome=outcome,
+                outcome=receipt_outcome,
                 summary=summary.strip(),
                 files_changed=files,
                 remaining_work=remaining,
@@ -3429,15 +3355,6 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             )
             _print_output({"receipts": rcpts}, as_json=as_json, human_text=table)
             return 0
-        if action == "verify":
-            rcpt = store.verify_receipt(args.dispatch_id, status=args.status, notes=args.notes)
-            _print_output(
-                rcpt,
-                as_json=as_json,
-                human_text=f"Receipt {rcpt['receipt_id']} verification set to {rcpt['verification_status']}",
-            )
-            return 0
-
     if group == "request":
         if action == "show":
             req = store.get_mutation_receipt(args.request_id)
@@ -3460,46 +3377,40 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
     raise ValidationError("No command provided. Run 'mao --help' for usage.")
 
 
-def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
-    if args.demo:
-        if any(value is not None for value in (
-            args.text, args.text_file, args.slug, args.model, args.effort, args.cmd, args.stall_timeout, args.binary,
-        )):
-            raise ValidationError("Task text, slug, model, effort, command, binary, and stall timeout require --agent")
-        text = "Run the offline MAO demo and write the fixed result and completion receipt."
-    else:
-        text = _read_text_or_file(
-            args.text, args.text_file, text_flag="--text", file_flag="--text-file",
-        )
+_FINISH_NOTES_PLACEHOLDER = "<describe your independent verification>"
 
-    if args.demo and not args.state_dir:
-        state_dir = Path.cwd() / ".mao-one-demo"
-        if state_dir.is_symlink() or (state_dir / "state.db").is_symlink():
-            raise SafetyError("Default demo state is symlinked. Pass --state-dir explicitly.")
-    else:
-        state_dir = _resolve_state_dir(args.state_dir)
 
-    stall_timeout = args.stall_timeout
-    if stall_timeout is None:
-        stall_timeout = DEFAULT_STALL_TIMEOUT_SEC
-    result = dispatch_one(
-        state_dir, agent=args.agent or "generic", text=text, demo=args.demo,
-        slug=args.slug if args.slug is not None else ("demo" if args.demo else args.agent),
-        model=args.model, effort=args.effort, command=args.cmd, binary=args.binary,
-        timeout=args.timeout, stall_timeout=stall_timeout,
-        request_id=args.request_id, wait=args.wait or args.demo,
-        protocol=args.protocol, profile=args.profile,
-    )
-    _print_output(
-        result, as_json=as_json,
-        human_text=(
-            f"Dispatch {result['dispatch_id']} [{result['status']}]\n"
-            f"State directory: {result['state_dir']}\nResult: {result['result_file']}\n"
-            f"Receipt: {result['receipt_file']}\n"
-            f"Next: {result['next_command']}"
-        ),
-    )
-    return 0
+def _complete_single_task_run(store: MaoStore, run_id: str) -> bool:
+    if store.get_run(run_id)["status"] == "completed":
+        return True
+    if len(store.list_tasks(run_id=run_id)) == 1:
+        try:
+            return store.complete_run(run_id)["status"] == "completed"
+        except ConflictError:
+            pass
+    return False
+
+
+def finish_dispatch(state_dir: Path, dispatch_id: str, *, notes: str, seal: str) -> dict[str, Any]:
+    from mao.contracts import _coordinator_only
+
+    _coordinator_only("Dispatch finish requires a coordinator process")
+    if not notes.strip():
+        raise ValidationError("Provide non-empty --notes with your verification evidence")
+    if notes.strip() == _FINISH_NOTES_PLACEHOLDER:
+        raise ValidationError("Replace the --notes placeholder with your independent verification evidence")
+    outcome.require_digest(seal, "seal")
+
+    store = open_store(state_dir)
+    dispatch = store.get_dispatch(dispatch_id)
+    ssh_link = store.get_ssh_dispatch_link(dispatch_id)
+    if ssh_link is not None:
+        finished = ssh_dispatch.ssh_dispatch_operation(store, ssh_link, "finish", seal=seal, notes=notes)
+        return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
+
+    with store._connect(write=True):
+        finished = store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
+        return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3537,6 +3448,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.group == "dispatch" and args.action == "ssh-executor":
+            raw = sys.stdin.buffer.read(ssh_dispatch.MAX_REQUEST + 1)
+            if len(raw) > ssh_dispatch.MAX_REQUEST:
+                raise ValidationError("Managed SSH request exceeds its size limit")
+            try:
+                request = outcome.parse_json(raw.decode("utf-8"))
+            except UnicodeError as exc:
+                raise ValidationError("Managed SSH requests require UTF-8 JSON") from exc
+            _print_output(ssh_dispatch.handle_ssh_request(args.remote_root, request), as_json=True)
+            return 0
         if args.group == "workflow":
             result = workflow_cli.handle(args, _routing_file, _resolve_state_dir(getattr(args, "state_dir", None)))
             _print_output(result, as_json=as_json)
@@ -3547,8 +3468,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.group == "probe" and getattr(args, "action", None) == "suite":
             return _handle_probe_suite(args, as_json=as_json)
-        if args.group == "dispatch" and args.action == "one":
-            return _handle_dispatch_one(args, as_json=as_json)
+        if args.group == "probe" and args.action == "spec":
+            spec = render_probe_spec(
+                workspace_id=args.workspace_id, unit_id=args.unit_id, effort=args.effort,
+                case_id=args.case_id, probe_run_id=args.probe_run_id, suite_version=args.suite_version,
+                suite_file=args.suite_file, expected_sha256=args.expected_sha256,
+            )
+            print(json.dumps(spec, sort_keys=True, indent=2))
+            return 0
         if args.group == "task" and args.action == "profile":
             if args.profile_action == "list":
                 result = {"profiles": task_profiles.list_profiles()}
@@ -3559,7 +3486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
         if args.group == "dispatch" and args.action == "finish":
             result = finish_dispatch(
-                state_dir, args.dispatch_id, status=args.status, notes=args.notes, seal=args.seal,
+                state_dir, args.dispatch_id, notes=args.notes, seal=args.seal,
             )
             _print_output(
                 result, as_json=as_json,

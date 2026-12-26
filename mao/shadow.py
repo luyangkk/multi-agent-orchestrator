@@ -9,7 +9,8 @@ import secrets
 import sqlite3
 from typing import Any
 
-from mao import outcome as outcome_v2
+from mao import outcome
+from mao.outcome import dispatch_plan as _dispatch_plan
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.errors import ConflictError, NotFoundError, ValidationError
@@ -55,20 +56,19 @@ def _validate_role_map(raw: Any, name: str) -> dict[str, dict[str, str]]:
 
 
 def _validate_dispatch_plan(data: Any) -> dict[str, Any]:
-    fields(data, ("protocol", "spec_sha", "family", "profile", "checks", "effects"))
+    fields(data, ("spec_sha", "family", "profile", "checks", "effects"))
     _reject_secret_values(data)
-    require(data["protocol"] == "outcome-v2", "Expected an outcome-v2 dispatch plan")
-    outcome_v2.require_digest(data["spec_sha"], "dispatch.spec_sha")
-    outcome_v2._identifier(data["family"], "dispatch.family")
+    outcome.require_digest(data["spec_sha"], "dispatch.spec_sha")
+    outcome._identifier(data["family"], "dispatch.family")
     if data["profile"] is not None:
-        outcome_v2._identifier(data["profile"], "dispatch.profile")
-    checks = outcome_v2._items(data["checks"], "dispatch.checks", "id kind required")
+        outcome._identifier(data["profile"], "dispatch.profile")
+    checks = outcome._items(data["checks"], "dispatch.checks", "id kind required")
     require(all(type(check["required"]) is bool for check in checks), "dispatch.checks.required must be boolean")
-    effects = outcome_v2._items(data["effects"], "dispatch.effects", "id kind target action risk")
+    effects = outcome._items(data["effects"], "dispatch.effects", "id kind target action risk")
     for effect in effects:
-        outcome_v2._text(effect["target"], "dispatch.effects.target")
-        outcome_v2._text(effect["action"], "dispatch.effects.action")
-        require(effect["risk"] in outcome_v2.RISKS, "Invalid dispatch effect risk")
+        outcome._text(effect["target"], "dispatch.effects.target")
+        outcome._text(effect["action"], "dispatch.effects.action")
+        require(effect["risk"] in outcome.RISKS, "Invalid dispatch effect risk")
     return {**data, "checks": checks, "effects": effects}
 
 
@@ -211,13 +211,13 @@ def _deserialize_comparison(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _validate_v2_outcome(conn: sqlite3.Connection, dispatch_id: str, outcome: str) -> None:
+def _validate_settled_outcome(conn: sqlite3.Connection, dispatch_id: str, outcome: str) -> None:
     settlement = conn.execute(
         "SELECT decision FROM outcome_settlements WHERE dispatch_id = ?", (dispatch_id,),
     ).fetchone()
     labels = {"accepted": "verified", "rejected": "refuted"}
     if settlement is None or labels[settlement["decision"]] != outcome:
-        raise ConflictError("Shadow outcome must match the recorded outcome-v2 settlement")
+        raise ConflictError("Shadow outcome must match the recorded settlement")
 
 
 def record_comparison(
@@ -272,7 +272,7 @@ def record_comparison(
     outcome_at = now if outcome is not None else None
     recommended = parsed_plan["dispatch"]
     if recommended is not None and not actual_frozen and dispatch_id is None:
-        raise ValidationError("An actual dispatch ID is required to compare an outcome-v2 plan")
+        raise ValidationError("An actual dispatch ID is required to compare a task_spec plan")
 
     with store._connect(write=True) as conn:
         resolved_task_id = task_id
@@ -282,12 +282,11 @@ def record_comparison(
             if resolved_task_id is not None and resolved_task_id != disp_row["task_id"]:
                 raise ValidationError("Dispatch belongs to a different task")
             resolved_task_id = disp_row["task_id"]
-            if disp_row["protocol"] == "outcome-v2":
-                require(not actual_frozen, "An outcome-v2 dispatch cannot be recorded as actual_frozen")
-                spec = store._outcome_spec_conn(conn, disp_row)
-                actual = _validate_dispatch_plan(outcome_v2.dispatch_plan(spec, disp_row["spec_sha"]))
-                if outcome is not None:
-                    _validate_v2_outcome(conn, dispatch_id, outcome)
+            require(not actual_frozen, "A dispatch cannot be recorded as actual_frozen")
+            spec = store._outcome_spec_conn(conn, disp_row)
+            actual = _validate_dispatch_plan(_dispatch_plan(spec, disp_row["spec_sha"]))
+            if outcome is not None:
+                _validate_settled_outcome(conn, dispatch_id, outcome)
         elif resolved_task_id is not None:
             store._get_task_row(conn, resolved_task_id)
         context = recommended or actual
@@ -369,9 +368,8 @@ def record_outcome(
                 details={"comparison_id": comparison_id, "outcome": row["outcome"]},
             )
         if row["dispatch_id"] is not None:
-            dispatch = store._get_dispatch_row(conn, row["dispatch_id"])
-            if dispatch["protocol"] == "outcome-v2":
-                _validate_v2_outcome(conn, row["dispatch_id"], outcome)
+            store._get_dispatch_row(conn, row["dispatch_id"])
+            _validate_settled_outcome(conn, row["dispatch_id"], outcome)
         now = utc_now_iso()
         conn.execute(
             "UPDATE shadow_comparisons SET outcome = ?, outcome_notes = ?, outcome_at = ? "

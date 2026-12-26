@@ -1,81 +1,31 @@
 ---
 name: mao
-description: Dispatch a task to a headless agent using mao. Covers one-v1 and outcome-v2, portable TaskSpec profiles, DAG tasks, decision gates, effect readback, and independent settlement. Use for least-privilege orchestration and verifiable delivery.
+description: Dispatch a task to a headless agent using mao. Covers outcome settlement, portable TaskSpec profiles, DAG tasks, decision gates, effect readback, and independent settlement. Use for least-privilege orchestration and verifiable delivery.
 license: MIT
 metadata:
-  capability: one-v1
-  outcome_capability: one-v2
+  capability: outcome
 ---
 
 # mao
 
 Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`, `python3 -m mao`, or `mao` if installed). Pass `--json` on every command for machine-readable output, and `--state-dir <path>` (or `$MAO_STATE_DIR`) when not using the default `./.mao` state directory.
 
-## L0 with one-v1
+## Outcome dispatch with independent settlement
 
-Use this short path for a single approved, local, low-risk task with a clear deliverable. The run/task/worker, routing, pool, contract, and recovery instructions below remain available for advanced work; they are not prerequisites for trying the demo.
-
-### Check `one-v1` first
-
-Use `mao` when it is installed, otherwise invoke the matching checkout's `/path/to/multi-agent-orchestrator/bin/mao`:
+Check `mao --version --json` before touching state and continue only when `capabilities` includes `outcome`. Ask for approval before installing or upgrading the CLI. Keep the same state directory throughout the workflow.
 
 ```bash
-mao --version --json
+mao run create --name "$RUN_NAME" --json
+mao task create --run "$RUN_ID" --slug "$SLUG" --brief "$TASK_DIR/TASK.md" \
+  --result-file "$TASK_DIR/result.md" --json
+mao task profile render report --workspace-id "$WORKSPACE_ID" > spec.json
+mao task spec set "$TASK_ID" --file spec.json --json
+mao workspace register "$WORKSPACE_ID" --kind task_dir --root "$TASK_DIR" --json
+mao worker start --task "$TASK_ID" --agent codex --workspace-id "$WORKSPACE_ID" \
+  --request-id "$REQUEST_ID" --wait --json
 ```
 
-Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.3.1, use `uv tool install mao-orchestrator==0.3.1`, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
-
-### Run the offline demo
-
-```bash
-mao dispatch one --demo --json
-```
-
-The demo needs no model call and uses a fixed local Python `generic` worker. It writes a real result and succeeded receipt to an isolated task directory; the default demo state must not reuse an existing `./.mao` unless explicitly selected. Add `--state-dir <isolated-demo-dir>` when the output should go to a known location, and read `state_dir`, `task_dir`, `result_file`, `dispatch_id`, and `next_command` from the JSON.
-
-### Launch a real task
-
-After the target agent binary and login are ready and the task scope and permissions are approved:
-
-```bash
-mao dispatch one --agent claude --text-file <task-text-file> --wait --json
-# Or pass a short brief directly:
-mao dispatch one --agent claude --text "<task, deliverable, and boundaries>" --wait --json
-```
-
-`one` runs locally. The `claude` and `agy` adapters use their built-in permission defaults. With `--agent generic`, pass a trusted local executable and arguments with `--cmd`. The supplied command runs with the caller's OS permissions and controls its own permission mode and tool access. Preflight runs before creating a run/task, so a missing binary should not leave a half-created dispatch. Apply the approval rules and decision gates below: spending, sending, deleting, widening permissions, and material direction changes require an explicit user decision.
-
-Save `dispatch_id`, `task_id`, `run_id`, `task_dir`, `result_file`, and `state_dir`. For an uncertain/lost launch response, replay with the same `--request-id <id>`: it returns the existing dispatch and does not start a second worker. The same ID with different parameters is rejected.
-
-### Finish only as the independent coordinator
-
-After the worker exits, read the result and independently check the claims, then run:
-
-```bash
-mao dispatch finish "$DISPATCH_ID" \
-  --notes "<what was read and which checks were independently performed>" --json
-```
-
-`--notes` is required; `--status internal-only` is optional for honest internal-only acceptance. `finish` requires an existing dispatch, an ingested `outcome=succeeded` receipt, a non-empty result file, and an exited worker. It verifies the receipt and task, releases the worker, and completes a single-task run when possible. A repeated successful `finish` is idempotent.
-
-Never run `finish` from the dispatched worker or when `MAO_DISPATCH_ID`, `MAO_LAUNCH_TOKEN`, or `MAO_TASK_ID` is present: coordinator-only checks reject self-signing. Failed/missing receipts, missing/empty results, wrong IDs, and live workers must not be signed past.
-
-### Recover from status, not assumptions
-
-Inspect `status` and `next_command` even on exit 0. Without `--wait`, after a timeout, or when the response is unclear, follow `next_command` to `mao worker status` / `mao worker read` and inspect `result_file` and the logs. `timed_out`, `unverified`, or no receipt means not successful; do not run `finish` until all prerequisites are genuinely met. Preserve the same dispatch/request identity when replaying, then use the stall, receipt, and retry procedures below for root-cause recovery rather than launching duplicate workers blindly.
-
-For a project-ready version of these rules, see [`docs/agents-snippet.md`](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/agents-snippet.md).
-
-## outcome-v2 with independent settlement
-
-Check for `one-v2` in `mao --version --json`. Keep the same state directory throughout the workflow.
-
-```bash
-mao dispatch one --protocol outcome-v2 --agent codex --profile report \
-  --text-file "$BRIEF_TEXT" --request-id "$REQUEST_ID" --wait --json
-```
-
-`dispatch one` prepares a local task directory and a frozen TaskSpec. It defaults to `report` and requires an owned adapter for the writable directory. Save the dispatch ID, result path, receipt path, and `outcome_file`. The brief instructs the worker to write both its token-bound receipt and its outcome declaration. Preserve the worker's stated completion and any remaining work.
+Writable outcome workspaces require a managed adapter (`claude`, `agy`, or `codex`). Save the dispatch ID, result path, receipt path, and outcome declaration path (`<dispatch_id>.outcome.json`). Keep the result, receipt, declaration, and any final-message path distinct. Preserve the worker's stated completion and any remaining work. Follow `next_command` to inspect worker status and logs when the response is unclear. Replay uncertain launches with the same `--request-id`.
 
 1. Confirm worker exit. Run `mao outcome ingest "$DISPATCH_ID" --json` if the worker used the declaration file. Run `mao outcome observe "$DISPATCH_ID" --json` and check that every required item was observed successfully.
 2. Read the output and inspect the observed changes or JSON. Use `subject_digest` from `mao outcome show "$DISPATCH_ID" --json` to record the independent check. Use the actual reviewer identity and specify what they checked.
@@ -85,11 +35,27 @@ mao dispatch one --protocol outcome-v2 --agent codex --profile report \
      --reviewer "$REVIEWER_ID" --verdict pass --notes "$REVIEW_NOTES" --json
    ```
 
-3. Read the current `candidate_seal` from `outcome show` after all reviews. Run `mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "$ACCEPTANCE_NOTES" --json`. Only finish accepts the v2 delivery and releases its claim and DAG dependents. For a partial outcome, record the reason with `mao dispatch reject "$DISPATCH_ID" --reason "$REASON" --json` and plan the remaining work as a new attempt. Resolve outstanding effects and confirm exit before releasing a failed attempt's claim or retrying.
+3. Read the current `candidate_seal` from `outcome show` after all reviews. Run `mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "$ACCEPTANCE_NOTES" --json`. Only finish accepts the delivery and releases its claim and DAG dependents. For a partial outcome, record the reason with `mao dispatch reject "$DISPATCH_ID" --reason "$REASON" --json` and plan the remaining work as a new attempt. Resolve outstanding effects and confirm exit before releasing a failed attempt's claim or retrying.
+
+### Managed SSH reports
+
+For an approved report in a coordinator run/task DAG, freeze a `report` TaskSpec
+with a workspace ID and use `mao dispatch ssh --task <id> --host <alias>
+--remote-root <absolute-path> --agent <adapter> --request-id <id> --json`.
+The host needs a verified SSH key, non-interactive login, and MAO with the
+managed adapter on its PATH. Use `--remote-mao` for an explicit MAO path.
+Keep the state root durable, and replay an uncertain start with the same request ID.
+
+Use `worker status` from the coordinator and wait for confirmed exit. Ingest
+and observe on the same dispatch ID, inspect `mao dispatch report <id>`, and
+review the observed report. Use `dispatch finish` with the executor's current seal.
+Replay an interrupted finish with the same seal and notes to record the executor's
+decision in the DAG. For a failed attempt, confirm exit with `worker status`
+before using `dispatch reject`. See [managed SSH dispatch](../../docs/workflows.md#managed-ssh-report-dispatch).
 
 ### TaskSpec profiles and effects
 
-`mao task profile list` lists `report`, `coding`, `batch`, `review`, `ops`, `comms`, `media`, and `long-running`. Templates contain portable workspace, outcome, check, and policy data. Render a template using `mao task profile render "$PROFILE" --workspace-id "$WORKSPACE_ID"`. Set the rendered spec with `mao task spec set "$TASK_ID" --file spec.json`. Register the actual workspace and use `mao worker start --protocol outcome-v2 --workspace-id "$WORKSPACE_ID"` for a coding Git worktree or a task with explicit effects. Pin `--spec-version` when selecting an earlier version.
+`mao task profile list` lists `report`, `coding`, `batch`, `review`, `ops`, `comms`, `media`, and `long-running`. Templates contain portable workspace, outcome, check, and policy data. Render a template using `mao task profile render "$PROFILE" --workspace-id "$WORKSPACE_ID"`. Set the rendered spec with `mao task spec set "$TASK_ID" --file spec.json`. Register the actual workspace and use `mao worker start --workspace-id "$WORKSPACE_ID"` for a coding Git worktree or a task with explicit effects. Pin `--spec-version` when selecting an earlier version.
 
 Declare each effect in the TaskSpec before dispatch. Plan it with `mao effect intent "$DISPATCH_ID" --effect "$EFFECT_ID" --idempotency-key "$KEY" --json`. Check the target, action, risk, and scope with the approving user before resolving its gate. Use the same key for `effect execute`, `effect readback`, and `effect reconcile`. Reconcile a lost or ambiguous response before retrying or settling. Use `effect compensate` only for a separately declared and approved compensation. Built-ins cover local mock, loopback HTTP, and a fixed sandboxed command fixture. Store references for provider credentials and keep the credential values out of specs, evidence, and logs.
 
@@ -153,7 +119,7 @@ debate by default.
   feedback` to check criterion coverage and identify unresolved findings. Feed
   those specific findings into a bounded revision, not the entire conversation.
   Valid JSON and self-reported passes are not evidence of acceptance; reproduce
-  checks independently and preserve the normal outcome-v2 settlement boundary.
+  checks independently and preserve the normal outcome settlement boundary.
 - `workflow-auto-v1` adds `workflow run` only for an explicitly approved,
   contract-digest-bound policy with `--execute`. This command can spend quota and
   launch workers; never substitute it for `advance` or `watch` without approval.
@@ -243,27 +209,14 @@ The coordinator makes these routing decisions.
    meet an enforced requirement. L0 flags alone establish no tool privileges.
 3. Record dispatch evidence attributions and export posterior evidence for
    this task family, acceptance version, effort tier and execution conditions
-   using `mao evidence`. For one-v1, quality counts independently verified/refuted
-   first attempts within the 60-day window (`INFRA`, `QUOTA`, and `TRUNCATION`
-   never deduct quality; `CONTRACT_VIOLATION` is tracked separately in
-   `compliance_rate`; `internal-only` and `unverified` work are excluded).
-   Review splits `defect_recall` and `clean_pass` (each attributed dimension
-   requires its own `mao evidence record`, either with inline `--verdict` or
-   followed by `mao evidence verdict`); delivery counts every settled
-   dispatch's on-time complete receipt rate and P90 duration; pool and node
-   resource signals stay separate. Multiple dimensions for one dispatch must
-   repeat the same `unit_id`, `effort`, `task_family`, `role`, `mode`, and
-   `deadline_seconds`; conflicting metadata is rejected, while identical
-   metadata and idempotent replay remain allowed. Only in-window ledger rows
-   take quality precedence, so old operational/CV/manual-quality entries do not
-   hide a current independent sample; in-window fail-closed rules are unchanged.
+   using `mao evidence`. Attribute each dimension to a settled dispatch in
+   its frozen task family. Quality uses independent reviews, first attempts,
+   and the 60-day window. Operational failures and contract violations have
+   separate signals. Delivery uses the confirmed worker exit and settlement.
    Never borrow evidence across effort tiers or silently merge incompatible
    quality strata or delivery availability groups.
 
-   For outcome-v2, record the attribution with the frozen TaskSpec family.
-   The accepted `finish` record supplies routing evidence when the spec
-   required independent review. Worker receipts and manual `evidence verdict`
-   are outside the v2 evidence path. The probe recording flow uses one-v1.
+   Use the probe-specific flow below for probe attribution.
 
    ```bash
    mao evidence record --dispatch "$DISPATCH_ID" --unit writer \
@@ -300,11 +253,11 @@ The coordinator makes these routing decisions.
    mao shadow report --task-family mechanical --json
    ```
 
-   Include the rendered `task_spec` object in a v2 routing requirement. The
+   Include the rendered `task_spec` object in a routing requirement. The
    plan records its family, profile, checks, and effect summaries. For an
    actual launch, link the dispatch when recording the comparison so its
    frozen TaskSpec can be compared. For a frozen plan, `PICK` stays null.
-   Record `--actual-frozen` when the coordinator paused dispatch. V2 shadow
+   Record `--actual-frozen` when the coordinator paused dispatch. Shadow
    outcome labels follow the recorded settlement.
 
    Evidence notes, `--override-reason`, and outcome notes must be sanitized:
@@ -354,7 +307,7 @@ cover:
 Routine low-risk dispatches may proceed after the card is synced; do not wait
 for a reply. Explicit user approval **before launch** is required for large or
 above-budget scarce-quota use, high-risk work, named gate waivers or
-statistical overrides, and any skip-permissions or widened permission grant.
+statistical overrides, and widened permission grants.
 Where a `mao gate` applies, create and resolve it first; otherwise record the
 per-case approver, reason and expiry with the plan evidence. The card itself
 is a sync, not an approval.
@@ -465,84 +418,36 @@ If no replacement qualifies, wait or split off independently verifiable work.
    A drift record has no fresh check results. Follow `previous_refuted` and
    the original violation reasons before proceeding. Inspect changes and
    rerun verification. Never roll back someone else's work
-   automatically. Require a current `verified` result, the receipt and all
-   independent sign-offs before marking the task verified.
+   automatically. Require a current `verified` result, the receipt, and all
+   independent reviews before finishing the dispatch.
 
-## one-v1 dispatch identity and receipts
+## Coordinate multi-task runs
 
-- Give every dispatch a unique ID (`<YYYY-MM-DD>-<slug>-<attempt:02d>`, e.g. `2026-12-14-us-treasury-01`) via `mao dispatch create` (or automatically on `mao worker start`) and record it in the task brief and launch log. Pass `--request-id <unique_id>` on mutating calls (`run create`, `task create`, `dispatch create`, `worker start`, `gate create`, `msg send`, `msg ask`, `receipt record`) whenever retrying over a flaky connection so retries replay idempotently instead of creating duplicates (inspect with `mao request show <id>`). A retry keeps the same task directory, increments the attempt number, and names the dispatch it retries (`--retry-of <prev_dispatch_id> --changes "<what changed>"`), so stale runs can never be mistaken for the current one (`mao` treats the active dispatch as lifecycle authority: stale dispatches cannot settle an active task). After 3 consecutive infrastructure/start/timeout/unverified failures along a retry chain, `mao` trips `circuit_broken` and refuses further automatic retries until you fix the root cause and run `mao task reopen <task_id> --notes "..."` to start a fresh series.
-
-- Require a standardized completion receipt (`worker_done` payload: `dispatch_id`, `outcome` `succeeded` / `failed`, a short `summary` of what was done, `files_changed`, and `remaining_work`). Have the agent write `<task_dir>/<dispatch_id>.receipt.json` (auto-ingested on local worker exit, or ingested via `mao receipt ingest --dispatch <dispatch_id> --file <path>`) and/or run `mao receipt record --outcome <succeeded|failed> --summary-file <path>` (reads `$MAO_DISPATCH_ID` automatically; `--write-file` also writes a Markdown or JSON copy). A failed run still owes a receipt when it can write one (explicit `outcome=failed` receipts do **not** advance the crash circuit breaker); absence of a receipt means the run is unverified, never assumed successful (`mao` marks the dispatch `unverified`, marks the task `failed`, emits an `escalation`, and refuses to mark the task `verified` without a receipt).
-
-- Treat progress signals by type (`mao msg send` / `mao check` / `mao msg ask` / `mao task note`):
-  - **Passive progress notes** (`mao task note --note "..."` or `mao dispatch note --note-file <path>`): update live status and reset the stall timer **without** sending inbox messages (cleared automatically on settlement).
-  - **Questions** (`mao msg ask --question "..." [--wait|--resume <id>]`, answered via `mao msg reply <question_id> --body "..."`, listed via `mao msg questions`): tracked in first-class `pending`/`answered`/`closed` threads that auto-close when the dispatch settles. Pause that branch while waiting; keep independent tasks moving.
-  - **Escalations** (`escalation`), **heartbeats** (`heartbeat`), **completion receipts** (`worker_done`), and **info** (`info`). Silence past the stall threshold (default `300s`) is itself an escalation. Prefer `--body-file`, `--question-file`, `--note-file`, and `--summary-file` for multiline payloads instead of shell quoting.
-
-- Make decision gates explicit in the brief and enforce them in `mao`: name the points where the agent must stop and wait for the user's decision rather than guess (`spending`, `sending`, `deleting`, `permissions` [widening permissions], `direction` [choosing between materially different directions], `other`), and what it should do while waiting. Create blocking gates with `mao gate create --task <task_id> --category <cat> --question "<prompt>" [--options "approve,reject"] --json` (which marks the task `blocked` and emits an `escalation`), inspect with `mao gate list` / `mao gate show`, and once the user decides, unblock the task back into DAG readiness with `mao gate resolve <gate_id> --resolution "<choice>" --notes "<rationale>" --json`.
-
-## Constrain the headless run
-
-- Launch the agent non-interactively in the background via `mao worker start` with a hard timeout (`--timeout`, default `1800s`), a stall threshold (`--stall-timeout`, default `300s`), a log file in the task directory, and the least tool permissions the task needs (use `--dry-run` first when inspecting a new command):
-  ```bash
-  mao worker start --task <task_id> --agent <claude|agy|codex|generic> \
-    --host <local|ssh-alias> [--prompt-prefix "/boost"] \
-    --timeout 1800 --stall-timeout 300 [--request-id <req_id>] --json
-  ```
-  Use `--prompt-prefix "/boost"` (or `/spawn`, etc.) whenever a slash command must appear as the literal first token on line 1 — this keeps slash-command dispatches on the standard `agy`/`claude` adapters with full safety defaults and receipt instructions instead of falling back to `generic`. Never enable `--dangerously-skip-permissions` (or any skip-all-permissions mode) unless the user has explicitly approved it for this task (gated via `mao gate create --category permissions`). By default `claude` runs `claude -p --permission-mode dontAsk --allowedTools Read,Glob,Grep,Edit,Write` and `agy` runs `agy -p --mode accept-edits --sandbox`.
-
-- Forbid tools that need an interactive permission prompt, such as a shell tool (`Bash`), `AskUserQuestion`, or `NotebookEdit`, unless those permissions were granted up front (`mao`'s `claude` adapter disables them via `--disallowedTools` unless explicitly overridden with `--allowed-tools` / `--allow-interactive-tools`). In headless mode an unanswerable prompt is auto-denied and can abort the whole run before any output exists. State the constraint at the very top of the brief as a positive allowlist, enumerate every alias of a forbidden tool, give absolute paths for all inputs, and require the skeleton and receipt before analysis.
-
-- Keep single-writer channel separation, including for hand-written wrappers outside mao: the result file is written only by the worker, the receipt only at its own path, and final-message flags (such as `-o`) only to their own file. Check the wrapper before launch and confirm the files are distinct at verification. Prefer a first-class adapter only when the installed mao advertises it.
-
-- Cap the search and fetch budget in the brief with concrete numbers, and tell the agent to stop searching once the budget is spent and write with what it has.
-
-- Require skeleton-first incremental writing. The agent writes the full section outline to the result file immediately, then fills and saves one section at a time, so partial progress is always on disk (and keeps passive heartbeat activity moving).
-
-- Remember that a non-interactive SSH session has no terminal and may not load the user's shell startup files. `mao worker start --host <alias>` wraps SSH with `BatchMode=yes`, `ConnectTimeout=15`, explicit `PATH` export (`--env-path` / `--binary` if custom paths are needed), `MAO_*` env vars, `cd <workdir>`, and remote + local hard timeouts; for custom commands or `generic` adapters, always use full binary paths or explicit `PATH` instead of assuming an interactive environment.
-
-## Monitor and recover
-
-- Check progress through `mao check` and the worker's result file and log, not by blindly waiting for the process to exit:
-  ```bash
-  mao check --run <run_id> --wait --timeout 60 --limit 20 --json
-  mao worker status <worker_id> --json
-  mao worker read <worker_id> --cursor 0 --max-bytes 65536 --json
-  ```
-  `mao check` automatically refreshes active worker liveness/stalls, paginates with `--limit` (`has_more`), and filters out noisy `heartbeat` messages unless `--include-heartbeats` or `--types` is passed; acknowledge handled events with `--ack <id>` (or `--auto-ack` / `mao msg ack`). `mao worker status` and `worker list` expose explicit 3-state `liveness` (`live` | `exited` | `unverifiable`) and a conditional `next_action` command. Use `--cursor <next_cursor>` on `mao worker read` to poll only newly appended log bytes. Report the machine, the channel (adapter and host), the dispatch ID, and the current state when the user asks how the work is running.
-
-- Treat no result file, or a result file and log that stop growing for several minutes (past `--stall-timeout`, default `300s`), as a stall. Stop the run with `mao worker stop <worker_id> --reason "Stalled"` (and `mao worker release <worker_id>` once `liveness` is `exited`), narrow the scope or tighten the budget, and re-dispatch rather than waiting out the hard timeout. If a process is unreachable or intentionally left running for manual inspection, fence and settle it without pretending the OS process was terminated via `mao worker abandon <worker_id> --reason "..."` (do **not** release until the underlying process has actually exited).
-
-- When a run aborts early, read the log (`mao worker read <worker_id>`) for the denied tool or missing permission first, then fix that one cause in the brief or the granted tools (opening a `permissions` gate if widening permissions needs user approval) before re-dispatching. A re-dispatch is a retry of the named dispatch:
-  ```bash
-  mao worker start --task <task_id> --agent <adapter> --host <host> \
-    --retry-of <prev_dispatch_id> --changes "<what changed>" --json
-  ```
-  If the dispatch tripped `circuit_broken` after 3 consecutive infrastructure/start/timeout/unverified failures, inspect the failures, fix the root cause, and run `mao task reopen <task_id> --notes "<what was fixed>" --json` before starting a fresh dispatch without `--retry-of`. Reuse the task directory and its partial result file, and state in the brief what changed and what the previous attempt already established, so the agent does not redo finished work.
-
-## Verify and report one-v1 work
-
-- Confirm a completion receipt exists (`mao receipt show <dispatch_id> --json`, or record/ingest via `mao receipt ingest` / `mao receipt record`). Never assume an exit without a receipt succeeded.
-
-- Read the finished result file yourself before relaying anything from it.
-
-- Check the key figures against primary sources where practical. Label every figure you could not verify as unverified, and say plainly when a check was only internal consistency. Record the verification result in `mao` (`verified` requires an existing receipt):
-  ```bash
-  mao receipt verify <dispatch_id> --status <verified|internal-only|unverified> --notes "<check summary>" --json
-  mao task verify <task_id> --status <verified|internal-only|unverified> --notes "<check summary>" --json
-  ```
-
-- Check the length against the limit you set, and summarize rather than forwarding an overlong report whole.
-
-- Give your own independent judgment on the findings when the user wants an assessment, separating what you agree with, what you doubt and why.
-
-- Release finished workers (`mao worker release <worker_id>`) and close the run when done (`mao run complete <run_id>` once all tasks settle, or `mao run stop <run_id> --stop-workers` to halt early; `mao run resume <run_id>` reopens a stopped run). Close your report by naming the machine, the execution channel, the dispatch ID, and the task directory, so the user can audit the work without asking.
-
-## Available connectors
-
-- Use `muse.connector_search` to find other connectors and `muse.skill_search` to find related skills.
-
-- If nothing here fits, look on the web for a maintained API or MCP server and set it up with the Custom Connectors and MCPs skill, if installed, or build a custom connector.
+- Freeze a TaskSpec and register its workspace before starting each task. Use
+  `mao task ready` to find tasks whose upstream dispatches have finished.
+  Use `mao gate create` and `mao gate resolve` for user decisions that block
+  launch. If a dispatch is prepared with `mao dispatch create`, pass its
+  returned ID to `mao worker start --dispatch-id` to reuse the frozen binding.
+- Start local workers with `mao worker start --task "$TASK_ID" --agent claude
+  --request-id "$REQUEST_ID"`. Use `dispatch ssh` for a managed remote report.
+  Set `--timeout` and `--stall-timeout` for the task. Use `--dry-run` to
+  inspect the local launch, and `--prompt-prefix` for a literal slash command.
+- Use `mao check --run "$RUN_ID"`, `mao worker status "$DISPATCH_ID"`, and
+  local `mao worker read "$DISPATCH_ID" --cursor 0 --max-bytes 65536`.
+  Passive `task note` or `dispatch note` updates the stall timer. Use `msg ask`
+  and `msg reply` for decisions that need a thread. If a launch reply is lost,
+  replay the same request ID with identical parameters.
+- Use `outcome ingest`, `outcome observe`, and independent review after
+  confirmed worker exit. Check the deliverable against the brief and record
+  which claims you verified. Use `dispatch finish --seal "$CANDIDATE_SEAL"`
+  to accept the attempt. Use `run complete` when all tasks in a multi-task
+  run are accepted.
+- For a failed or stalled attempt, stop the worker and confirm its exit.
+  Reject the dispatch, release its workspace claim, and name the old attempt
+  with `--retry-of` when retrying. If repeated operational failures trip the
+  circuit breaker, fix the cause and use `task reopen` before starting a new
+  retry series. Reconnect to an existing remote attempt before retrying if
+  its exit is still unknown.
 
 ## Alternatives for better results
 
@@ -550,217 +455,9 @@ If no replacement qualifies, wait or split off independently verifiable work.
 
 - Split a large brief into sequential dispatches (or DAG-linked tasks via `mao task create --depends-on`) with a checkpoint review or decision gate between them when one run would need an open-ended search budget.
 
-## mao v4 semantics (2026-12-15 review-fix cycle, head de2106c, 90 tests)
+## Legacy dispatch state
 
-- Concurrent `worker start` on the same task is fenced by an atomic claim +
-  active-worker unique index: the loser gets a clean error, no duplicate agent.
-- Settlement is crash-safe with stranded-worker reconciliation; orphaned-child
-  timeout ingests an already-written receipt before claiming timed_out.
-- Gates refuse to open on tasks with active workers; reopening a task with
-  active/completed downstream dependents is blocked; `--retry-of` must name
-  the current dispatch (older ancestors no longer bypass the circuit breaker);
-  `check --ack` is scoped to the selected run/recipient; completed runs cannot
-  be stopped/resumed; verify after reopen cannot reuse the pre-reopen receipt.
-- Remote SSH workers report honest liveness (`unverifiable` when only the
-  local SSH process is known dead); `worker release` on such workers needs
-  `--force`. Remote `unverified` no longer auto-trips the circuit breaker
-  before manual `mao receipt ingest`.
-- State dir/artifacts are permission-hardened (0700/0600, O_NOFOLLOW);
-  dispatch/task IDs are validated (no path traversal); `--json` covers
-  argparse/OS/SQLite errors with a structured envelope; `worker start --wait`
-  reports deadline expiry via exit code + `wait_timed_out` flag.
-
-## mao v6 semantics (2026-12-15 P0 fix cycle, head df2f7cf, 131 tests)
-
-- Dispatch IDs carry a unique launch suffix; receipts are bound to the launch
-  identity and pre-existing receipt files at launch are refused (no stale
-  receipt adoption across runs/state dirs).
-- Receipt ingestion is malformed-input-proof: invalid UTF-8 / oversized /
-  partial receipts escalate as ValidationError and can never disable hard
-  timeout settlement or wedge `mao check`.
-- DAG provenance: a dispatch snapshots upstream current_dispatch_id; late
-  receipts after upstream reopen/add-dependency cannot complete downstream
-  tasks; reopen invalidates stale downstream dispatches.
-- Process lifecycle: logical settlement is separate from physical PGID exit
-  (`termination_pending`/`exit_confirmed_at`); termination escalates to
-  SIGKILL while any PGID member survives (local + remote Python fallback);
-  remote timeout 124 / SSH 255 are `unverifiable`, not exited; starting a
-  retry while the prior worker is live/unverifiable is blocked unless
-  `--override-prior-worker` is passed explicitly; child launch is
-  pipe-synchronized so a supervisor crash before PID claim cannot leave an
-  untimed live agent.
-- Cross-OS SSH: default remote log goes to local `<state_dir>/logs/`;
-  remote `~/` paths are preserved for remote expansion.
-- Schema migrations verify completeness and repair missing columns in place
-  (v2/v4/v5 and bricked v6 DBs open without data loss);
-  `mao db recover-upgrade` handles legacy duplicate-active-worker stores.
-- Below-P0 items intentionally not fixed (Lu, 2026-12-15): P0-05 ambiguous
-  dispatch ID prefixes, P0-07 verification-status reset on retry, P0-09
-  abbreviated CLI options, P0-10 state-path symlinks, P0-11 credentials in
-  generic command argv persisting in state. Guardrails: never pass secrets
-  inline in generic commands; use full option names.
-
-## mao v7 semantics (2026-12-15 routing Batch 1)
-
-- v7 adds the failure ledger, quota pools and reservation history. Upgrade
-  checks schema completeness and foreign keys before changing the version.
-- L0 uses a private cache in the state directory and opens no database.
-  Settlement records operational signals without changing receipt handling
-  or the retry circuit breaker. Findings outside contract checks require manual entries.
-- Pools use explicit transactions. Coordinators still bind workers to pools,
-  apply cooldowns and manage review policy. Offline planning arrived in v9.
-
-## mao v8 semantics (2026-12-15 routing Batch 2)
-
-- v8 adds immutable contract versions and append-only evidence in the state DB.
-  Both upgrade paths validate the schema and foreign keys before advancing the
-  version. Update all clients sharing that state. Contract evidence is separate
-  from the task and receipt verification fields.
-- Only the coordinator creates, verifies and rechecks contracts. Worker
-  environment markers block accidental writes. Anyone with the same OS
-  privileges can bypass those markers or rewrite the DB and hashes. Isolate
-  the coordinator and its state when processing untrusted submissions.
-- Checks get a minimal environment, private temporary home, empty stdin,
-  bounded combined output and a process-group timeout. They can still run
-  arbitrary code with the invoking user's permissions. See the
-  [contract specification and trust boundary](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/general-routing.md#batch-2-independent-acceptance-contracts).
-
-## mao v9 semantics (2026-12-15 routing Batch 3)
-
-- v9 adds registry and pool policy tables. Existing pool rows retain their
-  limits, reservations and cooldowns. Missing policies default to low scarcity
-  and zero reserve. Both upgrade paths validate completeness and foreign keys
-  before updating the version. Upgrade all clients sharing the database.
-- Use `--reserve-floor` with a wave cap to protect the last units for
-  adjudication. A release returns lanes and leaves wave usage intact.
-- `registry validate` and `plan` run without opening the database. Planning
-  consumes a frozen snapshot. Keep its hash and verify the snapshot is still
-  applicable before reserving. No active probes or workspace isolation are
-  performed by planning.
-
-## mao v10 semantics (2026-12-15 routing Batch 4)
-
-- v10 additively adds `dispatch_evidence` and `shadow_comparisons` (plus four
-  indexes). Existing v9 rows are preserved untouched; both `MaoStore` and
-  `mao db recover-upgrade` validate completeness and foreign keys before
-  bumping the schema version. Upgrade all clients sharing the state DB.
-- `mao evidence record|verdict|list|stats|export` aggregates posterior counts
-  over the rolling 60-day window from sealed `contract_evidence` (re-verifying
-  SHA-256 hashes), `failure_ledger`, `receipts`, and explicit independent
-  non-contract verdicts (`independent_review`, `blind_adjudication`,
-  `citation_check`, `receipt`). Beta lower bounds reuse `mao.selector.beta_lower`.
-  Only first attempts (`attempt = 1`, `retry_of IS NULL`) enter quality;
-  `INFRA`/`QUOTA`/`TRUNCATION` never deduct quality; `CONTRACT_VIOLATION` is
-  reported separately as `compliance_rate`; pool and node signals remain
-  isolated from quality.
-- `mao evidence export --task-family <fam>` emits Batch 3 selector-ready JSON
-  validated by `validate_evidence`, directly consumable via
-  `mao registry snapshot --evidence` (or `--inputs` with `--measurements`),
-  and fails closed on conflicting quality strata or delivery availability
-  groups (e.g. mixed `--deadline-seconds`, `--mode`, `harness`, or `model`)
-  rather than merging silently.
-- `mao shadow record|outcome|show|list|report` logs plan recommendations vs
-  actual chosen assignments and outcomes with hit rates and disagreement lists.
-  Recording is purely observational (zero dispatch, pool, or plan side effects).
-  Evidence and shadow write commands are coordinator-only (worker env markers
-  fail closed with `SafetyError`).
-
-## mao v11 semantics (2026-12-15 routing Batch 5)
-
-- v11 additively adds 7 tables (`probe_suites`, `probe_runs`, `probe_results`,
-  `probe_baselines`, `probe_drift_events`, `worktrees`, `worktree_claims`) and
-  8 indexes (including partial unique `idx_worktree_claims_one_active`,
-  `idx_worktrees_active_path`, and unique `idx_probe_results_dispatch`). Existing
-  v6–v10 rows are preserved untouched; both `MaoStore` and
-  `mao db recover-upgrade` validate table/column/constraint completeness, exact
-  safety index definitions (table, ordered columns, uniqueness, partial
-  predicate), and foreign keys before bumping `user_version` to 11. `worker start`
-  omits unused `worktree_id` from request payload hashing so v10 `--request-id`
-  receipts continue to replay. Upgrade all clients sharing the DB.
-- **Cheap-pool drift probes (`mao probe`)**:
-  - `mao probe suite` verifies the canonical SHA-256 of the packaged v1 suite
-    (`mao/data/probe-suite-v1.json`, mirrored at `probes/probe-suite-v1.json`) or
-    a sealed `--suite-file` offline; tamper, hash mismatch, duplicate JSON key,
-    or secret text in suite values fails closed (`SafetyError`, exit 7; CLI usage
-    errors exit 2). Persisted `probe_suites.content_json` is rehashed and
-    validated on every use and baseline reset.
-  - `mao probe plan --unit <id>` opens existing state strictly read-only without
-    creating or migrating `state.db` (failing clearly if uninitialized or
-    requiring upgrade). `--as-of` is restricted to read-only previews; writes
-    (`--reserve`, `probe record`) always use trusted wall-clock time inside the
-    transaction (keeping `--verdict-at` separate for historical verdict time).
-    Only `scarcity=low` pools are eligible by default; `medium`/`high` pools
-    retain blind-test budget zero. A read-only preview still returns a payload
-    without valid approval, but with `eligible=false`, `due=false` and
-    `scarce_pool_requires_approval`/`approval_expired` in `reasons`; only
-    `--reserve` and `probe record` raise `BlockedError`. Approval is per-run or
-    per-case, never standing (`--approver`, `--approval-reason`,
-    `--approval-expiry`). The frequency cap defaults to >= 7 days and is enforced
-    by planning/new reservations; `probe record` rechecks scarce-pool approval
-    expiry but does not apply the interval cap. Automatic case slicing first
-    filters to unit-supported dimensions and optional `--dimension`, then takes
-    the first `max_cases` cases in suite order. Opt-in
-    `--reserve --plan-id <id>` uses `reserve_pool(..., adjudication=False)` to
-    protect the adjudication reserve
-    floor, requires a fresh or exact still-reserved probe run replay (never
-    reusing released or unrelated `plan_id`s), and never dispatches.
-  - `mao probe record` (coordinator-only) requires a distinct `dispatch_id` per
-    case, validates supported unit dimensions and real receipts for
-    `--verdict-source receipt`, enforces stored `probe_runs` unit/effort/pool/
-    suite hash/case membership whenever a run exists, uses the shared Phase A
-    60-day window-aware verdict resolver, and owns the exclusive `mode="probe"`
-    attribution path in `dispatch_evidence` (late `mao evidence verdict` calls on
-    probe dispatches reconcile through the same path). Retries and operational
-    failures (`INFRA`/`QUOTA`/`TRUNCATION`) are excluded from quality, and repeat
-    `(unit, effort, suite_version, case_id)` executions are audited with
-    `is_duplicate_case=1` without inflating quality sample `n`.
-  - Complete probe sets establish per-`(unit, effort, dimension, suite_version)`
-    baselines (`min_drift_n` default `3`, configurable minimum `2`). Only sets
-    meeting `min_drift_n` persist eval sequence, completion order and anchors;
-    a complete set with `n < min_drift_n` returns `insufficient_n` without
-    updating `evaluated_runs_json`, `eval_seq`, or anchors. Degraded qualifying
-    sets freeze evidence as `stale` without lowering the baseline.
-    Excluded/unverified attempts do not form complete sets; evaluated-run
-    replays, delayed older sets, and pre-reset runs cannot lift a freeze.
-    `mao registry snapshot` exposes `stale_evidence`; `mao plan` hard-skips
-    stale candidates (`evidence_stale`, not bypassable by `named`). Clear via a
-    later qualifying non-degraded complete set or explicit
-    `mao probe reset-baseline --reason "..."` (audited in
-    `probe_drift_events`).
-- **Opt-in local Git worktree isolation (`mao worktree`, `worker start --worktree`)**:
-  - Local non-bare Git repos only. Remote hosts and recognized remote URLs
-    (`scheme://` or `user@host:path`) are rejected without echoing the raw
-    value; currently a userless scp-like `host:path` falls through to local
-    path validation and a missing-path `repo_not_found` error can echo the
-    input, so never put credentials in `--repo`. Uses argv-only `git` (no
-    shell, timeout, minimal credential-free env; note repo-local Git hooks can
-    still run) and rejects `..` traversal, symlinks, non-empty targets,
-    overlapping/nested worktree roots, paths inside the source repo / `.git` /
-    state dir, and already-checked-out branches. Claim and launch revalidate
-    no-follow path, Git registration, common directory, and branch. Remove
-    revalidates path/registration/common dir but calls
-    `require_branch_match=False`: a mismatch with the registered expected
-    branch does not itself block removal (HEAD/registration disagreement still
-    fails), while dirty, retained, and active/stale-claim gates remain. Worker
-    launch pins `cwd` via an `O_DIRECTORY|O_NOFOLLOW` file descriptor
-    (`os.fchdir`) across launch.
-  - Enforces single-writer exclusivity atomically via `BEGIN IMMEDIATE` and
-    `idx_worktree_claims_one_active`. Same-owner claims are idempotent; competing
-    and stale claims reject (no silent stealing). Every bound release (matching
-    owner or `--stale`, including after `mark-stale`) enforces bound worker
-    liveness and exit confirmation, keeping live or unverifiable writers fenced.
-  - Opt-in `mao worker start --worktree <id>` (local-only, mutually exclusive
-    with a non-empty `--workdir`) atomically binds the single-writer claim with
-    dispatch+worker registration; confirmed no-child `spawn_failed` (parent or
-    supervisor) releases the claim in the same transaction, confirmed-exited
-    `worker release` releases it, and `abandon` or uncertain exits
-    (`supervisor_crashed`/`startup_timeout`/unverifiable release) mark it `stale`.
-  - `mao worktree create` and `remove` persist intent states (`creating`,
-    `removing`) before touching Git (blocking concurrent claims, launches, and
-    retains during removal). `remove <id> --confirm` refuses active/stale claims,
-    retained worktrees (`worktree retain`), and modified/untracked/ignored files
-    (`--ignored`), never passes `--force`, checks actual Git refs for
-    `branch_retained`, and exposes `reconcile_needed` + `mao worktree reconcile <id>`
-    to recover partial Git/SQLite operations without destroying dirty checkouts.
-    `mao contract create --root <worktree_path>` and `contract recheck` work
-    natively on worktrees (ignoring the worktree `.git` file).
+All dispatches use frozen TaskSpec and outcome settlement. Legacy pre-v12 or
+`one-v1` state directories are refused on open; use a fresh `--state-dir`.
+Existing outcome dispatches retain their frozen TaskSpec, workspace, and
+settlement evidence across v12–v15 to v16 upgrades.
