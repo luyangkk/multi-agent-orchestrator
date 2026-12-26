@@ -31,7 +31,7 @@ from mao.models import (
 )
 from mao.worker import WorkerManager, _inspect_worker_for_status
 
-CAPABILITIES = ("one-v1", "one-v2")
+CAPABILITIES = ("one-v1", "one-v2", "workflow-v1", "workflow-live-v1", "workflow-auto-v1")
 FINISH_STATUSES = ("verified", "internal-only")
 _FINISH_NOTES_PLACEHOLDER = "<describe your independent verification>"
 

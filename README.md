@@ -24,7 +24,7 @@ A worker's completion receipt is only a claim—never acceptance. Workers cannot
 
 ## Installation
 
-**PyPI (recommended, v0.2.1):**
+**PyPI (recommended, v0.3.1):**
 
 ```bash
 uv tool install mao-orchestrator
@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.2.1`. Verify that `capabilities` includes `one-v2`; `--version --json` works before any state database exists.
+To pin this release, use `mao-orchestrator==0.3.1`. Verify that `capabilities` includes `one-v2` before using outcome-v2. `--version --json` works before any state database exists.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -49,17 +49,17 @@ For an optional `mao` command on `PATH` from source, create a virtualenv (`pytho
 **Coordinator skill (optional, Node.js >=22.20):**
 
 ```bash
-npx skills add luyangkk/multi-agent-orchestrator@v0.2.1 --skill mao
+npx skills add luyangkk/multi-agent-orchestrator@v0.3.1 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
-`npx` installs **only** the skill, not the `mao` CLI. Agents must never silently install or auto-upgrade `mao`: if the CLI is missing, ask for explicit approval first (for example `uv tool install mao-orchestrator==0.2.1`); if an existing entry point lacks `one-v2`, stop and use a matching source checkout or a separately approved upgrade. Without Node.js, sync from source via `git pull` and copy `skills/mao` into your agent's skills directory.
+`npx` installs the skill. Agents must ask for explicit approval before installing or upgrading the CLI. If an existing entry point lacks `one-v2`, use a matching source checkout or a separately approved upgrade. To use the skill for the quickstart below, copy `skills/mao` from the same source checkout into your agent's skills directory.
 
 ## Quickstart (5 Minutes)
 
 ### 1. Run the offline demo (no API key or model call)
 
-Use a matching source checkout for the unified demo (the published 0.2.1 demo uses the earlier receipt flow):
+Use this source checkout for the sealed demo. The published v0.3.1 demo uses the earlier receipt flow.
 
 ```bash
 ./bin/mao dispatch one --demo --state-dir .mao-one-demo --json
@@ -95,11 +95,11 @@ The worker cannot sign off on its own dispatch. A receipt, exit 0, or `--wait` a
 After approving scope and permissions and preparing the agent CLI, use the same `report` workflow:
 
 ```bash
-mao dispatch one --agent claude --request-id local-report-01 --wait --json \
+mao dispatch one --protocol outcome-v2 --agent claude --request-id local-report-01 --wait --json \
   --text "In result.md, sort 9, 2, 5 ascending and compute their sum. Use no external sources."
 ```
 
-`dispatch one` uses `outcome-v2` on this checkout. Add `--protocol outcome-v2` if using a runner whose default is older. Use `--text-file` for a longer brief or an owned `agy` or `codex` adapter. Arbitrary `generic --cmd` does not qualify as a writable v2 adapter. Reuse the same request ID after an uncertain launch; without `--wait` or after a timeout, follow `next_command` rather than assuming success.
+`dispatch one` defaults to `outcome-v2` on this checkout. The explicit flag also selects it on v0.3.1. Use `--text-file` for a longer brief, and `--agent agy` or `--agent codex` to use another managed adapter. Writable v2 tasks require a managed adapter. Reuse the same request ID after an uncertain launch. If the worker is still running or the wait times out, follow `next_command` to inspect its status.
 
 See [Workflows](docs/workflows.md) for Git delivery, effects, and running on a remote execution host.
 
@@ -124,6 +124,7 @@ The portable `report` TaskSpec handles local written deliverables. For a Git wor
 - **First-class adapters & least-privilege defaults**: Built-in `claude`, `agy`, `codex`, and caller-owned `generic` adapters; per-adapter safe defaults (`claude` runs with interactive/shell tools disallowed, `agy` and `codex` run sandboxed), `--prompt-prefix` for slash commands, and explicit opt-in for permission bypasses (`generic` uses caller OS permissions).
 - **Independent verification & acceptance contracts**: Strict boundary between claim, observation, review, and settlement; no worker self-signing; hash-sealed immutable contracts with three-state verdicts and post-check drift detection.
 - **DAG orchestration, decision gates & recovery**: Cycle-rejected task DAGs, explicit approval gates for high-impact actions, retry chains with 3-strike circuit breaking, detached crash/stall recovery, passive progress notes, and `--request-id` idempotency.
+- **Adaptive workflow suggestions (`workflow-v1`, source checkout)**: Contract-preserving model intake, five bounded collaboration patterns, validated model-proposed DAGs, role-local context manifests, and budgeted local replanning. Generates task bundles without launching models, changing state, or bypassing independent acceptance. See [Adaptive Workflows](docs/adaptive-workflows.md).
 - **Multi-file & Git worktree delivery**: Per-task isolated directories plus opt-in local Git worktree single-writer claims, safe cleanup, and `outcome-v2` merge-check previews.
 - **Controlled effects with independent readback**: External side effects follow `intent → gate → execute → readback → reconcile`; partial, unknown, or in-flight effects block settlement.
 - **Evidence-based routing & zero-dependency SSH runtime**: Pure Python 3.9+ standard library and SQLite with no daemon; non-interactive SSH placement; declarative capability/quota/node registry and deterministic `plan` selector (no hardcoded vendor rankings); global `--json`.
@@ -134,7 +135,11 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 
 | Command | Purpose |
 | :--- | :--- |
-| `mao --version --json` | Report version and capabilities (`one-v1`, `one-v2`) without opening state DB |
+| `mao --version --json` | Report version and capabilities (`one-v1`, `one-v2`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`) without opening state DB |
+| `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows and context packages without launching workers |
+| `mao workflow register\|observe\|advance\|reconcile\|watch` | Opt-in atomic registration/replanning, database-derived status, and bounded monitoring; no automatic launch |
+| `mao workflow run --execute` | Explicit contract-bound automatic planning, routed workers, independent checks and bounded repairs; see [authorized automatic workflows](docs/autonomous-workflows.md) |
+| `mao workflow benchmark --execute` | Run an explicitly approved comparison matrix with equal configured limits and an independent auditor; see [workflow benchmark](docs/workflow-benchmark.md) |
 | `mao preflight --json` | Check local CLI paths, versions, login hints, and headless modes |
 | `mao dispatch one --demo --state-dir .mao-one-demo --json` | Run the offline report fixture; it still requires independent acceptance |
 | `mao dispatch one --agent <adapter> --text ... --wait --json` | Run one local task with a frozen TaskSpec (`report` by default) |
@@ -144,13 +149,17 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 | `mao gate create` / `mao gate resolve` | Pause a task on a decision gate and unblock it after explicit approval |
 | `mao check --run <run_id> --wait --json` | Refresh worker liveness/stalls and read unacked inbox events |
 
-See [`docs/cli-reference.md`](docs/cli-reference.md) for all 23 top-level commands (including `outcome`, `workspace`, `effect`, `worktree`, `contract`, `registry`, `plan`, `evidence`, `shadow`, `probe`, `request`, and `db`).
+See [`docs/cli-reference.md`](docs/cli-reference.md) for all 24 top-level commands (including `workflow`, `outcome`, `workspace`, `effect`, `worktree`, `contract`, `registry`, `plan`, `evidence`, `shadow`, `probe`, `request`, and `db`).
 
 ## Documentation
 
 - **Workflows & CLI**
   - [Workflows (`docs/workflows.md`)](docs/workflows.md) — `outcome-v2` 6-step settlement, `coding` worktrees, Codex `read-only` exception, effects, and the 9-step advanced `one-v1` DAG/SSH/recovery workflow.
-  - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 23 top-level commands, global options, idempotency, and environment fallbacks.
+  - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 24 top-level commands, global options, idempotency, and environment fallbacks.
+  - [Adaptive Workflows (`docs/adaptive-workflows.md`)](docs/adaptive-workflows.md) — Model-proposed plans, bounded replanning, context packages, and existing-DAG integration.
+  - [Live Workflows (`docs/live-workflows.md`)](docs/live-workflows.md) — Database-derived snapshots, transactional revisions, and bounded foreground monitoring.
+  - [Workflow Validation (`docs/workflow-validation.md`)](docs/workflow-validation.md) — Reproducible checks, fixed defects, and verification limitations.
+  - [Cookbook Review (`docs/cookbook-review.md`)](docs/cookbook-review.md) — Applied orchestration/evaluation patterns and remaining improvement opportunities.
 - **Architecture & Routing**
   - [Architecture (`docs/architecture.md`)](docs/architecture.md) — Protocol lifecycles (including [outcome-v2 settlement](docs/architecture.md#310-outcome-v2-settlement)), SQLite schema v15, provider registry, and adapter safety boundaries.
   - [General Routing (`docs/general-routing.md`)](docs/general-routing.md) — Capability/quota/node model, failure ledger, quota pools, acceptance contracts, and selector design; see example [scarce-senior profile](profiles/scarce-senior.json) and [site config](profiles/site-config.example.json).

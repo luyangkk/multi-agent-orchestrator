@@ -4356,6 +4356,58 @@ class MaoStore:
                 )
             return self._hydrate_task(conn, self._get_task_row(conn, task_id))
 
+    def revise_pending_task(
+        self, task_id: str, *, brief_path: str, task_dir: str, result_file: str,
+        depends_on: list[str],
+    ) -> dict[str, Any]:
+        self._outcome_coordinator()
+        brief = normalize_task_path(brief_path, "brief_path")
+        directory = normalize_task_path(task_dir, "task_dir")
+        result = normalize_task_path(result_file, "result_file")
+        dependency_ids = list(dict.fromkeys(_validate_str_list(depends_on, "depends_on")))
+        with self._connect(write=True) as conn:
+            row = self._unstarted_workflow_task_conn(conn, task_id)
+            if conn.execute("SELECT 1 FROM task_specs WHERE task_id = ? LIMIT 1", (task_id,)).fetchone():
+                raise ConflictError("Prepared TaskSpecs are immutable; use a new node identity instead")
+            for parent in dependency_ids:
+                if self._get_task_row(conn, parent)["run_id"] != row["run_id"]:
+                    raise ValidationError("Workflow dependencies must remain in the same run")
+            conn.execute("DELETE FROM task_dependencies WHERE task_id = ?", (task_id,))
+            for parent in dependency_ids:
+                self._check_cycle_from(conn, task_id, parent)
+                conn.execute("INSERT INTO task_dependencies(task_id, depends_on_task_id) VALUES (?, ?)",
+                             (task_id, parent))
+            conn.execute(
+                "UPDATE tasks SET brief_path = ?, task_dir = ?, result_file = ?, status = 'pending', "
+                "updated_at = ? WHERE task_id = ?", (brief, directory, result, utc_now_iso(), task_id),
+            )
+            self._recompute_readiness_conn(conn, row["run_id"])
+            return self._hydrate_task(conn, self._get_task_row(conn, task_id))
+
+    def _unstarted_workflow_task_conn(self, conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
+        row = self._get_task_row(conn, task_id)
+        if self._get_run_row(conn, row["run_id"])["status"] != "active":
+            raise ConflictError("Cannot change tasks in an inactive workflow run")
+        if row["status"] not in ("pending", "ready", "blocked"):
+            raise ConflictError("Only unstarted workflow tasks can be changed")
+        if conn.execute("SELECT 1 FROM dispatches WHERE task_id = ? LIMIT 1", (task_id,)).fetchone():
+            raise ConflictError("A workflow task with dispatch history cannot be rewritten")
+        if self._open_gate_ids(conn, task_id):
+            raise ConflictError("Resolve task gates before changing its workflow plan")
+        return row
+
+    def retire_pending_task(self, task_id: str, *, reason: str) -> dict[str, Any]:
+        self._outcome_coordinator()
+        notes = _require_non_empty_str(reason, "reason")
+        with self._connect(write=True) as conn:
+            self._unstarted_workflow_task_conn(conn, task_id)
+            conn.execute(
+                "UPDATE tasks SET status = 'failed', verification_status = 'unverified', "
+                "verification_notes = ?, pre_block_status = NULL, updated_at = ? WHERE task_id = ?",
+                (notes, utc_now_iso(), task_id),
+            )
+            return self._hydrate_task(conn, self._get_task_row(conn, task_id))
+
     def get_task(self, task_id: str) -> dict[str, Any]:
         with self._connect(write=False) as conn:
             return self._hydrate_task(conn, self._get_task_row(conn, task_id))
@@ -4840,6 +4892,7 @@ class MaoStore:
             _require_positive_int(version, "version")
         raw, sha = outcome_v2.canonical_task_spec(spec)
         parsed = json.loads(raw)
+        outcome_providers.git_exclusions(parsed)
         for item in parsed["required_outcomes"]:
             outcome_providers.collector_for(item)
         with self._connect(write=True) as conn:
@@ -5342,9 +5395,23 @@ class MaoStore:
                     details={"unmet_dependencies": unmet},
                 )
 
+            managed = json.loads(run_row["metadata_json"]).get("workflow_live_v1")
+            checks = []
+            if isinstance(managed, dict):
+                if "revision_approval" in managed:
+                    raise BlockedError("Workflow revision approval must be applied before dispatch")
+                from mao.orchestration.live import managed_task_checks
+
+                checks = managed_task_checks(managed, task_id)
+                if checks and protocol != "outcome-v2":
+                    raise ConflictError("Requirement-linked tasks require outcome-v2")
             spec, workspace, task_md_sha = self._outcome_binding_conn(
                 conn, task_row, protocol, spec_version, workspace_id, override_prior_worker,
             )
+            if checks:
+                actual = {check["id"]: check for check in json.loads(spec["spec_json"])["checks"]}
+                if any(actual.get(check["id"]) != check for check in checks):
+                    raise ConflictError("Frozen TaskSpec is missing required workflow acceptance checks")
 
             active_worker = conn.execute(
                 "SELECT worker_id, dispatch_id, status FROM workers "
@@ -7514,7 +7581,8 @@ class MaoStore:
             "identity": json.loads(workspace["identity_json"]).get("filesystem"),
             "provider": workspace["provider"], "provider_version": workspace["provider_version"],
             "access": spec["workspace"]["access"], "baseline": self._collector_baseline_conn(conn, dispatch_id),
-            "excluded": relative_paths(root, paths), "reported_paths": set(json.loads(receipt[0])) if receipt else set(),
+            "excluded": relative_paths(root, paths), "git_excluded": outcome_providers.git_exclusions(spec),
+            "reported_paths": set(json.loads(receipt[0])) if receipt else set(),
         }
 
     def observe_outcome(
@@ -7830,6 +7898,25 @@ class MaoStore:
         worker = self._outcome_worker_row(conn, dispatch_id)
         if actor == dispatch_id or (worker is not None and actor == worker["worker_id"]):
             raise ValidationError("The author dispatch or worker cannot supply independent evidence")
+
+    def verify_settled_outcome(self, dispatch_id: str) -> dict[str, Any]:
+        """Read back a sealed outcome's local collectors without changing its settlement."""
+        self._outcome_coordinator()
+        with self._connect() as conn:
+            dispatch = self._get_dispatch_row(conn, dispatch_id)
+            declared = self._outcome_row(conn, dispatch_id)
+            settlement = conn.execute(
+                "SELECT decision, result_json FROM outcome_settlements WHERE dispatch_id = ?", (dispatch_id,),
+            ).fetchone()
+            if declared["state"] != "sealed" or settlement is None or settlement["decision"] != "accepted":
+                raise ConflictError("Fresh verification requires a sealed accepted settlement")
+            if json.loads(settlement["result_json"])["seal"] != declared["seal"]:
+                raise ConflictError("Settlement seal differs from the stored outcome")
+            workspace = self._workspace_row(conn, dispatch["workspace_id"])
+            self._assert_workspace_identity(workspace)
+            self._assert_collector_drift_conn(conn, dispatch, workspace, declared,
+                                             self._outcome_spec_conn(conn, dispatch))
+            return {"dispatch_id": dispatch_id, "seal": declared["seal"], "local_collectors_unchanged": True}
 
     def review_outcome(
         self, dispatch_id: str, check_id: str, subject_digest: str,

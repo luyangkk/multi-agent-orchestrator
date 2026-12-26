@@ -5,7 +5,7 @@ This guide covers the two multi-step workflows beyond the single-task quickstart
 1. **[outcome-v2 Workflows](#outcome-v2-workflows)** — Structured settlement with frozen `TaskSpec` contracts, independent observation and review, `coding` Git worktrees, the Codex `read-only` exception, and controlled external effects.
 2. **[Advanced one-v1 Coordinator Workflow](#advanced-one-v1-coordinator-workflow)** — Multi-task runs with DAG dependencies, decision gates, SSH placement, polling, receipts, verification, and retry / circuit-breaker recovery.
 
-For all 23 top-level commands and global options, see the [CLI Command Reference](cli-reference.md). For internal state machines and schemas, see [Architecture](architecture.md).
+For all 24 top-level commands and global options, see the [CLI Command Reference](cli-reference.md). For internal state machines and schemas, see [Architecture](architecture.md). For contract compilation, model-proposed plans, and scoped context bundles, see [Adaptive Workflows](adaptive-workflows.md).
 
 ---
 
@@ -13,7 +13,7 @@ For all 23 top-level commands and global options, see the [CLI Command Reference
 
 ### Single-Task Entry Point and 6-Step Acceptance
 
-Check for `one-v2` in `mao --version --json` before launching. This checkout uses `outcome-v2` for all `dispatch one` calls; the explicit flag below also works with 0.2.1.
+Check for `one-v2` in `mao --version --json` before launching. This checkout uses `outcome-v2` for all `dispatch one` calls. The explicit flag below also selects it on v0.3.1.
 
 ```bash
 mao dispatch one --protocol outcome-v2 --agent codex --profile report \

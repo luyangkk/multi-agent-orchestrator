@@ -16,7 +16,7 @@ mao --version --json
 /path/to/multi-agent-orchestrator/bin/mao --version --json
 ```
 
-Continue only when `capabilities` contains `one-v2`. If `mao` is missing, use a matching source checkout or ask for explicit approval to install; never install or upgrade silently. Use this checkout for the unified demo: the published 0.2.1 CLI requires explicit `--protocol outcome-v2` for real dispatches and has an older demo.
+Continue only when `capabilities` contains `one-v2`. If `mao` is missing, use a matching source checkout or ask for explicit approval to install. Use this checkout for the sealed demo. The published v0.3.1 demo uses the earlier receipt flow.
 
 ### Demo and real dispatch
 
@@ -32,7 +32,7 @@ The demo uses a fixed local Python worker, makes no model call, and must not mod
 For a real task, confirm the user's authorization for the agent/model, task scope, result location, writable paths, and tool/network boundaries, then run:
 
 ```bash
-mao dispatch one --agent claude --text-file <approved-task-text-file> --wait --json
+mao dispatch one --protocol outcome-v2 --agent claude --text-file <approved-task-text-file> --wait --json
 # A short task can use --text "<task>" instead of --text-file.
 # Use --agent agy or --agent codex with the appropriate adapter options.
 ```

@@ -8,7 +8,7 @@ Complete command reference for `mao` (Multi-Agent Orchestrator). For a quick sta
   - `--json` — Emit machine-readable JSON output.
   - `--state-dir <path>` — Override state directory (default `$MAO_STATE_DIR` or `./.mao`, gitignored).
   - `--debug` — Re-raise unexpected errors with a full traceback.
-- **Version**: `mao --version --json` (top-level only) reports the CLI version and `capabilities` such as `one-v1` and `one-v2` without opening the state database. Note `mao task spec set|show --version` is a different, integer-valued option.
+- **Version**: `mao --version --json` (top-level only) reports the CLI version and `capabilities` such as `one-v1`, `one-v2`, and `workflow-v1` without opening the state database. Note `mao task spec set|show --version` is a different, integer-valued option.
 - **Idempotency**: Key mutating commands accept `--request-id <id>`. Replaying the same ID with identical parameters returns the existing dispatch/result without launching a duplicate worker; reusing the same ID with different parameters is rejected.
 - **Multiline file inputs**: Commands accept `--body-file`, `--summary-file`, `--note-file`, `--question-file` (and `--text-file` on `dispatch one`) instead of inline text flags.
 - **Worker environment fallbacks**: Worker-side calls fall back to `$MAO_RUN_ID`, `$MAO_TASK_ID`, and `$MAO_DISPATCH_ID` when IDs are omitted.
@@ -25,6 +25,7 @@ Complete command reference for `mao` (Multi-Agent Orchestrator). For a quick sta
 | **`plan`** | `mao plan --requirement <file> --snapshot <file> --strategy-version <v>` | Pure deterministic routing-plan selector over a frozen snapshot: hard-filter SKIP reasons (including `evidence_stale`), Beta evidence gates, lead-reviewer reservation, `frozen` when nothing qualifies. No I/O, no dispatch. |
 | **`evidence`** | `mao evidence record\|verdict\|list\|stats\|export` | Posterior 60-day evidence attribution, Beta lower-bound aggregation, and Batch 3 selector-ready export (operational failures isolated from quality). |
 | **`shadow`** | `mao shadow record\|outcome\|show\|list\|report` | Observational shadow comparison of planned vs actual routing choices, hit rates, and outcomes. |
+| **`workflow`** | `mao workflow example\|templates\|intake\|request\|plan\|validate\|snapshot\|context\|feedback\|revise\|tick\|bundle`; `register\|observe\|advance\|reconcile\|watch` | Offline planning, contexts, and structured feedback; opt-in transactional registration/reconciliation and read-only live-state advice. No model calls, worker launch, approvals, or settlement. See [Adaptive Workflows](adaptive-workflows.md) and [Live Workflows](live-workflows.md). |
 | **`probe`** | `mao probe suite\|plan\|record\|status\|list\|reset-baseline\|events` | Versioned drift probe suite verification, quota-safe cheap-pool planning, deduplicated result recording, and drift stale-freeze lifecycle. |
 | **`worktree`** | `mao worktree create\|list\|show\|claim\|release\|mark-stale\|retain\|remove\|reconcile` | Opt-in local Git worktree write isolation with single-writer DB claims, path/symlink hardening, safe cleanup (branch retained), and partial-operation reconciliation. |
 | **`run`** | `mao run create\|list\|show\|stop\|complete\|resume` | Manage orchestration runs (`--name`, `--objective`, `--request-id`; `show` reports DAG convergence; `stop --stop-workers`, `complete [--force]`, `resume`). |
@@ -48,3 +49,5 @@ Complete command reference for `mao` (Multi-Agent Orchestrator). For a quick sta
 - [Workflows](workflows.md) — End-to-end `outcome-v2` and advanced `one-v1` coordinator examples.
 - [Architecture](architecture.md) — Error/exit codes, SQLite schema v15, and adapter flags.
 - [General Routing](general-routing.md) — Registry, failure ledger, quota pools, and selector details.
+- [Authorized Automatic Workflows](autonomous-workflows.md) — `workflow run --contract <file> --policy <file> --output-dir <dir> --execute`, bounded coordination and recovery.
+- [Workflow Benchmark](workflow-benchmark.md) — `workflow benchmark --suite <file> --output-dir <dir> --execute`, independently audited comparisons with equal configured limits.
