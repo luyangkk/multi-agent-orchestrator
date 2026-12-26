@@ -977,8 +977,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Create a single-task run and launch a local worker.",
     )
     one_mode = p_disp_one.add_mutually_exclusive_group(required=True)
-    one_mode.add_argument("--demo", action="store_true", help="Run the offline demo and wait for its receipt.")
-    one_mode.add_argument("--agent", choices=ADAPTER_NAMES, help="Local agent adapter.")
+    one_mode.add_argument("--demo", action="store_true", help="Run the offline report demo and wait for the worker to exit.")
+    one_mode.add_argument("--agent", choices=[name for name in ADAPTER_NAMES if name != "generic"],
+                          help="Local MAO-owned agent adapter.")
     one_text = p_disp_one.add_mutually_exclusive_group()
     one_text.add_argument("--text", help="Task text.")
     one_text.add_argument("--text-file", help="Read task text from a UTF-8 file.")
@@ -986,17 +987,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_one.add_argument("--model", help="Adapter model override.")
     p_disp_one.add_argument("--effort", help="Adapter reasoning effort override.")
     p_disp_one.add_argument("--binary", help="Executable name or path for an owned adapter.")
-    p_disp_one.add_argument("--protocol", choices=outcome.PROTOCOLS, default="one-v1")
-    p_disp_one.add_argument("--profile",
-                           help="TaskSpec profile for outcome-v2 (defaults to report).")
-    p_disp_one.add_argument(
-        "--cmd", action="extend", nargs="+", metavar="TOK",
-        help="Caller-supplied local command and arguments for generic, with the caller's OS permissions. "
-             "Use --cmd=TOKEN for a token starting with '-'.",
-    )
+    p_disp_one.add_argument("--protocol", choices=("outcome-v2",), default="outcome-v2", help=argparse.SUPPRESS)
+    p_disp_one.add_argument("--profile", help="TaskSpec profile (defaults to report).")
     p_disp_one.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, metavar="SEC")
     p_disp_one.add_argument("--stall-timeout", type=int, metavar="SEC")
-    p_disp_one.add_argument("--wait", action="store_true", help="Wait for the worker to settle.")
+    p_disp_one.add_argument("--wait", action="store_true", help="Wait for the worker, not coordinator acceptance.")
 
     p_disp_finish = disp_sub.add_parser(
         "finish", parents=[common], allow_abbrev=False,
@@ -3461,9 +3456,9 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
 def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
     if args.demo:
         if any(value is not None for value in (
-            args.text, args.text_file, args.slug, args.model, args.effort, args.cmd, args.stall_timeout, args.binary,
+            args.text, args.text_file, args.slug, args.model, args.effort, args.stall_timeout, args.binary,
         )):
-            raise ValidationError("Task text, slug, model, effort, command, binary, and stall timeout require --agent")
+            raise ValidationError("Task text, slug, model, effort, binary, and stall timeout require --agent")
         text = "Run the offline MAO demo and write the fixed result and completion receipt."
     else:
         text = _read_text_or_file(
@@ -3483,7 +3478,7 @@ def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
     result = dispatch_one(
         state_dir, agent=args.agent or "generic", text=text, demo=args.demo,
         slug=args.slug if args.slug is not None else ("demo" if args.demo else args.agent),
-        model=args.model, effort=args.effort, command=args.cmd, binary=args.binary,
+        model=args.model, effort=args.effort, command=None, binary=args.binary,
         timeout=args.timeout, stall_timeout=stall_timeout,
         request_id=args.request_id, wait=args.wait or args.demo,
         protocol=args.protocol, profile=args.profile,

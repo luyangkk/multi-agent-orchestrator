@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.2.1`. Verify that `capabilities` includes `one-v1` (and `one-v2` for `outcome-v2`); `--version --json` works before any state database exists.
+To pin this release, use `mao-orchestrator==0.2.1`. Verify that `capabilities` includes `one-v2`; `--version --json` works before any state database exists.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -53,52 +53,55 @@ npx skills add luyangkk/multi-agent-orchestrator@v0.2.1 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
-`npx` installs **only** the skill, not the `mao` CLI. Agents must never silently install or auto-upgrade `mao`: if the CLI is missing, ask for explicit approval first (for example `uv tool install mao-orchestrator==0.2.1`); if an existing entry point lacks `one-v1`, stop and use a matching source checkout or a separately approved upgrade. Without Node.js, sync from source via `git pull` and copy `skills/mao` into your agent's skills directory.
+`npx` installs **only** the skill, not the `mao` CLI. Agents must never silently install or auto-upgrade `mao`: if the CLI is missing, ask for explicit approval first (for example `uv tool install mao-orchestrator==0.2.1`); if an existing entry point lacks `one-v2`, stop and use a matching source checkout or a separately approved upgrade. Without Node.js, sync from source via `git pull` and copy `skills/mao` into your agent's skills directory.
 
 ## Quickstart (5 Minutes)
 
 ### 1. Run the offline demo (no API key or model call)
 
-Run a real local Python `generic` worker in an isolated directory (substitute `./bin/mao` when running from source):
+Use a matching source checkout for the unified demo (the published 0.2.1 demo uses the earlier receipt flow):
 
 ```bash
-mao dispatch one --demo --state-dir .mao-one-demo --json
+./bin/mao dispatch one --demo --state-dir .mao-one-demo --json
 ```
 
-The demo writes a real `result.md` and succeeded receipt into an isolated task directory without editing project source files or touching `./.mao`. Read `state_dir`, `task_dir`, `result_file`, `dispatch_id`, `status`, and `next_command` from the JSON output. For copyable agent trial rules, see [`docs/agents-snippet.md`](docs/agents-snippet.md).
+The fixed local Python worker writes `result.md`, a completion receipt, and a separate outcome declaration. It makes no model call and leaves the dispatch `unverified`. Save `state_dir`, `dispatch_id`, and `result_file` from the output.
 
-### 2. Launch your first real dispatch (`one-v1`)
+### 2. Independently verify and accept
 
-After your chosen agent CLI is installed and logged in—and you have explicitly approved model usage, task scope, writable paths, and tool permissions—dispatch a self-contained task:
+Use the same CLI entry point, state directory, and dispatch ID for every step (replace `mao` below with `./bin/mao` for a source run). Follow `next_command` to ingest the declaration, then observe the deliverable:
 
 ```bash
-mao dispatch one --agent claude --wait --json \
-  --text "In result.md, sort 9, 2, 5 ascending and compute their sum. Write only the required task outputs and use no external sources."
+mao --state-dir "$STATE_DIR" outcome ingest "$DISPATCH_ID" --json
+mao --state-dir "$STATE_DIR" outcome observe "$DISPATCH_ID" --json
+mao --state-dir "$STATE_DIR" outcome show "$DISPATCH_ID" --json
 ```
 
-- **Adapters & permissions**: Use `--text-file <path>` for longer briefs, or switch `--agent` to `agy`, `codex`, or `generic`. `claude`, `agy`, and `codex` use their built-in permission/sandbox defaults; `--agent generic` with `--cmd` runs with the caller's OS permissions and controls its own permission mode and tool access.
-- **Preflight & idempotency**: Preflight runs before state creation so a missing binary never leaves a half-created dispatch. Reuse `--request-id <id>` to replay an uncertain launch without spawning a second worker (reusing an ID with different parameters is rejected).
-- **Timeouts & inspection**: Without `--wait` or after a timeout, follow `next_command` and inspect `mao worker status` / `mao worker read`; `timed_out`, `unverified`, or a missing receipt never mean success.
-
-### 3. Independently verify and accept (`finish`)
-
-In an independent coordinator session—never from a process carrying worker markers (`MAO_DISPATCH_ID`, `MAO_LAUNCH_TOKEN`, or `MAO_TASK_ID`)—inspect the receipt and `result_file`, independently check the answer, and sign off:
+Check the observed artifact against the task before recording an independent verdict. For the demo, check that `result.md` reads `# MAO demo result` followed by `The local worker completed the offline demo.`, and that the observation lists only that deliverable. Use the `subject_digest` from `outcome show`, then read the `candidate_seal` after review:
 
 ```bash
-mao receipt show <dispatch_id> --json
-mao dispatch finish <dispatch_id> \
-  --notes "Read <result_file>; independently verified ascending order 2, 5, 9 and sum 16" --json
+mao --state-dir "$STATE_DIR" outcome review "$DISPATCH_ID" --check review \
+  --subject-digest "$SUBJECT_DIGEST" --reviewer "$REVIEWER_ID" --verdict pass \
+  --notes "Read result.md and compared it against the expected demo report" --json
+mao --state-dir "$STATE_DIR" outcome show "$DISPATCH_ID" --json
+mao --state-dir "$STATE_DIR" dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" \
+  --notes "Accepted after independent review" --json
 ```
 
-`--notes` is required (default status `verified`; `--status internal-only` is available when honest). `finish` rejects worker self-signing, failed or missing receipts, missing/empty results, and unconfirmed worker exit, and is idempotent once accepted.
+The worker cannot sign off on its own dispatch. A receipt, exit 0, or `--wait` alone never accepts a result.
 
-**Need structured checks, Git worktrees, or controlled effects (`outcome-v2`)?** Check `one-v2` in `mao --version --json` and start with:
+### 3. Launch a real local task
+
+After approving scope and permissions and preparing the agent CLI, use the same `report` workflow:
 
 ```bash
-mao dispatch one --protocol outcome-v2 --agent codex --profile report --text-file task.txt --request-id report-01 --wait --json
+mao dispatch one --agent claude --request-id local-report-01 --wait --json \
+  --text "In result.md, sort 9, 2, 5 ascending and compute their sum. Use no external sources."
 ```
 
-See [Workflows (`docs/workflows.md`)](docs/workflows.md#outcome-v2-workflows) for the 6-step `ingest → observe → review → finish --seal` flow, `coding` worktrees, Codex `read-only` exception, and effect readback.
+`dispatch one` uses `outcome-v2` on this checkout. Add `--protocol outcome-v2` if using a runner whose default is older. Use `--text-file` for a longer brief or an owned `agy` or `codex` adapter. Arbitrary `generic --cmd` does not qualify as a writable v2 adapter. Reuse the same request ID after an uncertain launch; without `--wait` or after a timeout, follow `next_command` rather than assuming success.
+
+See [Workflows](docs/workflows.md) for Git delivery, effects, and running on a remote execution host.
 
 ## Core Concepts
 
@@ -114,12 +117,7 @@ See [Workflows (`docs/workflows.md`)](docs/workflows.md#outcome-v2-workflows) fo
 | **Receipt** | Worker-side completion claim (`outcome`, `summary`, `files_changed`); missing receipt = `unverified`. |
 | **Settlement (`finish`)** | Coordinator-only acceptance that verifies evidence, releases workers, and unlocks downstream tasks. |
 
-### Choosing a Protocol: one-v1 vs outcome-v2
-
-| Protocol | Best for | Verification model | Entry point |
-| :--- | :--- | :--- | :--- |
-| **`one-v1`** | Single-file research or quick local/SSH tasks | Worker receipt → independent check → `dispatch finish` | `mao dispatch one --agent ...` |
-| **`outcome-v2`** | Coding, multi-file work, Git worktrees, or external effects | Frozen `TaskSpec` → `ingest` → `observe` → `review` → `finish --seal` | `mao dispatch one --protocol outcome-v2 ...` |
+The portable `report` TaskSpec handles local written deliverables. For a Git worktree, structured output, or controlled effects, use the relevant [TaskSpec profile and workspace](docs/workflows.md). The lower-level receipt-only dispatch workflow has not yet been removed.
 
 ## Key Capabilities
 
@@ -138,9 +136,9 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 | :--- | :--- |
 | `mao --version --json` | Report version and capabilities (`one-v1`, `one-v2`) without opening state DB |
 | `mao preflight --json` | Check local CLI paths, versions, login hints, and headless modes |
-| `mao dispatch one --demo --state-dir .mao-one-demo --json` | Run the zero-API offline demo with a local `generic` worker |
-| `mao dispatch one --agent <adapter> --text ... --wait --json` | Run one local task (`one-v1` default; add `--protocol outcome-v2` for v2) |
-| `mao dispatch finish <dispatch_id> --notes "..." --json` | Coordinator-only acceptance (add `--seal <sha>` for `outcome-v2`) |
+| `mao dispatch one --demo --state-dir .mao-one-demo --json` | Run the offline report fixture; it still requires independent acceptance |
+| `mao dispatch one --agent <adapter> --text ... --wait --json` | Run one local task with a frozen TaskSpec (`report` by default) |
+| `mao dispatch finish <dispatch_id> --seal <sha> --notes "..." --json` | Coordinator-only sealed acceptance |
 | `mao run create` / `mao task create` / `mao task ready` | Create a multi-task DAG run and list dependency-ready tasks |
 | `mao worker start\|status\|read\|stop\|abandon\|release` | Launch, inspect, tail logs, stop/fence, or release workers (SSH for supported adapters; built-in `codex` is local-only) |
 | `mao gate create` / `mao gate resolve` | Pause a task on a decision gate and unblock it after explicit approval |

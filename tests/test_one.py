@@ -91,7 +91,9 @@ class DispatchOneTests(unittest.TestCase):
         self.assertEqual(Path(dispatch["state_dir"]), state_dir)
         self.assertEqual(list(user_state.iterdir()), [])
         self.assertEqual(dispatch["agent"], "generic")
-        self.assertEqual(dispatch["status"], "completed")
+        self.assertEqual(dispatch["protocol"], "outcome-v2")
+        self.assertEqual(dispatch["profile"], "report")
+        self.assertEqual(dispatch["status"], "unverified")
         task_dir = Path(dispatch["task_dir"])
         self.assertEqual(task_dir.parent, state_dir / "one")
         result_file = Path(dispatch["result_file"])
@@ -99,47 +101,44 @@ class DispatchOneTests(unittest.TestCase):
         self.assertIn("offline demo", result_file.read_text(encoding="utf-8"))
         dispatch_id = dispatch["dispatch_id"]
         receipt_file = Path(dispatch["receipt_file"])
-        self.assertEqual(receipt_file, task_dir / f"{dispatch_id}.receipt.json")
+        self.assertEqual(receipt_file.parent, state_dir / "protocols" / dispatch_id)
+        outcome_file = Path(dispatch["outcome_file"])
+        self.assertEqual(outcome_file.parent, task_dir)
+        self.assertNotEqual(outcome_file, result_file)
         brief = (task_dir / "TASK.md").read_text(encoding="utf-8")
-        self.assertIn(str(result_file), brief)
-        self.assertIn(str(receipt_file), brief)
+        for path in (result_file, receipt_file, outcome_file):
+            self.assertIn(str(path), brief)
         self.assertEqual(json.loads(receipt_file.read_text(encoding="utf-8"))["dispatch_id"], dispatch_id)
         store = MaoStore(state_dir)
         receipt = store.get_receipt(dispatch_id)
         self.assertEqual(receipt["outcome"], "succeeded")
         self.assertEqual(receipt["verification_status"], "unverified")
         self.assertEqual(store.get_worker(dispatch_id)["status"], "exited")
+        self._error(self._finish(dispatch, "--seal", "0" * 64), "blocked")
+        self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
 
-        next_argv = shlex.split(dispatch["next_command"])
-        notes_index = next_argv.index("--notes") + 1
-        self.assertEqual(next_argv[notes_index], "<describe your independent verification>")
-        self.assertNotIn("MAO_FINISH_NOTES", dispatch["next_command"])
-        error = self._error(self._run(entry=next_argv), "validation_error")
-        self.assertIn("Replace the --notes placeholder", error["message"])
-        self.assertEqual(store.get_receipt(dispatch_id)["verification_status"], "unverified")
-        next_argv[notes_index] = "Checked result and receipt"
-        process = self._run(entry=next_argv)
-        finished = self._json(process)
-        self.assertEqual(finished, {
-            "dispatch_id": dispatch_id, "task_id": dispatch["task_id"], "run_id": dispatch["run_id"],
-            "verification_status": "verified", "worker_released": True,
-            "run_completed": True, "result_file": str(result_file),
-        })
-        receipt = store.get_receipt(dispatch_id)
-        task = store.get_task(dispatch["task_id"])
-        worker = store.get_worker(dispatch_id)
-        run = store.get_run(dispatch["run_id"])
-        self.assertEqual(receipt["verification_notes"], "Checked result and receipt")
-        self.assertEqual(task["verification_status"], "verified")
-        self.assertEqual(worker["status"], "released")
-        self.assertEqual(run["status"], "completed")
+        self.assertIn("outcome ingest", dispatch["next_command"])
+        self.assertEqual(self._json(self._run(entry=shlex.split(dispatch["next_command"])))["state"], "pending")
+        seal = self._review_demo(dispatch, ingest=False)
+        finished = self._json(self._finish(dispatch, "--seal", seal))
+        self.assertTrue(finished["run_completed"])
+        self.assertEqual(finished["workspace_claim"]["state"], "released")
+        self.assertEqual(store.get_outcome(dispatch_id)["state"], "sealed")
+        self.assertEqual(store.get_task(dispatch["task_id"])["verification_status"], "verified")
+        self.assertEqual(store.get_run(dispatch["run_id"])["status"], "completed")
+        self.assertEqual(self._json(self._finish(dispatch, "--seal", seal)), finished)
 
-        result_file.unlink()
-        self.assertEqual(self._json(self._finish(dispatch, "--status", "internal-only")), finished)
-        self.assertEqual(store.get_receipt(dispatch_id), receipt)
-        self.assertEqual(store.get_task(dispatch["task_id"]), task)
-        self.assertEqual(store.get_worker(dispatch_id), worker)
-        self.assertEqual(store.get_run(dispatch["run_id"]), run)
+    def _review_demo(self, dispatch, *, ingest=True):
+        prefix = ("--state-dir", dispatch["state_dir"], "outcome")
+        key = dispatch["dispatch_id"]
+        if ingest:
+            self._json(self._run(*prefix, "ingest", key, "--json"))
+        self._json(self._run(*prefix, "observe", key, "--json"))
+        shown = self._json(self._run(*prefix, "show", key, "--json"))
+        self._json(self._run(*prefix, "review", key, "--check", "review", "--reviewer", "fixture-peer",
+                             "--subject-digest", shown["subject_digest"], "--verdict", "pass",
+                             "--notes", "Compared demo report against the expected output", "--json"))
+        return self._json(self._run(*prefix, "show", key, "--json"))["candidate_seal"]
 
     @unittest.skipUnless(shutil.which("git"), "git is required to check ignore rules")
     def test_default_demo_artifacts_are_ignored_by_git(self) -> None:
@@ -150,7 +149,7 @@ class DispatchOneTests(unittest.TestCase):
         self.assertEqual(demo.returncode, 0, demo.stderr)
         state_dir = self.cwd / ".mao-one-demo"
         self.assertIn(f"State directory: {state_dir}", demo.stdout)
-        receipt_files = list(state_dir.glob("one/*/*.receipt.json"))
+        receipt_files = list(state_dir.glob("protocols/*/*.receipt.json"))
         self.assertEqual(len(receipt_files), 1)
         self.assertIn(f"Receipt: {receipt_files[0]}", demo.stdout)
 
@@ -184,75 +183,62 @@ class DispatchOneTests(unittest.TestCase):
             self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
         self.assertEqual(store.get_receipt(failed["dispatch_id"])["verification_status"], "unverified")
 
-    def test_finish_refuses_missing_empty_and_symlink_results(self) -> None:
-        dispatch = self._demo()
-        result = Path(dispatch["result_file"])
-        result.unlink()
-        self._error(self._finish(dispatch), "validation_error")
-        result.touch()
-        self._error(self._finish(dispatch), "validation_error")
-        result.unlink()
-        external = self.cwd / "external.md"
-        external.write_text("Unrelated artifact\n", encoding="utf-8")
-        result.symlink_to(external)
-        self._error(self._finish(dispatch), "validation_error")
-        store = MaoStore(dispatch["state_dir"])
-        self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_status"], "unverified")
-        self.assertEqual(store.get_worker(dispatch["dispatch_id"])["status"], "exited")
-
-    def test_finish_refuses_symlinked_result_directories(self) -> None:
-        for component in ("task_dir", "one"):
-            with self.subTest(component=component):
-                state_dir = self.cwd / component
-                dispatch = self._demo("--state-dir", str(state_dir))
-                task_dir = Path(dispatch["task_dir"])
-                directory = task_dir if component == "task_dir" else task_dir.parent
-                original = self.cwd / f"original-{component}"
-                directory.rename(original)
-                directory.symlink_to(original, target_is_directory=True)
-
-                self._error(self._finish(dispatch), "validation_error")
-                store = MaoStore(state_dir)
-                self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_status"], "unverified")
-                self.assertEqual(store.get_task(dispatch["task_id"])["verification_status"], "unverified")
-                self.assertEqual(store.get_worker(dispatch["dispatch_id"])["status"], "exited")
+    def test_finish_refuses_changed_result_and_symlink_substitution(self) -> None:
+        for replacement in ("missing", "empty", "symlink", "directory"):
+            with self.subTest(replacement=replacement):
+                dispatch = self._demo()
+                seal = self._review_demo(dispatch)
+                result = Path(dispatch["result_file"])
+                result.unlink()
+                if replacement == "empty":
+                    result.touch()
+                elif replacement == "directory":
+                    result.mkdir()
+                elif replacement == "symlink":
+                    external = self.cwd / "external.md"
+                    external.write_text("Unrelated artifact\n", encoding="utf-8")
+                    result.symlink_to(external)
+                process = self._finish(dispatch, "--seal", seal)
+                self.assertNotEqual(process.returncode, 0, process.stdout)
+                store = MaoStore(dispatch["state_dir"])
                 self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
+                self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_status"], "unverified")
+
+    def test_finish_refuses_symlinked_workspace(self) -> None:
+        dispatch = self._demo()
+        seal = self._review_demo(dispatch)
+        task_dir = Path(dispatch["task_dir"])
+        original = self.cwd / "original-task"
+        task_dir.rename(original)
+        task_dir.symlink_to(original, target_is_directory=True)
+        process = self._finish(dispatch, "--seal", seal)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertEqual(MaoStore(dispatch["state_dir"]).get_run(dispatch["run_id"])["status"], "active")
 
     def test_finish_replay_retries_run_completion_after_result_cleanup(self) -> None:
         dispatch = self._demo()
+        seal = self._review_demo(dispatch)
         with patch.dict(os.environ, self.env, clear=True):
             with patch.object(MaoStore, "complete_run", side_effect=ConflictError("Run has a blocker")):
                 first = finish_dispatch(
-                    Path(dispatch["state_dir"]), dispatch["dispatch_id"], status="verified", notes="First review",
+                    Path(dispatch["state_dir"]), dispatch["dispatch_id"], status="verified", notes="First review", seal=seal,
                 )
-        self.assertEqual(first["verification_status"], "verified")
-        self.assertTrue(first["worker_released"])
+        self.assertEqual(first["workspace_claim"]["state"], "released")
         self.assertFalse(first["run_completed"])
 
         Path(dispatch["result_file"]).unlink()
-        replay = self._json(self._finish(dispatch, "--status", "internal-only"))
-        self.assertEqual(replay, {**first, "run_completed": True})
-        store = MaoStore(dispatch["state_dir"])
-        self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_notes"], "First review")
-
-    def test_finish_still_requires_result_after_separate_verification_and_release(self) -> None:
-        dispatch = self._demo()
-        store = MaoStore(dispatch["state_dir"])
-        dispatch_id = dispatch["dispatch_id"]
-        store.verify_receipt(dispatch_id, notes="Verified using the receipt command")
-        store.release_worker(dispatch_id, mark_exit_confirmed=True)
-        Path(dispatch["result_file"]).unlink()
-
-        self._error(self._finish(dispatch), "validation_error")
-        self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
+        replay = self._json(self._finish(dispatch, "--seal", seal, notes="First review"))
+        self.assertTrue(replay["run_completed"])
+        self.assertEqual(replay["dispatch_id"], first["dispatch_id"])
 
     def test_finish_serializes_two_callers_and_concurrent_worker_status(self) -> None:
         dispatch = self._demo()
+        seal = self._review_demo(dispatch)
         barrier = Barrier(3, timeout=10)
 
-        def finish(status: str) -> dict:
+        def finish() -> dict:
             barrier.wait()
-            return self._json(self._finish(dispatch, "--status", status, notes=f"Evidence for {status}"))
+            return self._json(self._finish(dispatch, "--seal", seal))
 
         def worker_status() -> dict:
             barrier.wait()
@@ -261,19 +247,13 @@ class DispatchOneTests(unittest.TestCase):
             ))
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            first = pool.submit(finish, "verified")
-            second = pool.submit(finish, "internal-only")
+            first = pool.submit(finish)
+            second = pool.submit(finish)
             worker = pool.submit(worker_status)
             result = first.result()
             self.assertEqual(second.result(), result)
             self.assertIn(worker.result()["worker"]["status"], ("exited", "released"))
-
-        store = MaoStore(dispatch["state_dir"])
-        receipt = store.get_receipt(dispatch["dispatch_id"])
-        self.assertIn(result["verification_status"], ("verified", "internal-only"))
-        self.assertEqual(receipt["verification_status"], result["verification_status"])
-        self.assertEqual(receipt["verification_notes"], f"Evidence for {result['verification_status']}")
-        self.assertTrue(result["worker_released"])
+        self.assertEqual(result["workspace_claim"]["state"], "released")
         self.assertTrue(result["run_completed"])
 
     def test_finish_internal_only_for_manual_dispatch_keeps_multi_task_run_open(self) -> None:
@@ -322,28 +302,30 @@ class DispatchOneTests(unittest.TestCase):
         self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_status"], "unverified")
         self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
 
+    def _sleeping_adapter(self) -> Path:
+        binary = self.cwd / "fixture-codex"
+        binary.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(25)\n", encoding="utf-8")
+        binary.chmod(0o700)
+        return binary
+
     def test_live_worker_with_success_receipt_cannot_be_finished(self) -> None:
         task_text = self.cwd / "brief input.txt"
         task_text.write_text("Check that a live worker can't be signed off.\n", encoding="utf-8")
-        script = self.cwd / "live worker.py"
-        script.write_text("import time\ntime.sleep(25)\n", encoding="utf-8")
         dispatch = self._json(self._run(
-            "dispatch", "one", "--agent", "generic", "--text-file", str(task_text),
-            "--cmd", sys.executable, str(script),
-            "--timeout", "30", "--json",
+            "dispatch", "one", "--agent", "codex", "--binary", str(self._sleeping_adapter()),
+            "--text-file", str(task_text), "--timeout", "30", "--json",
         ))
         self.addCleanup(self._run, "--state-dir", dispatch["state_dir"], "worker", "stop", dispatch["dispatch_id"])
         self.assertEqual(dispatch["status"], "running")
         self.assertIn("worker status", dispatch["next_command"])
-        expected_receipt = Path(dispatch["task_dir"]) / f"{dispatch['dispatch_id']}.receipt.json"
-        self.assertEqual(Path(dispatch["receipt_file"]), expected_receipt)
-        self.assertFalse(expected_receipt.exists())
+        self.assertFalse(Path(dispatch["receipt_file"]).exists())
         self.assertIn(task_text.read_text().strip(), (Path(dispatch["task_dir"]) / "TASK.md").read_text())
-        Path(dispatch["result_file"]).write_text("Candidate result\n", encoding="utf-8")
         store = MaoStore(dispatch["state_dir"])
-        store.record_receipt(dispatch["dispatch_id"], "succeeded", "Receipt recorded before exit")
-        error = self._error(self._finish(dispatch), "conflict")
-        self.assertEqual(error["details"]["liveness"], "live")
+        spec = store.get_worker_launch_spec(f"wrk-{dispatch['dispatch_id']}")
+        store.record_receipt(dispatch["dispatch_id"], "succeeded", "Receipt recorded before exit",
+                             launch_token=spec["launch_token"])
+        error = self._error(self._finish(dispatch, "--seal", "0" * 64), "conflict")
+        self.assertIn("normal zero exit", error["message"])
         self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_status"], "unverified")
 
     def test_request_id_racing_replays_reuse_one_worker_and_reject_mismatch(self) -> None:
@@ -368,7 +350,7 @@ class DispatchOneTests(unittest.TestCase):
                 command=None, timeout=20, stall_timeout=DEFAULT_STALL_TIMEOUT_SEC, request_id="busy", wait=True,
             )
         self.assertEqual(open_store.call_count, 2)
-        self.assertEqual(dispatch["status"], "completed")
+        self.assertEqual(dispatch["status"], "unverified")
         self.assertEqual(len(store.list_dispatches()), 1)
         self.assertEqual(len(store.list_workers()), 1)
 
@@ -377,21 +359,17 @@ class DispatchOneTests(unittest.TestCase):
         with patch("mao.one.WorkerManager.wait_worker", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 dispatch_one(
-                    state_dir, agent="generic", text="Work", demo=False, slug="generic",
-                    model=None, effort=None, command=[sys.executable, "-c", "pass"],
+                    state_dir, agent="generic", text="Run the offline MAO demo and write the fixed result and completion receipt.",
+                    demo=True, slug="demo", model=None, effort=None, command=None,
                     timeout=20, stall_timeout=DEFAULT_STALL_TIMEOUT_SEC, request_id="interrupted", wait=True,
                 )
         store = MaoStore(state_dir)
         worker = store.list_workers()[0]
-        replay = self._json(self._run(
-            "--state-dir", str(state_dir), "dispatch", "one", "--agent", "generic", "--text", "Work",
-            "--cmd", sys.executable, "--cmd=-c", "--cmd=pass", "--timeout", "20", "--wait",
-            "--request-id", "interrupted", "--json",
-        ))
+        replay = self._demo("--state-dir", str(state_dir), "--timeout", "20", "--request-id", "interrupted")
         self.assertEqual(replay["dispatch_id"], worker["dispatch_id"])
         self.assertEqual(len(store.list_workers()), 1)
         self.assertEqual(replay["status"], "unverified")
-        self.assertIn("worker read", replay["next_command"])
+        self.assertIn("outcome ingest", replay["next_command"])
 
     def test_request_id_replays_after_interrupt_before_worker_registration(self) -> None:
         state_dir = self.cwd / "prepared state"
@@ -410,7 +388,7 @@ class DispatchOneTests(unittest.TestCase):
         self.assertEqual(store.list_workers(), [])
 
         replay = self._demo("--state-dir", str(state_dir), "--timeout", "20", "--request-id", "prepared")
-        self.assertEqual(replay["status"], "completed")
+        self.assertEqual(replay["status"], "unverified")
         for key in ("dispatch_id", "run_id", "task_id", "task_dir"):
             self.assertEqual(replay[key], prepared[key])
         for fetch in (store.list_runs, store.list_tasks, store.list_dispatches, store.list_workers):
@@ -419,8 +397,8 @@ class DispatchOneTests(unittest.TestCase):
     def test_request_id_reconciles_registered_worker_after_interruption_before_supervisor_spawn(self) -> None:
         state_dir = self.cwd / "registered state"
         options = dict(
-            agent="generic", text="Work", demo=False, slug="generic", model=None, effort=None,
-            command=[sys.executable, "-c", "pass"], timeout=20,
+            agent="generic", text="Work", demo=True, slug="demo", model=None, effort=None,
+            command=None, timeout=20,
             stall_timeout=DEFAULT_STALL_TIMEOUT_SEC, request_id="registered", wait=True,
         )
         with patch("mao.worker.subprocess.Popen", side_effect=KeyboardInterrupt):
@@ -444,8 +422,8 @@ class DispatchOneTests(unittest.TestCase):
 
     def test_timeout_returns_worker_read_hint(self) -> None:
         dispatch = self._json(self._run(
-            "dispatch", "one", "--agent", "generic", "--text", "Test timeout", "--cmd", sys.executable,
-            "--cmd=-c", "--cmd=import time; time.sleep(20)", "--timeout", "1", "--wait", "--json",
+            "dispatch", "one", "--agent", "codex", "--binary", str(self._sleeping_adapter()),
+            "--text", "Test timeout", "--timeout", "1", "--wait", "--json",
         ))
         self.assertEqual(dispatch["status"], "timed_out")
         self.assertIn("worker read", dispatch["next_command"])
@@ -466,11 +444,10 @@ class DispatchOneTests(unittest.TestCase):
     def test_missing_binary_is_actionable_and_leaves_no_partial_run(self) -> None:
         empty_path = self.cwd / "empty-bin"
         empty_path.mkdir()
-        for agent in ("claude", "agy", "generic"):
+        for agent in ("claude", "agy", "codex"):
             with self.subTest(agent=agent):
-                cmd = ("--cmd", "missing-executable") if agent == "generic" else ()
                 error = self._error(self._run(
-                    "dispatch", "one", "--agent", agent, "--text", "Work", *cmd, "--json",
+                    "dispatch", "one", "--agent", agent, "--text", "Work", "--json",
                     env={"PATH": str(empty_path)},
                 ), "validation_error")
                 self.assertEqual(error["details"]["reason"], "missing_binary")
@@ -494,14 +471,14 @@ class DispatchOneTests(unittest.TestCase):
         self._error(self._run("dispatch", "finish", "id", "--note", "x", "--json"), "usage_error")
         self.assertFalse((self.cwd / ".mao-one-demo").exists())
 
-    def test_generic_cmd_help_describes_caller_permissions_and_adapter_rejects_explicit_skip_flag(self) -> None:
-        help_text = self._run("dispatch", "one", "--help")
-        self.assertEqual(help_text.returncode, 0, help_text.stderr)
-        self.assertIn("the caller's OS permissions", " ".join(help_text.stdout.split()))
-        self._error(self._run(
-            "dispatch", "one", "--agent", "generic", "--text", "Work", "--cmd", sys.executable,
-            "--cmd=--dangerously-skip-permissions", "--json",
-        ), "safety_violation")
+    def test_demo_rejects_launch_overrides_and_generic_cannot_get_demo_access(self) -> None:
+        for flags in (("--profile", "report"), ("--binary", sys.executable)):
+            with self.subTest(flags=flags):
+                self._error(self._run("dispatch", "one", "--demo", *flags, "--json"), "validation_error")
+        self._error(self._run("dispatch", "one", "--demo", "--protocol", "one-v1", "--json"), "usage_error")
+        self._error(self._run("dispatch", "one", "--agent", "generic", "--text", "Run", "--json"), "usage_error")
+        self.assertFalse((self.cwd / ".mao-one-demo").exists())
+        self.assertFalse((self.cwd / ".mao").exists())
 
 
 if __name__ == "__main__":

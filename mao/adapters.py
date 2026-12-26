@@ -9,11 +9,39 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shlex
+import sys
 from typing import Any, Mapping, Sequence
 
 from mao.errors import ConflictError, SafetyError, ValidationError
 from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, normalize_system_alias, validate_safe_id
 from mao.outcome import canonical_json, declaration_path, digest
+
+_DEMO_SCRIPT = '''\
+import json
+import os
+from pathlib import Path
+
+result = Path(os.environ["MAO_RESULT_FILE"])
+with result.open("x", encoding="utf-8") as f:
+    f.write("# MAO demo result\\n\\nThe local worker completed the offline demo.\\n")
+receipt = {
+    "dispatch_id": os.environ["MAO_DISPATCH_ID"],
+    "launch_token": os.environ["MAO_LAUNCH_TOKEN"],
+    "outcome": "succeeded",
+    "summary": "Completed the offline MAO demo.",
+    "files_changed": [result.name],
+    "remaining_work": "",
+}
+with Path(os.environ["MAO_RECEIPT_FILE"]).open("x", encoding="utf-8") as f:
+    json.dump(receipt, f)
+outcome = {
+    "dispatch_id": receipt["dispatch_id"], "launch_token": receipt["launch_token"],
+    "completion": "complete", "declaration": {"items": [{"id": "report", "ref": result.name}]},
+}
+with result.with_name(receipt["dispatch_id"] + ".outcome.json").open("x", encoding="utf-8") as f:
+    json.dump(outcome, f)
+'''
+
 
 DEFAULT_CLAUDE_PERMISSION_MODE = "dontAsk"
 SAFE_CLAUDE_PERMISSION_MODES = ("dontAsk", "plan", "acceptEdits", "auto")
@@ -1058,6 +1086,7 @@ def render_launch_spec(
     protocol: str = "one-v1",
     outcome_binding_hash: str | None = None,
     worktree: dict[str, Any] | None = None,
+    _offline_demo: bool = False,
 ) -> LaunchSpec:
     """Validate safety rules and render a complete local or SSH LaunchSpec."""
     if adapter not in ADAPTER_NAMES:
@@ -1092,6 +1121,15 @@ def render_launch_spec(
             details={"brief_path": brief_str},
         )
 
+    if _offline_demo and (
+        adapter != "generic" or host_str != "local" or protocol != "outcome-v2"
+        or command_template is not None or binary is not None or dangerously_skip_permissions
+        or os.path.realpath(workdir_str) != os.path.realpath(task_dir_str)
+        or Path(task_dir_str).resolve().parent != Path(state_dir_str).resolve() / "one"
+        or result_file != str(Path(task_dir_str) / "result.md")
+    ):
+        raise SafetyError("Offline demo requires its fixed command and private task directory")
+
     control_dir = Path(state_dir_str).absolute() / "specs"
     manifest_file = str(control_dir / f"wrk-{dispatch_str}.json")
     last_message_file = str(control_dir / f"{dispatch_str}.last-message.md") if adapter == "codex" else None
@@ -1111,7 +1149,7 @@ def render_launch_spec(
     elif adapter != "generic" and command_template is not None:
         raise ValidationError("Command passthrough requires the generic adapter")
     private_protocol = protocol == "outcome-v2" and host_str == "local" and (
-        adapter in ("claude", "agy") or (adapter == "codex" and codex_sandbox == "workspace-write")
+        _offline_demo or adapter in ("claude", "agy") or (adapter == "codex" and codex_sandbox == "workspace-write")
     )
     additional_dir = task_dir_str
     if private_protocol:
@@ -1157,7 +1195,7 @@ def render_launch_spec(
         outcome_file=str(declaration_path(workdir_str, dispatch_str)) if protocol == "outcome-v2" else None,
         read_only=(
             (adapter == "codex" and codex_sandbox == "read-only")
-            or (adapter == "generic" and protocol == "outcome-v2")
+            or (adapter == "generic" and protocol == "outcome-v2" and not _offline_demo)
         ),
     )
 
@@ -1205,6 +1243,9 @@ def render_launch_spec(
             last_message_file=last_message_file, prompt=prompt,
             writable_roots=(additional_dir,) if private_protocol else (),
         )
+        eff_mode, eff_allowed, eff_disallowed, skip_perms = None, [], [], False
+    elif _offline_demo:
+        inner_command = [sys.executable, "-I", "-c", _DEMO_SCRIPT]
         eff_mode, eff_allowed, eff_disallowed, skip_perms = None, [], [], False
     else:
         (
@@ -1274,7 +1315,11 @@ def render_launch_spec(
         log_file=effective_log,
         manifest_file=manifest_file,
         last_message_file=last_message_file,
-        descriptor=describe_adapter(
+        descriptor=AdapterDescriptor(
+            launch_owner="mao", transport="local-argv", output_protocol="log+receipt",
+            sandbox="fixed-demo-fixture", cancel="process-group", liveness="pid+process-group",
+            capabilities=("outcome-v2", "workspace-write"),
+        ) if _offline_demo else describe_adapter(
             adapter, host=host_str, codex_sandbox=codex_sandbox, permission_mode=eff_mode,
             skip_permissions=skip_perms, allow_interactive_tools=allow_interactive_tools,
         ),

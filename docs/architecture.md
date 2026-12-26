@@ -197,7 +197,7 @@ In `--json` mode, CLI usage errors (`argparse`) also emit structured JSON on std
 
 ### 3.10 outcome-v2 Settlement
 
-`dispatch one --protocol outcome-v2` is the local convenience entry point advertised by `one-v2`. It creates a private task directory, writes `TASK.md`, registers the workspace, and uses the selected TaskSpec template (`report` by default). The one-v1 default is advertised by `one-v1`. The lower-level v2 entry points, `dispatch create` and `worker start`, take an explicit workspace and TaskSpec version.
+`dispatch one --protocol outcome-v2` is the local convenience entry point advertised by `one-v2`. It creates a private task directory, writes `TASK.md`, registers the workspace, and uses the selected TaskSpec template (`report` by default). This is the default for `dispatch one`; the lower-level entry points still require the explicit protocol while being migrated. The lower-level v2 entry points, `dispatch create` and `worker start`, take an explicit workspace and TaskSpec version.
 
 At creation, the dispatch binds its protocol, canonical TaskSpec hash and version, brief hash, workspace identity and generation, and upstream snapshot. Worker launch binds the adapter manifest. A receipt and a declaration are token-bound worker claims. A coordinator can ingest `<dispatch_id>.outcome.json` from the local workspace after confirmed worker exit. Workers with CLI and state access can use `outcome declare` directly. The receipt and declaration files are excluded from artifact collection.
 

@@ -300,6 +300,7 @@ class WorkerManager:
         change_summary: str = "",
         dispatch_id: str | None = None,
         protocol: str = "one-v1",
+        _offline_demo: bool = False,
         spec_version: int | None = None,
         workspace_id: str | None = None,
         binary: str | None = None,
@@ -441,6 +442,7 @@ class WorkerManager:
                 env_path=env_path, validate_brief_exists=validate_brief, open_gates=open_gates,
                 prompt_prefix=prompt_prefix, launch_token=disp.get("launch_token"), protocol=protocol,
                 outcome_binding_hash=disp.get("launch_spec_hash"), worktree=worktree_spec,
+                _offline_demo=_offline_demo,
             )
 
         # Validate adapter, brief existence, SSH host safety, and permission gates BEFORE

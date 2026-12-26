@@ -3,68 +3,22 @@ name: mao
 description: Dispatch a task to a headless agent using mao. Covers one-v1 and outcome-v2, portable TaskSpec profiles, DAG tasks, decision gates, effect readback, and independent settlement. Use for least-privilege orchestration and verifiable delivery.
 license: MIT
 metadata:
-  capability: one-v1
-  outcome_capability: one-v2
+  capability: one-v2
 ---
 
 # mao
 
 Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`, `python3 -m mao`, or `mao` if installed). Pass `--json` on every command for machine-readable output, and `--state-dir <path>` (or `$MAO_STATE_DIR`) when not using the default `./.mao` state directory.
 
-## L0 with one-v1
+## Local dispatch quickstart
 
-Use this short path for a single approved, local, low-risk task with a clear deliverable. The run/task/worker, routing, pool, contract, and recovery instructions below remain available for advanced work; they are not prerequisites for trying the demo.
-
-### Check `one-v1` first
-
-Use `mao` when it is installed, otherwise invoke the matching checkout's `/path/to/multi-agent-orchestrator/bin/mao`:
+Use `dispatch one` for a single approved, local task with an explicit deliverable. Check `mao --version --json` before touching state, and use a matching source `bin/mao` if needed. Continue only with `one-v2`; never install or upgrade the CLI without approval. The released 0.2.1 CLI advertises `one-v2` but needs explicit `--protocol outcome-v2` for real tasks, and its older `--demo` does not exercise sealed acceptance. Use this checkout to test the unified demo.
 
 ```bash
-mao --version --json
+mao dispatch one --demo --state-dir <isolated-demo-dir> --json
 ```
 
-Continue only if `capabilities` contains `one-v1`; this command does not open the state database. If `mao` is missing and no source `bin/mao` is available, ask for explicit approval before installing the matching CLI; for v0.2.1, use `uv tool install mao-orchestrator==0.2.1`, and never install silently. If `one-v1` is missing from an existing entry point, stop and give the user the matching source checkout/`bin/mao` entry point that provides it. Do not automatically upgrade, replace it, or fetch another version.
-
-### Run the offline demo
-
-```bash
-mao dispatch one --demo --json
-```
-
-The demo needs no model call and uses a fixed local Python `generic` worker. It writes a real result and succeeded receipt to an isolated task directory; the default demo state must not reuse an existing `./.mao` unless explicitly selected. Add `--state-dir <isolated-demo-dir>` when the output should go to a known location, and read `state_dir`, `task_dir`, `result_file`, `dispatch_id`, and `next_command` from the JSON.
-
-### Launch a real task
-
-After the target agent binary and login are ready and the task scope and permissions are approved:
-
-```bash
-mao dispatch one --agent claude --text-file <task-text-file> --wait --json
-# Or pass a short brief directly:
-mao dispatch one --agent claude --text "<task, deliverable, and boundaries>" --wait --json
-```
-
-`one` runs locally. The `claude` and `agy` adapters use their built-in permission defaults. With `--agent generic`, pass a trusted local executable and arguments with `--cmd`. The supplied command runs with the caller's OS permissions and controls its own permission mode and tool access. Preflight runs before creating a run/task, so a missing binary should not leave a half-created dispatch. Apply the approval rules and decision gates below: spending, sending, deleting, widening permissions, and material direction changes require an explicit user decision.
-
-Save `dispatch_id`, `task_id`, `run_id`, `task_dir`, `result_file`, and `state_dir`. For an uncertain/lost launch response, replay with the same `--request-id <id>`: it returns the existing dispatch and does not start a second worker. The same ID with different parameters is rejected.
-
-### Finish only as the independent coordinator
-
-After the worker exits, read the result and independently check the claims, then run:
-
-```bash
-mao dispatch finish "$DISPATCH_ID" \
-  --notes "<what was read and which checks were independently performed>" --json
-```
-
-`--notes` is required; `--status internal-only` is optional for honest internal-only acceptance. `finish` requires an existing dispatch, an ingested `outcome=succeeded` receipt, a non-empty result file, and an exited worker. It verifies the receipt and task, releases the worker, and completes a single-task run when possible. A repeated successful `finish` is idempotent.
-
-Never run `finish` from the dispatched worker or when `MAO_DISPATCH_ID`, `MAO_LAUNCH_TOKEN`, or `MAO_TASK_ID` is present: coordinator-only checks reject self-signing. Failed/missing receipts, missing/empty results, wrong IDs, and live workers must not be signed past.
-
-### Recover from status, not assumptions
-
-Inspect `status` and `next_command` even on exit 0. Without `--wait`, after a timeout, or when the response is unclear, follow `next_command` to `mao worker status` / `mao worker read` and inspect `result_file` and the logs. `timed_out`, `unverified`, or no receipt means not successful; do not run `finish` until all prerequisites are genuinely met. Preserve the same dispatch/request identity when replaying, then use the stall, receipt, and retry procedures below for root-cause recovery rather than launching duplicate workers blindly.
-
-For a project-ready version of these rules, see [`docs/agents-snippet.md`](https://github.com/luyangkk/multi-agent-orchestrator/blob/main/docs/agents-snippet.md).
+The demo is a fixed local Python fixture, not a model call. Save `state_dir`, `task_dir`, `result_file`, `receipt_file`, `outcome_file`, `dispatch_id`, and `next_command`. `unverified` means it is not accepted yet. Follow the settlement procedure below; independently check that the report reads `# MAO demo result` followed by `The local worker completed the offline demo.` before recording a review. Without `--wait`, after timeout, or when a response is unclear, follow `next_command` and inspect worker status/logs. Replay uncertain launches with the same `--request-id`, not a new attempt.
 
 ## outcome-v2 with independent settlement
 
@@ -75,7 +29,7 @@ mao dispatch one --protocol outcome-v2 --agent codex --profile report \
   --text-file "$BRIEF_TEXT" --request-id "$REQUEST_ID" --wait --json
 ```
 
-`dispatch one` prepares a local task directory and a frozen TaskSpec. It defaults to `report` and requires an owned adapter for the writable directory. Save the dispatch ID, result path, receipt path, and `outcome_file`. The brief instructs the worker to write both its token-bound receipt and its outcome declaration. Preserve the worker's stated completion and any remaining work.
+`dispatch one` prepares a local task directory and a frozen TaskSpec. It defaults to `report` and requires an owned adapter for the writable directory. Save the dispatch ID, result path, receipt path, and `outcome_file`. The brief instructs the worker to write both its token-bound receipt and its separate outcome declaration. Keep the result, receipt, declaration and any final-message path distinct. Preserve the worker's stated completion and any remaining work.
 
 1. Confirm worker exit. Run `mao outcome ingest "$DISPATCH_ID" --json` if the worker used the declaration file. Run `mao outcome observe "$DISPATCH_ID" --json` and check that every required item was observed successfully.
 2. Read the output and inspect the observed changes or JSON. Use `subject_digest` from `mao outcome show "$DISPATCH_ID" --json` to record the independent check. Use the actual reviewer identity and specify what they checked.

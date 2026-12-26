@@ -13,7 +13,7 @@ For all 23 top-level commands and global options, see the [CLI Command Reference
 
 ### Single-Task Entry Point and 6-Step Acceptance
 
-Check for `one-v2` in `mao --version --json` and select the `outcome-v2` protocol explicitly.
+Check for `one-v2` in `mao --version --json` before launching. This checkout uses `outcome-v2` for all `dispatch one` calls; the explicit flag below also works with 0.2.1.
 
 ```bash
 mao dispatch one --protocol outcome-v2 --agent codex --profile report \
@@ -32,11 +32,15 @@ mao outcome show "$DISPATCH_ID" --json
 mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "Accepted after independent review" --json
 ```
 
-Use `subject_digest` from the first `outcome show` and `candidate_seal` from the second. A succeeded receipt records the worker's claim. Only `finish` accepts the v2 outcome and unlocks downstream tasks. It releases the accepted workspace claim and attempts to complete an eligible single-task run. If `run_completed` is false after acceptance, resolve the run blocker and replay `finish` with the same seal and notes, or use `mao run complete`. Use `mao run complete` for eligible multi-task runs. `--demo` continues to use one-v1.
+Use `subject_digest` from the first `outcome show` and `candidate_seal` from the second. A succeeded receipt records the worker's claim. Only `finish` accepts the v2 outcome and unlocks downstream tasks. It releases the accepted workspace claim and attempts to complete an eligible single-task run. If `run_completed` is false after acceptance, resolve the run blocker and replay `finish` with the same seal and notes, or use `mao run complete`. Use `mao run complete` for eligible multi-task runs. `--demo` uses the same `report` lifecycle on this checkout, with a fixed offline worker. It returns `unverified` until independently reviewed and sealed.
 
 ### Coding Worktrees and Explicit Workspace Flow
 
 `mao task profile list` shows the eight portable templates. Render a TaskSpec with `mao task profile render coding --workspace-id "$WORKSPACE_ID"`, register the matching `git_worktree` workspace, and save the rendered JSON with `mao task spec set "$TASK_ID" --file spec.json`. Keep the brief in the task directory and write the deliverable and outcome declaration inside the checkout. Start with `mao worker start --protocol outcome-v2 --workspace-id "$WORKSPACE_ID" --task "$TASK_ID" --agent codex`. For writable local launches with Codex, Claude, or agy, MAO creates `<state_dir>/protocols/<dispatch_id>/` for the token-bound receipt. The launch output reports `receipt_file`. Use this explicit workspace flow for coding and for tasks that need additional checks or effects. `mao outcome providers --json` shows the available providers.
+
+### Run on a remote execution host
+
+Use SSH to run MAO on the execution host, keeping the supervisor, workspace, observations and state directory on that host. From MAO's point of view this is a local v2 dispatch. After a disconnect, reconnect and use the same state directory and request ID to inspect or replay an uncertain start. Do not treat a lost SSH session as confirmed worker exit. This does not share a DAG across hosts; `worker start --host` has not yet been migrated to v2.
 
 ### Read-Only Exception (Codex `--sandbox read-only`)
 

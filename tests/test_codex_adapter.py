@@ -27,19 +27,22 @@ from pathlib import Path
 
 argv = sys.argv[1:]
 task_dir = Path(os.environ["MAO_TASK_DIR"])
-(task_dir / "argv.json").write_text(json.dumps(argv))
 Path(argv[argv.index("-o") + 1]).write_text("Codex final message\n")
 print(json.dumps({"type": "turn.completed"}))
-if "one" in task_dir.parts:
+if task_dir.parent.name == "one":
     result = Path(os.environ["MAO_RESULT_FILE"])
-    result.write_text("# One-v1 report\n")
-    receipt = dict(
-        dispatch_id=os.environ["MAO_DISPATCH_ID"],
-        launch_token=os.environ["MAO_LAUNCH_TOKEN"],
-        outcome="succeeded", summary="Report written",
-        files_changed=[str(result)], remaining_work="",
-    )
+    result.write_text("# Outcome report\n")
+    dispatch = os.environ["MAO_DISPATCH_ID"]
+    token = os.environ["MAO_LAUNCH_TOKEN"]
+    receipt = dict(dispatch_id=dispatch, launch_token=token, outcome="succeeded", summary="Report written",
+                   files_changed=[result.name], remaining_work="")
     Path(os.environ["MAO_RECEIPT_FILE"]).write_text(json.dumps(receipt))
+    (task_dir / f"{dispatch}.outcome.json").write_text(json.dumps(dict(
+        dispatch_id=dispatch, launch_token=token, completion="complete",
+        declaration={"items": [{"id": "report", "ref": result.name}]},
+    )))
+else:
+    (task_dir / "argv.json").write_text(json.dumps(argv))
 """
 
 SANDBOXED_CODEX = r"""
@@ -502,17 +505,26 @@ class CodexAdapterTests(unittest.TestCase):
                     "?? report.txt\n",
                 )
 
-    def test_one_v1_codex_cli_preserves_receipt_and_signoff(self):
+    def test_codex_local_dispatch_requires_sealed_acceptance(self):
         started = self.cli(
             "dispatch", "one", "--agent", "codex", "--binary", str(self.binary),
             "--text", "Write the report", "--timeout", "8", "--wait",
         )
-        self.assertEqual(started["status"], "completed")
-        self.assertEqual(Path(started["result_file"]).read_text(), "# One-v1 report\n")
+        self.assertEqual(started["status"], "unverified")
+        self.assertEqual(started["protocol"], "outcome-v2")
+        self.assertEqual(Path(started["result_file"]).read_text(), "# Outcome report\n")
         self.assertEqual(Path(started["last_message_file"]).read_text(), "Codex final message\n")
         self.assertTrue(Path(started["receipt_file"]).is_file())
-        finished = self.cli("dispatch", "finish", started["dispatch_id"], "--notes", "Checked report")
-        self.assertEqual(finished["verification_status"], "verified")
+        key = started["dispatch_id"]
+        self.cli("outcome", "ingest", key)
+        observed = self.cli("outcome", "observe", key)
+        self.assertEqual([f["path"] for f in observed["observations"][0]["payload"]["changes"]], ["result.md"])
+        subject = self.cli("outcome", "show", key)["subject_digest"]
+        self.cli("outcome", "review", key, "--check", "review", "--subject-digest", subject,
+                 "--reviewer", "fixture-peer", "--verdict", "pass", "--notes", "Checked report content")
+        seal = self.cli("outcome", "show", key)["candidate_seal"]
+        finished = self.cli("dispatch", "finish", key, "--seal", seal, "--notes", "Checked report")
+        self.assertTrue(finished["run_completed"])
 
 
 if __name__ == "__main__":
