@@ -61,21 +61,9 @@ class DispatchOneTests(unittest.TestCase):
             "--notes", notes, *args, "--json", env=env,
         )
 
-    def _manual_dispatch(self, store: MaoStore, slug: str, outcome: str | None, *, multi=False) -> dict:
-        run = store.create_run(slug)
-        result = self.cwd / f"{slug}.md"
-        result.write_text("Independent result\n", encoding="utf-8")
-        task = store.create_task(run["run_id"], slug, str(result), result_file=str(result))
-        if multi:
-            store.create_task(run["run_id"], "other", str(result))
-        dispatch = store.create_dispatch(task["task_id"])
-        if outcome:
-            store.record_receipt(dispatch["dispatch_id"], outcome, "Worker reported its outcome")
-        return {**dispatch, "state_dir": str(store.state_dir), "result_file": str(result)}
-
     def test_version_and_capability_do_not_open_state(self) -> None:
         expected = {"name": "mao", "version": "0.3.1",
-                    "capabilities": ["one-v1", "one-v2", "workflow-v1", "workflow-live-v1", "workflow-auto-v1"]}
+                    "capabilities": ["one-v2", "workflow-v1", "workflow-live-v1", "workflow-auto-v1"]}
         for options in (("--version", "--json"), ("--json", "--version")):
             with self.subTest(options=options):
                 self.assertEqual(self._json(self._run(*options)), expected)
@@ -170,19 +158,14 @@ class DispatchOneTests(unittest.TestCase):
         self.assertEqual(store.get_worker(dispatch["dispatch_id"])["status"], "exited")
         self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
 
-    def test_finish_requires_successful_receipt_and_notes(self) -> None:
-        store = MaoStore(self.cwd / "state")
-        self._error(self._finish({"state_dir": store.state_dir, "dispatch_id": "wrong"}), "not_found")
-        missing = self._manual_dispatch(store, "no-receipt", None)
-        failed = self._manual_dispatch(store, "failed-receipt", "failed")
-        self._error(self._finish(missing), "conflict")
-        self._error(self._finish(failed), "conflict")
-        manual = self._manual_dispatch(store, "succeeded-receipt", "succeeded")
-        self._error(self._finish(manual, notes=" \t"), "validation_error")
-        for dispatch in (missing, failed, manual):
-            self.assertEqual(store.get_task(dispatch["task_id"])["verification_status"], "unverified")
-            self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
-        self.assertEqual(store.get_receipt(failed["dispatch_id"])["verification_status"], "unverified")
+    def test_finish_requires_seal_and_notes(self) -> None:
+        dispatch = self._demo()
+        self._error(self._finish({**dispatch, "dispatch_id": "wrong"}), "not_found")
+        self._error(self._finish(dispatch), "validation_error")
+        self._error(self._finish(dispatch, "--seal", "a" * 64, notes=" "), "validation_error")
+        store = MaoStore(dispatch["state_dir"])
+        self.assertEqual(store.get_task(dispatch["task_id"])["verification_status"], "unverified")
+        self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
 
     def test_finish_refuses_changed_result_and_symlink_substitution(self) -> None:
         for replacement in ("missing", "empty", "symlink", "directory"):
@@ -256,52 +239,6 @@ class DispatchOneTests(unittest.TestCase):
             self.assertIn(worker.result()["worker"]["status"], ("exited", "released"))
         self.assertEqual(result["workspace_claim"]["state"], "released")
         self.assertTrue(result["run_completed"])
-
-    def test_finish_internal_only_for_manual_dispatch_keeps_multi_task_run_open(self) -> None:
-        store = MaoStore(self.cwd / "state")
-        dispatch = self._manual_dispatch(store, "manual", "succeeded", multi=True)
-        finished = self._json(self._finish(dispatch, "--status", "internal-only"))
-        self.assertEqual(finished["verification_status"], "internal-only")
-        self.assertFalse(finished["worker_released"])
-        self.assertFalse(finished["run_completed"])
-        self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_status"], "internal-only")
-        self.assertEqual(store.get_task(dispatch["task_id"])["verification_status"], "internal-only")
-        Path(dispatch["result_file"]).unlink()
-        self.assertEqual(self._json(self._finish(dispatch)), finished)
-
-    def test_finish_expands_local_tilde_and_respects_registered_relative_result_paths(self) -> None:
-        state_dir = self.cwd / "manual-state"
-        store = MaoStore(state_dir)
-        env = {"HOME": str(self.cwd)}
-        coordinator_dir = self.cwd / "coordinator"
-        coordinator_dir.mkdir()
-        for slug, result_arg in (("tilde", "~/tilde.md"), ("relative", "relative.md")):
-            with self.subTest(result_arg=result_arg):
-                run = store.create_run(slug)
-                result = self.cwd / f"{slug}.md"
-                result.write_text("Independent result\n", encoding="utf-8")
-                task = self._json(self._run(
-                    "--state-dir", str(state_dir), "task", "create", "--run", run["run_id"],
-                    "--slug", slug, "--brief", result_arg, "--result-file", result_arg, "--json", env=env,
-                ))
-                dispatch = store.create_dispatch(task["task_id"])
-                store.record_receipt(dispatch["dispatch_id"], "succeeded", "Manual completion")
-                with patch.object(self, "cwd", coordinator_dir):
-                    finished = self._json(self._finish({**dispatch, "state_dir": state_dir}, env=env))
-                self.assertEqual(finished["result_file"], str(result))
-                self.assertTrue(finished["run_completed"])
-                self.assertFalse(finished["worker_released"])
-
-    def test_finish_refuses_manual_dispatch_without_end_time(self) -> None:
-        store = MaoStore(self.cwd / "manual-state")
-        dispatch = self._manual_dispatch(store, "no-end-time", "succeeded")
-        with store._connect(write=True) as conn:
-            conn.execute("UPDATE dispatches SET ended_at = NULL WHERE dispatch_id = ?", (dispatch["dispatch_id"],))
-
-        error = self._error(self._finish(dispatch), "conflict")
-        self.assertIn("with an end time", error["message"])
-        self.assertEqual(store.get_receipt(dispatch["dispatch_id"])["verification_status"], "unverified")
-        self.assertEqual(store.get_run(dispatch["run_id"])["status"], "active")
 
     def _sleeping_adapter(self) -> Path:
         binary = self.cwd / "fixture-codex"

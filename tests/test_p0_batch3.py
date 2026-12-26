@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -21,26 +20,25 @@ from mao._supervisor import (
     run_supervisor,
     terminate_process_group,
 )
-from mao.adapters import _REMOTE_PYTHON_TIMEOUT_SCRIPT, wrap_ssh_command
 from mao.db import (
     MaoStore,
     _REQUIRED_INDEXES,
     _REQUIRED_TABLE_COLUMNS,
     _inspect_schema_gaps_conn,
 )
-from mao.errors import ConflictError, MaoError
+from mao.errors import ConflictError, MaoError, ValidationError
 from mao.models import (
-    ACTIVE_WORKER_STATUSES,
     SCHEMA_VERSION,
     _parse_proc_stat,
     compute_worker_liveness,
     get_process_start_token,
-    is_confirmed_remote_exit,
     is_pgid_alive,
     list_live_pgid_pids,
     utc_now_iso,
 )
-from mao.worker import WorkerManager, _is_confirmed_remote_exit
+from mao.worker import WorkerManager
+
+from tests.dispatch_fixtures import freeze_report, generic_launch_kwargs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -114,6 +112,22 @@ class _Batch3BaseTest(unittest.TestCase):
         brief.write_text(f"# Task {slug}\n", encoding="utf-8")
         return t_dir, brief
 
+    def _prepare_supervisor(self, dispatch, command, timeout):
+        worker = self.store.register_worker(
+            dispatch["dispatch_id"],
+            **generic_launch_kwargs(self.store, dispatch, command, timeout_sec=timeout, stall_timeout_sec=timeout),
+        )
+        manifest = self.store.get_worker_launch_spec(worker["worker_id"])
+        path = Path(manifest["manifest_file"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return worker, path
+
+    def _reject_and_release(self, dispatch):
+        dispatch_id = dispatch["dispatch_id"]
+        self.store.reject_dispatch(dispatch_id, reason="Retry fixture")
+        self.store.release_workspace(dispatch["workspace_id"], dispatch_id, dispatch["generation"])
+
     def _run_cli(
         self,
         *args: str,
@@ -162,6 +176,7 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
         task = self.store.create_task(
             run["run_id"], "p01-sigkill", str(brief), task_dir=str(t_dir)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         agent_pid_file = t_dir / "child1.pid"
         agent_script = (
@@ -169,37 +184,8 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
             f"pathlib.Path({str(agent_pid_file)!r}).write_text(str(os.getpid())); "
             f"time.sleep(30)"
         )
-        log_file = t_dir / f"{disp['dispatch_id']}.log"
-        wrk = self.store.register_worker(
-            disp["dispatch_id"],
-            adapter="generic",
-            workdir=str(t_dir),
-            command=[sys.executable, "-c", agent_script],
-            log_file=str(log_file),
-            timeout_sec=30,
-            stall_timeout_sec=30,
-            status="starting",
-        )
-        specs_dir = self.state_dir / "specs"
-        specs_dir.mkdir(parents=True, exist_ok=True)
-        spec_path = specs_dir / f"{wrk['worker_id']}.json"
-        spec_payload = {
-            "worker_id": wrk["worker_id"],
-            "dispatch_id": disp["dispatch_id"],
-            "launch_token": disp["launch_token"],
-            "task_id": task["task_id"],
-            "run_id": run["run_id"],
-            "adapter": "generic",
-            "host": "local",
-            "workdir": str(t_dir),
-            "exec_command": [sys.executable, "-c", agent_script],
-            "env": {},
-            "log_file": str(log_file),
-            "result_file": None,
-            "receipt_file": str(t_dir / f"{disp['dispatch_id']}.receipt.json"),
-            "timeout_sec": 30,
-        }
-        spec_path.write_text(json.dumps(spec_payload), encoding="utf-8")
+        wrk, spec_path = self._prepare_supervisor(disp, [sys.executable, "-c", agent_script], 30)
+        log_file = Path(wrk["log_file"])
 
         # Run real supervisor subprocess that SIGKILLs itself at entry to claim_worker_running
         # (after Popen of the pre-exec helper, before SQLite commit).
@@ -261,39 +247,12 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
         with self.assertRaises(ConflictError):
             self.wm.release_worker(wrk["worker_id"])
 
-        # Retry without --override-prior-worker is blocked by P0-02/P0-01 guard.
-        with self.assertRaises(ConflictError) as ctx:
-            self.wm.start_worker(
-                task["task_id"],
-                adapter="generic",
-                command_template=[sys.executable, "-c", "print('retry')"],
-                wait=True,
-            )
-        self.assertEqual(ctx.exception.details.get("reason"), "prior_worker_not_confirmed_exited")
-
-        # Retry WITH explicit audited override succeeds and records audit trail.
-        retry_res = self.wm.start_worker(
-            task["task_id"],
-            adapter="generic",
-            command_template=[sys.executable, "-c", "print('retry-ok')"],
-            override_prior_worker=True,
-            wait=True,
-        )
-        self.assertTrue(retry_res["settled"])
-        self.assertTrue(retry_res["dispatch"]["prior_worker_override"])
-        ov_ids = [
-            item["worker_id"]
-            for item in retry_res["dispatch"]["prior_worker_override_details"][
-                "overridden_workers"
-            ]
-        ]
-        self.assertIn(wrk["worker_id"], ov_ids)
-        audit_msgs = [
-            m
-            for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
-            if m.get("payload", {}).get("reason") == "prior_worker_override"
-        ]
-        self.assertEqual(len(audit_msgs), 1)
+        for options in ({}, {"override_prior_worker": True}):
+            with self.assertRaises((ConflictError, ValidationError)):
+                self.wm.start_worker(
+                    task["task_id"], adapter="generic", command_template=["/bin/true"], **options,
+                )
+        self.assertEqual(len(self.store.list_dispatches(task_id=task["task_id"])), 1)
 
     def test_p0_01_claim_worker_running_sqlite_error_terminates_helper_without_exec(
         self,
@@ -304,6 +263,7 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
         task = self.store.create_task(
             run["run_id"], "p01-dberr", str(brief), task_dir=str(t_dir)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         agent_flag = t_dir / "agent_ran.flag"
         agent_script = (
@@ -311,41 +271,8 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
             f"pathlib.Path({str(agent_flag)!r}).write_text('ran'); "
             f"time.sleep(30)"
         )
-        log_file = t_dir / f"{disp['dispatch_id']}.log"
-        wrk = self.store.register_worker(
-            disp["dispatch_id"],
-            adapter="generic",
-            workdir=str(t_dir),
-            command=[sys.executable, "-c", agent_script],
-            log_file=str(log_file),
-            timeout_sec=30,
-            stall_timeout_sec=30,
-            status="starting",
-        )
-        specs_dir = self.state_dir / "specs"
-        specs_dir.mkdir(parents=True, exist_ok=True)
-        spec_path = specs_dir / f"{wrk['worker_id']}.json"
-        spec_path.write_text(
-            json.dumps(
-                {
-                    "worker_id": wrk["worker_id"],
-                    "dispatch_id": disp["dispatch_id"],
-                    "launch_token": disp["launch_token"],
-                    "task_id": task["task_id"],
-                    "run_id": run["run_id"],
-                    "adapter": "generic",
-                    "host": "local",
-                    "workdir": str(t_dir),
-                    "exec_command": [sys.executable, "-c", agent_script],
-                    "env": {},
-                    "log_file": str(log_file),
-                    "result_file": None,
-                    "receipt_file": str(t_dir / f"{disp['dispatch_id']}.receipt.json"),
-                    "timeout_sec": 30,
-                }
-            ),
-            encoding="utf-8",
-        )
+        wrk, spec_path = self._prepare_supervisor(disp, [sys.executable, "-c", agent_script], 30)
+        log_file = Path(wrk["log_file"])
 
         with mock.patch.object(
             MaoStore,
@@ -370,6 +297,7 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
         task = self.store.create_task(
             run["run_id"], "p01-lost", str(brief), task_dir=str(t_dir)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         agent_flag = t_dir / "agent_ran_lost.flag"
         agent_script = (
@@ -377,41 +305,8 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
             f"pathlib.Path({str(agent_flag)!r}).write_text('ran'); "
             f"time.sleep(30)"
         )
-        log_file = t_dir / f"{disp['dispatch_id']}.log"
-        wrk = self.store.register_worker(
-            disp["dispatch_id"],
-            adapter="generic",
-            workdir=str(t_dir),
-            command=[sys.executable, "-c", agent_script],
-            log_file=str(log_file),
-            timeout_sec=30,
-            stall_timeout_sec=30,
-            status="starting",
-        )
-        specs_dir = self.state_dir / "specs"
-        specs_dir.mkdir(parents=True, exist_ok=True)
-        spec_path = specs_dir / f"{wrk['worker_id']}.json"
-        spec_path.write_text(
-            json.dumps(
-                {
-                    "worker_id": wrk["worker_id"],
-                    "dispatch_id": disp["dispatch_id"],
-                    "launch_token": disp["launch_token"],
-                    "task_id": task["task_id"],
-                    "run_id": run["run_id"],
-                    "adapter": "generic",
-                    "host": "local",
-                    "workdir": str(t_dir),
-                    "exec_command": [sys.executable, "-c", agent_script],
-                    "env": {},
-                    "log_file": str(log_file),
-                    "result_file": None,
-                    "receipt_file": str(t_dir / f"{disp['dispatch_id']}.receipt.json"),
-                    "timeout_sec": 30,
-                }
-            ),
-            encoding="utf-8",
-        )
+        wrk, spec_path = self._prepare_supervisor(disp, [sys.executable, "-c", agent_script], 30)
+        log_file = Path(wrk["log_file"])
 
         orig_claim = MaoStore.claim_worker_running
 
@@ -419,7 +314,6 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
             store_self.settle_worker_and_dispatch(
                 wid,
                 "stopped",
-                dispatch_status="stopped",
                 allowed_from=("starting",),
                 termination_reason="stopped_by_coordinator",
                 termination_pending=True,
@@ -449,6 +343,7 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
         # Subcase 1: Preflight catches missing executable before DB running claim.
         t1_dir, b1 = self._brief("p01-preflight")
         t1 = self.store.create_task(run["run_id"], "p01-preflight", str(b1), task_dir=str(t1_dir))
+        freeze_report(self.store, t1["task_id"], read=True)
         res1 = self.wm.start_worker(
             t1["task_id"],
             adapter="generic",
@@ -464,42 +359,9 @@ class TestP001PipeSyncedStartupAndClaimCleanup(_Batch3BaseTest):
         # Subcase 2: Post-claim os.execvp failure reported across FD_CLOEXEC err_r pipe.
         t2_dir, b2 = self._brief("p01-errpipe")
         t2 = self.store.create_task(run["run_id"], "p01-errpipe", str(b2), task_dir=str(t2_dir))
+        freeze_report(self.store, t2["task_id"], read=True)
         d2 = self.store.create_dispatch(t2["task_id"])
-        log2 = t2_dir / f"{d2['dispatch_id']}.log"
-        w2 = self.store.register_worker(
-            d2["dispatch_id"],
-            adapter="generic",
-            workdir=str(t2_dir),
-            command=["/nonexistent/mao-exec-errpipe-xyz"],
-            log_file=str(log2),
-            timeout_sec=10,
-            stall_timeout_sec=10,
-            status="starting",
-        )
-        specs_dir = self.state_dir / "specs"
-        specs_dir.mkdir(parents=True, exist_ok=True)
-        spec2 = specs_dir / f"{w2['worker_id']}.json"
-        spec2.write_text(
-            json.dumps(
-                {
-                    "worker_id": w2["worker_id"],
-                    "dispatch_id": d2["dispatch_id"],
-                    "launch_token": d2["launch_token"],
-                    "task_id": t2["task_id"],
-                    "run_id": run["run_id"],
-                    "adapter": "generic",
-                    "host": "local",
-                    "workdir": str(t2_dir),
-                    "exec_command": ["/nonexistent/mao-exec-errpipe-xyz"],
-                    "env": {},
-                    "log_file": str(log2),
-                    "result_file": None,
-                    "receipt_file": str(t2_dir / f"{d2['dispatch_id']}.receipt.json"),
-                    "timeout_sec": 10,
-                }
-            ),
-            encoding="utf-8",
-        )
+        w2, spec2 = self._prepare_supervisor(d2, ["/nonexistent/mao-exec-errpipe-xyz"], 10)
         with mock.patch("mao._supervisor._preflight_exec_target", return_value=None):
             rc2 = run_supervisor(
                 state_dir=self.state_dir,
@@ -525,6 +387,7 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
         task = self.store.create_task(
             run["run_id"], "p02-case-a", str(brief), task_dir=str(t_dir)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         pid_file = t_dir / "child_a.pid"
         ignore_term_script = (
             f"import os, pathlib, signal, time; "
@@ -561,15 +424,13 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
 
         # During grace, BOTH create_dispatch AND start_worker MUST be blocked even WITH override!
         with self.assertRaises(ConflictError) as ctx_d:
-            self.store.create_dispatch(task["task_id"], override_prior_worker=True)
-        self.assertEqual(ctx_d.exception.details.get("reason"), "termination_pending")
+            self.store.create_dispatch(task["task_id"])
 
         with self.assertRaises(ConflictError) as ctx_w:
             self.wm.start_worker(
                 task["task_id"],
                 adapter="generic",
                 command_template=[sys.executable, "-c", "pass"],
-                override_prior_worker=True,
                 wait=False,
             )
         self.assertEqual(ctx_w.exception.details.get("reason"), "termination_pending")
@@ -582,7 +443,7 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
 
         # wait_worker MUST wait through the 2s grace until SIGKILL finishes and child_pid is dead!
         waited = self.wm.wait_worker(wid, timeout_sec=10)
-        self.assertTrue(waited["settled"])
+        self.assertFalse(waited["settled"])
         self.assertTrue(waited["process_exited"])
         self.assertFalse(waited["termination_pending"])
         self.assertEqual(waited["liveness"], "exited")
@@ -591,14 +452,14 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
         self.assertFalse(is_pid_alive(child_pid), "Old child PID must be dead when wait_worker returns")
         self.assertFalse(is_pgid_alive(child_pid), "Old child PGID must be dead when wait_worker returns")
 
-        # After physical exit is confirmed, normal retry succeeds without override.
+        self._reject_and_release(started["dispatch"])
         retry = self.wm.start_worker(
             task["task_id"],
             adapter="generic",
             command_template=[sys.executable, "-c", "print('retry-clean')"],
             wait=True,
         )
-        self.assertTrue(retry["settled"])
+        self.assertTrue(retry["process_exited"])
         self.assertFalse(retry["dispatch"]["prior_worker_override"])
 
     def test_p0_02_case_b_supervisor_sigkill_during_grace_recovered_by_stop_and_check(
@@ -612,6 +473,7 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
             task = self.store.create_task(
                 run["run_id"], slug, str(brief), task_dir=str(t_dir)
             )
+            freeze_report(self.store, task["task_id"], read=True)
             pid_file = t_dir / f"{slug}.pid"
             script = (
                 f"import os, pathlib, signal, time; "
@@ -679,14 +541,14 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
         self.assertIsNotNone(w2_after["exit_confirmed_at"])
         self.assertFalse(is_pid_alive(cpid2), "refresh_active_workers must kill stranded timed_out survivor")
 
-        # Retry on task2 now succeeds without override.
+        self._reject_and_release(self.store.get_dispatch(w2["dispatch_id"]))
         retry2 = self.wm.start_worker(
             task2["task_id"],
             adapter="generic",
             command_template=[sys.executable, "-c", "pass"],
             wait=True,
         )
-        self.assertTrue(retry2["settled"])
+        self.assertTrue(retry2["process_exited"])
 
     def test_p0_02_pid_recycling_guard_prevents_signalling_wrong_process(self) -> None:
         """Mismatched process_start_token prevents stop_worker/terminate_process_group from killing a recycled PID."""
@@ -695,6 +557,7 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
         task = self.store.create_task(
             run["run_id"], "p02-recycle", str(brief), task_dir=str(t_dir)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
 
         unrelated = subprocess.Popen(
@@ -722,7 +585,6 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
                 termination_pending=True,
                 process_start_token=wrong_token,
             )
-            self.store.claim_dispatch_terminal(disp["dispatch_id"], "failed", last_failure="Timed out")
 
             # Direct terminate_process_group AND stop_worker must NOT signal unrelated.pid!
             terminate_process_group(
@@ -740,96 +602,6 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
             except subprocess.TimeoutExpired:
                 pass
 
-    def test_p0_02_case_c_remote_ssh_drop_255_and_timeout_124_require_override(self) -> None:
-        """Probe Case C: fake ssh exiting 255 or 124 -> unverifiable, blocks retry without override."""
-        run = self.store.create_run(name="P0-02 Case C", run_id="run-p02-case-c")
-        fake_bin = self.tmp_dir / "fake_ssh_bin"
-        fake_bin.mkdir(parents=True, exist_ok=True)
-        mode_file = self.tmp_dir / "ssh_exit_code.txt"
-        fake_ssh = fake_bin / "ssh"
-        fake_ssh.write_text(
-            "#!/bin/sh\n"
-            f"rc=$(cat {str(mode_file)!r})\n"
-            "exit \"$rc\"\n",
-            encoding="utf-8",
-        )
-        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"
-
-        for slug, bad_rc in (("p02-ssh-255", 255), ("p02-ssh-124", 124)):
-            t_dir, brief = self._brief(slug)
-            task = self.store.create_task(
-                run["run_id"], slug, str(brief), task_dir=str(t_dir), remote=True
-            )
-            mode_file.write_text(str(bad_rc), encoding="utf-8")
-            with mock.patch.dict(os.environ, {"PATH": patched_path}):
-                res1 = self.wm.start_worker(
-                    task["task_id"],
-                    adapter="generic",
-                    host="fake-remote",
-                    workdir="/remote/work",
-                    command_template=["echo", "remote-agent"],
-                    wait=True,
-                )
-            w1 = res1["worker"]
-            self.assertEqual(w1["status"], "exited")
-            self.assertEqual(w1["exit_code"], bad_rc)
-            self.assertIsNone(w1["exit_confirmed_at"])
-            self.assertEqual(res1["liveness"], "unverifiable")
-            self.assertFalse(res1["process_exited"])
-
-            # Plain release is refused.
-            with self.assertRaises(ConflictError):
-                self.wm.release_worker(w1["worker_id"])
-
-            # Plain retry is refused (both start_worker and create_dispatch).
-            with self.assertRaises(ConflictError) as ctx_s:
-                with mock.patch.dict(os.environ, {"PATH": patched_path}):
-                    self.wm.start_worker(
-                        task["task_id"],
-                        adapter="generic",
-                        host="fake-remote",
-                        workdir="/remote/work",
-                        command_template=["echo", "retry"],
-                        wait=True,
-                    )
-            self.assertEqual(ctx_s.exception.details.get("reason"), "prior_worker_not_confirmed_exited")
-
-            with self.assertRaises(ConflictError):
-                self.store.create_dispatch(task["task_id"])
-
-            # Audited override succeeds and records prior_worker_override + info message.
-            mode_file.write_text("0", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"PATH": patched_path}):
-                res2 = self.wm.start_worker(
-                    task["task_id"],
-                    adapter="generic",
-                    host="fake-remote",
-                    workdir="/remote/work",
-                    command_template=["echo", "retry-override"],
-                    override_prior_worker=True,
-                    wait=True,
-                )
-            self.assertTrue(res2["settled"])
-            self.assertTrue(res2["dispatch"]["prior_worker_override"])
-            self.assertEqual(res2["liveness"], "exited")
-            self.assertIsNotNone(res2["worker"]["exit_confirmed_at"])
-
-            # Once attempt 1 was explicitly overridden and attempt 2 exited cleanly (rc=0),
-            # a 3rd attempt does NOT require re-overriding attempt 1.
-            self.store.reopen_task(task["task_id"], notes="Fresh attempt after clean exit")
-            with mock.patch.dict(os.environ, {"PATH": patched_path}):
-                res3 = self.wm.start_worker(
-                    task["task_id"],
-                    adapter="generic",
-                    host="fake-remote",
-                    workdir="/remote/work",
-                    command_template=["echo", "attempt-3"],
-                    wait=True,
-                )
-            self.assertTrue(res3["settled"])
-            self.assertFalse(res3["dispatch"]["prior_worker_override"])
-
     def test_p0_02_case_d_abandoned_local_worker_preserves_nokill_and_blocks_retry(
         self,
     ) -> None:
@@ -837,6 +609,7 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
         run = self.store.create_run(name="P0-02 Case D", run_id="run-p02-case-d")
         t1_dir, b1 = self._brief("p02-ab-1")
         t1 = self.store.create_task(run["run_id"], "p02-ab-1", str(b1), task_dir=str(t1_dir))
+        freeze_report(self.store, t1["task_id"], read=True)
         pid1_file = t1_dir / "ab1.pid"
         s1 = self.wm.start_worker(
             t1["task_id"],
@@ -863,34 +636,18 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
 
         # release_worker must refuse even with force=True while local process is live!
         with self.assertRaises(ConflictError):
-            self.wm.release_worker(w1_id, force=True)
+            self.wm.release_worker(w1_id)
 
-        # Retry blocked without override, even after reopen_task!
-        self.store.reopen_task(t1["task_id"], notes="Try reopening while abandoned still live")
-        with self.assertRaises(ConflictError) as ctx_ab:
-            self.wm.start_worker(
-                t1["task_id"],
-                adapter="generic",
-                command_template=[sys.executable, "-c", "pass"],
-                wait=True,
-            )
-        self.assertEqual(ctx_ab.exception.details.get("reason"), "prior_worker_not_confirmed_exited")
-
-        # Retry WITH override succeeds while leaving the abandoned process untouched!
-        ov_res = self.wm.start_worker(
-            t1["task_id"],
-            adapter="generic",
-            command_template=[sys.executable, "-c", "print('override-ok')"],
-            override_prior_worker=True,
-            wait=True,
-        )
-        self.assertTrue(ov_res["settled"])
-        self.assertTrue(ov_res["dispatch"]["prior_worker_override"])
-        self.assertTrue(is_pid_alive(c1_pid), "Overriding retry must still not kill abandoned process")
+        with self.assertRaises(ConflictError):
+            self.store.reopen_task(t1["task_id"], notes="Process is still live")
+        with self.assertRaises(ConflictError):
+            self.wm.start_worker(t1["task_id"], adapter="generic", command_template=["/bin/true"])
+        self.assertTrue(is_pid_alive(c1_pid))
 
         # Once abandoned process exits externally, a non-overridden retry on another task succeeds directly.
         t2_dir, b2 = self._brief("p02-ab-2")
         t2 = self.store.create_task(run["run_id"], "p02-ab-2", str(b2), task_dir=str(t2_dir))
+        freeze_report(self.store, t2["task_id"], read=True)
         pid2_file = t2_dir / "ab2.pid"
         s2 = self.wm.start_worker(
             t2["task_id"],
@@ -912,13 +669,15 @@ class TestP002TerminationObligationAndRetryGuards(_Batch3BaseTest):
 
         terminate_process_group(c2_pid, c2_pid, grace_sec=1.0)
         self.assertFalse(is_pid_alive(c2_pid))
+        self.wm.refresh_worker(w2_id)
+        self._reject_and_release(s2["dispatch"])
         ok_after_exit = self.wm.start_worker(
             t2["task_id"],
             adapter="generic",
             command_template=[sys.executable, "-c", "print('after-exit')"],
             wait=True,
         )
-        self.assertTrue(ok_after_exit["settled"])
+        self.assertTrue(ok_after_exit["process_exited"])
         self.assertFalse(ok_after_exit["dispatch"]["prior_worker_override"])
         self.assertIsNotNone(self.store.get_worker(w2_id)["exit_confirmed_at"])
 
@@ -957,6 +716,7 @@ class TestP003PgidLivenessAndGrandchildTermination(_Batch3BaseTest):
         # Subcase 1: stop_worker escalates to SIGKILL when leader exits on SIGTERM leaving grandchild alive.
         t1_dir, b1 = self._brief("p03-stop-gc")
         t1 = self.store.create_task(run["run_id"], "p03-stop-gc", str(b1), task_dir=str(t1_dir))
+        freeze_report(self.store, t1["task_id"], read=True)
         l1_file, gc1_file = t1_dir / "l1.pid", t1_dir / "gc1.pid"
         s1 = self.wm.start_worker(
             t1["task_id"],
@@ -980,6 +740,7 @@ class TestP003PgidLivenessAndGrandchildTermination(_Batch3BaseTest):
         # Subcase 2: Supervisor hard timeout escalates to SIGKILL even after leader exits on SIGTERM.
         t2_dir, b2 = self._brief("p03-timeout-gc")
         t2 = self.store.create_task(run["run_id"], "p03-timeout-gc", str(b2), task_dir=str(t2_dir))
+        freeze_report(self.store, t2["task_id"], read=True)
         l2_file, gc2_file = t2_dir / "l2.pid", t2_dir / "gc2.pid"
         s2 = self.wm.start_worker(
             t2["task_id"],
@@ -993,7 +754,7 @@ class TestP003PgidLivenessAndGrandchildTermination(_Batch3BaseTest):
         self._extra_pids_to_kill.extend([l2_pid, gc2_pid])
 
         waited2 = self.wm.wait_worker(s2["worker"]["worker_id"], timeout_sec=10)
-        self.assertTrue(waited2["settled"])
+        self.assertFalse(waited2["settled"])
         self.assertTrue(waited2["process_exited"])
         self.assertFalse(waited2["termination_pending"])
         self.assertEqual(waited2["worker"]["status"], "timed_out")
@@ -1010,6 +771,7 @@ class TestP003PgidLivenessAndGrandchildTermination(_Batch3BaseTest):
         task = self.store.create_task(
             run["run_id"], "p03-norm-gc", str(brief), task_dir=str(t_dir)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         gc_file = t_dir / "norm_gc.pid"
         spawn_and_exit_script = textwrap.dedent(
             f"""
@@ -1062,10 +824,10 @@ class TestP003PgidLivenessAndGrandchildTermination(_Batch3BaseTest):
 
         # Both release(force=True) and create_dispatch must be blocked!
         with self.assertRaises(ConflictError):
-            self.wm.release_worker(wid, force=True)
+            self.wm.release_worker(wid)
         with self.assertRaises(ConflictError) as ctx_disp:
             self.store.create_dispatch(task["task_id"])
-        self.assertEqual(ctx_disp.exception.details.get("reason"), "prior_worker_not_confirmed_exited")
+        self.assertIn("active workspace claim", ctx_disp.exception.message)
 
         # stop_worker cleans up the lingering PGID grandchild and confirms exit.
         self.wm.stop_worker(wid, reason="Clean lingering grandchild")
@@ -1075,81 +837,9 @@ class TestP003PgidLivenessAndGrandchildTermination(_Batch3BaseTest):
         self.assertEqual(ref_after["liveness"], "exited")
         self.assertTrue(ref_after["process_exited"])
         self.assertIsNotNone(ref_after["worker"]["exit_confirmed_at"])
-        rel = self.wm.release_worker(wid)
+        self._reject_and_release(self.store.get_dispatch(wid.removeprefix("wrk-")))
+        rel = self.store.get_worker(wid)
         self.assertEqual(rel["status"], "released")
-
-    def test_p0_03_remote_python_timeout_fallback_kills_grandchild_when_leader_exits_on_sigterm(
-        self,
-    ) -> None:
-        """Remote Python timeout fallback escalates to SIGKILL on surviving PGID grandchild & exits 137."""
-        self.assertNotIn("'", _REMOTE_PYTHON_TIMEOUT_SCRIPT)
-        self.assertFalse(
-            is_confirmed_remote_exit({"termination_reason": "normal_exit", "exit_code": 124})
-        )
-        self.assertFalse(
-            _is_confirmed_remote_exit({"termination_reason": "normal_exit", "exit_code": 124})
-        )
-
-        py_only_bin = self.tmp_dir / "py_only_bin"
-        py_only_bin.mkdir(parents=True, exist_ok=True)
-        os.symlink(sys.executable, py_only_bin / "python3")
-
-        gc_file = self.tmp_dir / "remote_gc.pid"
-        wrapper_script = textwrap.dedent(
-            f"""
-            import os, pathlib, signal, subprocess, sys, time
-            gc_code = (
-                "import os, pathlib, signal, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                "pathlib.Path({str(gc_file)!r}).write_text(str(os.getpid())); "
-                "time.sleep(30)"
-            )
-            subprocess.Popen(
-                [sys.executable, "-c", gc_code],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            def _bye(_s, _f):
-                os._exit(0)
-            signal.signal(signal.SIGTERM, _bye)
-            time.sleep(30)
-            """
-        ).strip()
-
-        ssh_cmd = wrap_ssh_command(
-            "fakehost",
-            [sys.executable, "-c", wrapper_script],
-            workdir=str(self.tmp_dir),
-            env={},
-            timeout_sec=1,
-            env_path=str(py_only_bin),
-        )
-        remote_shell_script = ssh_cmd[-1]
-
-        # Run the generated remote script locally with PATH restricted to py_only_bin so
-        # timeout/gtimeout are absent and _REMOTE_PYTHON_TIMEOUT_SCRIPT executes.
-        proc = subprocess.run(
-            ["/bin/sh", "-c", remote_shell_script],
-            env={"PATH": str(py_only_bin)},
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertTrue(gc_file.exists(), "Grandchild should have started before timeout")
-        gc_pid = int(gc_file.read_text(encoding="utf-8").strip())
-        self._extra_pids_to_kill.append(gc_pid)
-        self.assertEqual(
-            proc.returncode,
-            137,
-            f"Expected 137 after SIGKILL escalation, got {proc.returncode}; stderr={proc.stderr!r}",
-        )
-        self.assertFalse(
-            is_pid_alive(gc_pid),
-            "Remote Python timeout fallback must SIGKILL surviving PGID grandchild after leader exits",
-        )
-        self.assertFalse(is_pgid_alive(gc_pid))
 
     def test_p0_03_linux_proc_stat_parser_and_pgid_listing_unit(self) -> None:
         """Unit test Linux /proc/<pid>/stat parsing, PGID filtering, and start token extraction."""
@@ -1329,13 +1019,14 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
             chk.execute("UPDATE dispatches SET prior_worker_override = 2 WHERE dispatch_id = 'd-spawn-fail'")
         chk.close()
 
-    def test_cli_override_prior_worker_and_status_list_fields(self) -> None:
-        """CLI exposes --override-prior-worker, dispatch show override line, and pgid_alive/process_exited."""
+    def test_cli_reports_unverifiable_worker_without_override(self) -> None:
+        """Unverifiable exit cannot be bypassed from the CLI."""
         _, run, _, _ = self._run_cli("run", "create", "--name", "CLI Batch3")
         t_dir, brief = self._brief("cli-b3")
         _, task, _, _ = self._run_cli(
             "task", "create", "--run", run["run_id"], "--slug", "cli-b3", "--brief", str(brief)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         # Seed a supervisor_crashed unverifiable prior worker directly in store.
         d1 = self.store.create_dispatch(task["task_id"])
         w1 = self.store.register_worker(
@@ -1349,13 +1040,11 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         self.store.settle_worker_and_dispatch(
             w1["worker_id"],
             "exited",
-            dispatch_status="failed",
             allowed_from=("starting",),
             termination_reason="supervisor_crashed",
             termination_pending=False,
             exit_confirmed_at=None,
             last_failure="Supervisor crashed",
-            increment_failure=True,
         )
 
         # worker status and worker list report pgid_alive, process_exited, liveness='unverifiable'.
@@ -1371,56 +1060,17 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         self.assertEqual(wlist["workers"][0]["liveness"], "unverifiable")
         self.assertFalse(wlist["workers"][0]["pgid_alive"])
 
-        # dispatch create WITHOUT --override-prior-worker fails with ConflictError.
-        rc_fail, err_obj, _, _ = self._run_cli(
-            "dispatch", "create", "--task", task["task_id"], expect_ok=False
+        refused, details, _, _ = self._run_cli(
+            "dispatch", "create", "--task", task["task_id"], expect_ok=False,
         )
-        self.assertNotEqual(rc_fail, 0)
-        assert err_obj is not None
-        self.assertEqual(
-            err_obj["error"]["details"].get("reason"), "prior_worker_not_confirmed_exited"
+        self.assertEqual(refused, 5)
+        self.assertEqual(details["error"]["code"], "conflict")
+        removed, _, _, _ = self._run_cli(
+            "worker", "start", "--task", task["task_id"], "--agent", "generic",
+            "--override-prior-worker", expect_ok=False,
         )
-
-        # worker start WITH --override-prior-worker succeeds.
-        _, started, _, _ = self._run_cli(
-            "worker",
-            "start",
-            "--task",
-            task["task_id"],
-            "--agent",
-            "generic",
-            "--override-prior-worker",
-            "--wait",
-            "--",
-            sys.executable,
-            "-c",
-            "print('cli-override-ok')",
-        )
-        assert started is not None
-        self.assertTrue(started["settled"])
-        self.assertTrue(started["process_exited"])
-        self.assertTrue(started["dispatch"]["prior_worker_override"])
-
-        # Human output of `dispatch show` mentions Prior Worker Override: YES.
-        proc_human = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "mao",
-                "--state-dir",
-                str(self.state_dir),
-                "dispatch",
-                "show",
-                started["dispatch"]["dispatch_id"],
-            ],
-            cwd=str(self.tmp_dir),
-            env=_clean_env(),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(proc_human.returncode, 0, proc_human.stderr)
-        self.assertIn("Prior Worker Override: YES", proc_human.stdout)
+        self.assertEqual(removed, 2)
+        self.assertEqual(len(self.store.list_dispatches(task_id=task["task_id"])), 1)
 
     def _run_cli_for_state(
         self,
@@ -1690,11 +1340,9 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         assert wlist is not None
         self.assertEqual(len(wlist["workers"]), 4)
 
-        _, st_amb, _, _ = self._run_cli_for_state(bricked_dir, "worker", "status", "wrk-amb")
-        assert st_amb is not None
-        self.assertEqual(st_amb["liveness"], "unverifiable")
-        self.assertIsNone(st_amb["worker"]["exit_confirmed_at"])
-        self.assertFalse(st_amb["worker"]["termination_pending"])
+        code, error, _, _ = self._run_cli_for_state(bricked_dir, "worker", "status", "wrk-amb", expect_ok=False)
+        self.assertEqual(code, 5)
+        self.assertIn("--state-dir", error["error"]["message"])
 
         _, chk_res, _, _ = self._run_cli_for_state(bricked_dir, "check")
         assert chk_res is not None
@@ -1812,9 +1460,9 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         assert wlist is not None
         self.assertEqual(len(wlist["workers"]), 2)
 
-        _, st1, _, _ = self._run_cli_for_state(v4_dir, "worker", "status", "wrk-v4-1")
-        assert st1 is not None
-        self.assertEqual(st1["liveness"], "exited")
+        rc, err, _, _ = self._run_cli_for_state(v4_dir, "worker", "status", "wrk-v4-1", expect_ok=False)
+        self.assertEqual(rc, 5)
+        self.assertIn("--state-dir", err["error"]["message"])
 
         _, chk_out, _, _ = self._run_cli_for_state(v4_dir, "check", "--run", "run-v4")
         assert chk_out is not None
@@ -1837,11 +1485,8 @@ class TestBatch3SchemaV6MigrationsAndCLI(_Batch3BaseTest):
         self.assertEqual(store.get_worker("wrk-v4-2")["exit_confirmed_at"], now)
         self.assertFalse(store.get_worker("wrk-v4-2")["termination_pending"])
 
-        # Retry on spawn_failed migrated task works without needing override because exit_confirmed_at was backfilled.
-        d_retry = store.create_dispatch("t-v4-2")
-        self.assertEqual(d_retry["attempt"], 2)
-        self.assertRegex(d_retry["launch_token"], r"^[0-9a-f]{32}$")
-        self.assertEqual(d_retry["upstream_dispatches"], {"t-v4-1": "d-v4-1"})
+        with self.assertRaisesRegex(ConflictError, "--state-dir"):
+            store.create_dispatch("t-v4-2")
 
     def test_v2_to_v6_migration_preserves_rows_and_cli_works(self) -> None:
         """Migrating a genuine v2-shape DB directly to v6 adds all columns/constraints/indexes cleanly."""

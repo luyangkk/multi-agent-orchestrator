@@ -1,9 +1,9 @@
-# Workflows: outcome-v2 and Advanced one-v1
+# Dispatch and Acceptance Workflows
 
 This guide covers the two multi-step workflows beyond the single-task quickstart in [README.md](../README.md):
 
 1. **[outcome-v2 Workflows](#outcome-v2-workflows)** — Structured settlement with frozen `TaskSpec` contracts, independent observation and review, `coding` Git worktrees, the Codex `read-only` exception, and controlled external effects.
-2. **[Advanced one-v1 Coordinator Workflow](#advanced-one-v1-coordinator-workflow)** — Multi-task runs with DAG dependencies, decision gates, SSH placement, polling, receipts, verification, and retry / circuit-breaker recovery.
+2. **[Multi-Task Coordinator Workflow](#multi-task-coordinator-workflow)** — Multi-task runs with DAG dependencies, decision gates, SSH placement, polling, receipts, verification, and retry / circuit-breaker recovery.
 
 For all 24 top-level commands and global options, see the [CLI Command Reference](cli-reference.md). For internal state machines and schemas, see [Architecture](architecture.md). For contract compilation, model-proposed plans, and scoped context bundles, see [Adaptive Workflows](adaptive-workflows.md).
 
@@ -13,7 +13,7 @@ For all 24 top-level commands and global options, see the [CLI Command Reference
 
 ### Single-Task Entry Point and 6-Step Acceptance
 
-Check for `one-v2` in `mao --version --json` before launching. This checkout uses `outcome-v2` for all `dispatch one` calls. The explicit flag below also selects it on v0.3.1.
+Check for `one-v2` in `mao --version --json` before launching. All new dispatches use `outcome-v2`.
 
 ```bash
 mao dispatch one --protocol outcome-v2 --agent codex --profile report \
@@ -38,9 +38,25 @@ Use `subject_digest` from the first `outcome show` and `candidate_seal` from the
 
 `mao task profile list` shows the eight portable templates. Render a TaskSpec with `mao task profile render coding --workspace-id "$WORKSPACE_ID"`, register the matching `git_worktree` workspace, and save the rendered JSON with `mao task spec set "$TASK_ID" --file spec.json`. Keep the brief in the task directory and write the deliverable and outcome declaration inside the checkout. Start with `mao worker start --protocol outcome-v2 --workspace-id "$WORKSPACE_ID" --task "$TASK_ID" --agent codex`. For writable local launches with Codex, Claude, or agy, MAO creates `<state_dir>/protocols/<dispatch_id>/` for the token-bound receipt. The launch output reports `receipt_file`. Use this explicit workspace flow for coding and for tasks that need additional checks or effects. `mao outcome providers --json` shows the available providers.
 
-### Run on a remote execution host
+### Managed SSH report dispatch
 
-Use SSH to run MAO on the execution host, keeping the supervisor, workspace, observations and state directory on that host. From MAO's point of view this is a local v2 dispatch. After a disconnect, reconnect and use the same state directory and request ID to inspect or replay an uncertain start. Do not treat a lost SSH session as confirmed worker exit. This does not share a DAG across hosts; `worker start --host` has not yet been migrated to v2.
+Configure an SSH alias with non-interactive authentication and a verified host key in `known_hosts`. Install a MAO build with managed SSH support on the execution host and make the selected agent available in its non-interactive PATH. Supply an absolute `--remote-mao` path when that PATH does not contain `mao`. Give each execution host a durable remote state root writable by its SSH account.
+
+On the coordinator, create a ready task with a local brief and freeze a `report` TaskSpec with a workspace ID. The coordinator registers the task's local directory for its claim. The execution host creates a private workspace and state directory below the remote root for each attempt. The writable deliverable is a single non-empty UTF-8 `result.md` of at most 128 KiB.
+
+```bash
+mao task profile render report --workspace-id "$WORKSPACE_ID" > report-spec.json
+mao task spec set "$TASK_ID" --file report-spec.json --json
+mao dispatch ssh --task "$TASK_ID" --agent codex --host "$SSH_ALIAS" \
+  --remote-root "$REMOTE_ROOT" --request-id "$REQUEST_ID" --json
+mao worker status "$DISPATCH_ID" --json
+```
+
+Read the dispatch ID from the response or error details. After a lost reply, inspect it with `worker status` and replay the same `dispatch ssh` request ID with the same arguments. The coordinator records the execution identity before sending the launch. Replay requires that same executor record. The execution host supervises the worker independently of SSH and reports its confirmed exit. Use `worker stop "$DISPATCH_ID"` to stop the remote worker and verify its exit before rejecting the attempt.
+
+After confirmed exit, ingest and observe from the coordinator. Check the report text against the task and record the independent review against the shown subject digest. Follow the [standard outcome-v2 acceptance steps](#single-task-entry-point-and-6-step-acceptance) and read the report using `mao dispatch report "$DISPATCH_ID" --json` after observation. Run `dispatch finish` from the coordinator with the current seal. It submits the finish to the execution host, then records that same settlement and report in the coordinator's DAG. If the finish reply is lost, retry with the same seal and notes. An accepted report can be read from the coordinator without reconnecting.
+
+This path supports ordinary run/task DAGs and the managed Claude, agy, and Codex adapters. For a host-local workflow, invoke the local outcome-v2 commands over SSH on the execution host.
 
 ### Read-Only Exception (Codex `--sandbox read-only`)
 
@@ -52,80 +68,32 @@ For a TaskSpec effect, a live worker with authorized state access can propose an
 
 ---
 
-## Advanced one-v1 Coordinator Workflow
+## Multi-Task Coordinator Workflow
 
-The short `one` flow is enough for one local task. The run/task/worker workflow below adds DAG dependencies, decision gates, SSH placement, retries, and lower-level lifecycle control.
+Create each task with a brief in its own directory. Use `--depends-on "$UPSTREAM_TASK_ID"` on tasks that consume an upstream deliverable. The downstream task becomes ready when the upstream dispatch finishes with its current seal.
 
 ```bash
-# 1. Create a run
-mao run create --name "q4-treasury" --objective "Analyze Q4 US Treasury flows" --json
-
-# 2. Create a fresh per-task directory and write the task brief before launching
-mkdir -p ~/workspace/tasks/us-treasury
-cat <<'EOF' > ~/workspace/tasks/us-treasury/TASK.md
-# Task Brief: US Treasury Flows (2026-12-14)
-- Write deliverable to: result.md (skeleton first, fill one section at a time)
-- Section budgets: Summary (150w), Flows (300w), Risks (200w)
-- Cite primary sources for every figure, or mark [unverified]
-- Write completion receipt JSON to: <dispatch_id>.receipt.json
-EOF
-
-# 3. Register the task (with optional DAG dependencies via --depends-on)
-mao task create \
-  --run <run_id> \
-  --slug us-treasury \
-  --brief ~/workspace/tasks/us-treasury/TASK.md \
-  --result-file ~/workspace/tasks/us-treasury/result.md \
-  --json
-
-mao task ready --run <run_id> --json
-
-# 4. (Optional) Gate high-impact choices before starting work
-mao gate create \
-  --task <task_id> \
-  --category permissions \
-  --question "Approve read-only web fetch for primary Treasury TIC tables?" \
-  --options "approve,reject" \
-  --json
-
-mao gate resolve <gate_id> --resolution approve --notes "User approved" --json
-
-# 5. Launch a headless worker locally or over SSH (use --dry-run to inspect; add --prompt-prefix "/boost" for slash-command modes)
-mao worker start \
-  --task <task_id> \
-  --agent claude \
-  --host local \
-  --timeout 1800 \
-  --stall-timeout 300 \
-  --request-id req-launch-01 \
-  --json
-
-# 6. Monitor inbox events and worker progress (refreshes liveness/stalls automatically)
-mao check --run <run_id> --wait --timeout 60 --limit 20 --json
-mao worker status <worker_id> --json
-mao worker read <worker_id> --cursor 0 --max-bytes 65536 --json
-
-# 7. Record or ingest the completion receipt (local workers: auto-ingested from <task_dir>/<dispatch_id>.receipt.json on exit;
-#    SSH workers: retrieve the original receipt file from the remote host and ingest it — never fabricate a success receipt)
-mao receipt show <dispatch_id> --json
-# Or manually ingest / record if needed:
-# mao receipt ingest --dispatch <dispatch_id> --file ~/workspace/tasks/us-treasury/<dispatch_id>.receipt.json --json
-# mao receipt record --dispatch <dispatch_id> --outcome succeeded --summary "Done" --files-changed result.md --json
-
-# 8. Verify after reading result.md and checking primary sources
-mao receipt verify <dispatch_id> --status verified --notes "Primary TIC data checked" --json
-mao task verify <task_id> --status verified --notes "Within word budget; sources confirmed" --json
-
-# 9. Release the worker and complete (or stop) the run
-mao worker release <worker_id> --json
-mao run complete <run_id> --json
+mao run create --name "Quarterly analysis" --json
+mao task create --run "$RUN_ID" --slug analysis --brief "$TASK_DIR/TASK.md" \
+  --result-file "$TASK_DIR/result.md" --json
+mao task ready --run "$RUN_ID" --json
+mao workspace register "$WORKSPACE_ID" --kind task_dir --root "$TASK_DIR" --json
+mao task profile render report --workspace-id "$WORKSPACE_ID" > report-spec.json
+mao task spec set "$TASK_ID" --file report-spec.json --json
+mao worker start --task "$TASK_ID" --agent claude --request-id launch-analysis-01 --json
 ```
 
-### Retries, Stall Recovery, and Circuit Breaker
+If launch requires a decision, create a blocking gate with `mao gate create --task "$TASK_ID" --category permissions --question "Approve use of the source data?" --options approve,reject`. Record the decision using `mao gate resolve "$GATE_ID" --resolution approve --notes "Approved for this task"`.
 
-If a worker stalls or aborts early, inspect logs with `mao worker read`, stop it with `mao worker stop <worker_id>` (or fence an unreachable process without killing via `mao worker abandon <worker_id>`), fix the root cause in `TASK.md` or permissions, and re-dispatch with `--retry-of <prev_dispatch_id> --changes "..."` reusing the same `task_dir`. After 3 consecutive infrastructure/start/timeout/unverified failures in a local retry chain, the dispatch trips `circuit_broken` (remote SSH attempts that stay `unverified` keep that status and block retry until the original receipt is retrieved and ingested); fix the underlying issue and run `mao task reopen <task_id> --notes "..."` before starting a fresh series.
+To record a dispatch before launch, use `mao dispatch create --task "$TASK_ID" --request-id "$CREATE_REQUEST_ID"`. Pass the returned `--dispatch-id` to `worker start`. The worker uses that attempt's frozen TaskSpec and workspace.
 
----
+Monitor with `mao check --run "$RUN_ID"` and `mao worker status "$DISPATCH_ID"`. Follow the [acceptance steps](#single-task-entry-point-and-6-step-acceptance) after confirmed exit. Then use `mao task ready` to find newly ready tasks and `mao run complete "$RUN_ID"` after all tasks are accepted.
+
+### Retries and stall recovery
+
+Read local logs with `mao worker read "$DISPATCH_ID" --cursor 0 --max-bytes 65536`. Stop a stalled worker with `mao worker stop "$DISPATCH_ID"`. After confirmed exit, record `mao dispatch reject "$DISPATCH_ID" --reason "Describe the reason"` and release the attempt's workspace claim with `mao workspace release "$WORKSPACE_ID" --dispatch "$DISPATCH_ID" --generation "$GENERATION"`. Retry with `worker start --retry-of "$DISPATCH_ID" --changes "Describe the fix"`. After three consecutive operational failures, rejection trips the circuit breaker. Correct the issue and use `mao task reopen "$TASK_ID" --notes "Describe the fix"` to start a new retry series.
+
+For a managed SSH report, stop and inspect the worker from the coordinator using the dispatch ID. If the connection drops, reconnect to the same attempt to confirm exit and settle it. SSH attempts have separate workspaces.
 
 ## See Also
 

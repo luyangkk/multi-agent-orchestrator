@@ -15,6 +15,7 @@ from mao.errors import ConflictError, MaoError, ValidationError
 from mao.models import SCHEMA_VERSION
 from mao.routing_data import effective_node, validate_site
 from mao.selector import plan
+from tests.dispatch_fixtures import archived_dispatch, archived_receipt
 from tests.test_general_routing import RoutingTest
 from tests.test_selector import BUILD, JUDGE, add, pair, requirement
 
@@ -216,8 +217,8 @@ class MigrationTest(RoutingTest):
         store = MaoStore(self.state)
         store.create_run("legacy", run_id="run")
         task = store.create_task("run", "legacy", "TASK.md")
-        store.create_dispatch(task["task_id"], dispatch_id="existing")
-        store.record_receipt("existing", "succeeded", "legacy receipt")
+        archived_dispatch(store, task["task_id"], dispatch_id="existing")
+        archived_receipt(store, "existing", "succeeded", "legacy receipt")
         store.create_pool("old", 2)
         store.reserve_pool("old", "plan")
         self.copy = self.root / "copy"

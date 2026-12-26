@@ -19,8 +19,9 @@ from mao import registry
 from mao.db import MaoStore, _SCHEMA_STATEMENTS
 from mao.errors import ConflictError, MaoError
 from mao.models import DEFAULT_STALL_TIMEOUT_SEC, DEFAULT_TIMEOUT_SEC, SCHEMA_VERSION
-from mao.worker import _SPAWNED_SUPERVISORS
 from mao.worktrees import claim_worktree, retain_worktree
+from mao.task_profiles import render_profile
+from tests.dispatch_fixtures import archived_attribution, archived_dispatch, archived_receipt, archived_worker
 from tests.test_general_routing import RoutingTest
 from tests.test_selector import BUILD, add, empty
 
@@ -332,7 +333,7 @@ class WorktreeIsolationTest(RoutingTest):
         )
         wt_path = Path(wt["worktree_path"])
         t1, _ = self._new_task("wt-c")
-        d1 = self.store.create_dispatch(t1, dispatch_id="wt-c-01")["dispatch_id"]
+        d1 = archived_dispatch(self.store, t1, dispatch_id="wt-c-01")["dispatch_id"]
         spec_path = self.root / "wt-contract-spec.json"
         spec_path.write_text(
             json.dumps(
@@ -357,7 +358,7 @@ class WorktreeIsolationTest(RoutingTest):
             "--root", str(wt_path), "--spec-file", str(spec_path),
         )
         (wt_path / "done.txt").write_text("ok\n", encoding="utf-8")
-        self.store.record_receipt(d1, "succeeded", "completed in worktree")
+        archived_receipt(self.store, d1, summary="completed in worktree")
         verified = self.cli("contract", "verify", "c-wt", "--dispatch", d1)
         self.assertEqual(verified["verdict"], "verified")
 
@@ -367,123 +368,52 @@ class WorktreeIsolationTest(RoutingTest):
         self.assertEqual(rechecked["verdict"], "unverified")
         self.assertIn("tree_drift", rechecked["reasons"])
 
-    def test_worker_start_worktree_validation_and_lifecycle(self):
+    def _bind_checkout(self, task_id, workspace_id, worktree_path, *, writable=False):
+        self.store.register_workspace(workspace_id, "git_worktree", str(worktree_path))
+        spec = render_profile("coding", workspace_id)
+        if not writable:
+            spec.pop("profile")
+            spec["workspace"]["access"] = "read"
+        return self.store.set_task_spec(task_id, spec)
+
+    def test_worker_uses_frozen_checkout_and_keeps_claim_after_exit(self):
         wt = self.cli(
             "worktree", "create", "--id", "wt-wrk", "--repo", str(self.repo),
             "--path", str(self.wt_base / "wt-wrk"), "--branch", "feat-wrk",
         )
-        wt_path = wt["worktree_path"]
-        t1, _ = self._new_task("wt-run-1")
-        t2, _ = self._new_task("wt-run-2")
+        workspace = wt["worktree_path"]
+        first, _ = self._new_task("wt-run-1")
+        second, _ = self._new_task("wt-run-2")
+        for task_id in (first, second):
+            self._bind_checkout(task_id, "wt-wrk", workspace)
+        vargs = ("--agent", "generic", "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass")
+        dry = self.cli("worker", "start", "--task", first, "--dry-run", *vargs)
+        self.assertEqual(dry["launch_spec"]["workdir"], workspace)
+        self.assertEqual(self.store.get_workspace("wt-wrk")["claims"], [])
+        self.cli("worker", "start", "--task", first, "--workdir", str(self.root), "--dry-run", *vargs, code=5)
+        started = self.cli("worker", "start", "--task", first, "--wait", *vargs)
+        dispatch = started["dispatch"]
+        key = dispatch["dispatch_id"]
+        self.assertTrue(started["process_exited"])
+        self.assertEqual(dispatch["status"], "unverified")
+        self.cli("worker", "start", "--task", second, *vargs, code=5)
+        self.cli("worktree", "remove", "wt-wrk", "--confirm", code=5)
+        self.cli("worktree", "claim", "wt-wrk", "--task", second, code=5)
+        self.cli("dispatch", "reject", key, "--reason", "Finish the fixture")
+        self.cli("workspace", "release", "wt-wrk", "--dispatch", key, "--generation", str(dispatch["generation"]))
+        claimed = self.cli("worktree", "claim", "wt-wrk", "--task", second)
+        self.assertEqual(claimed["status"], "active")
+        self.assertEqual(self.store.list_dispatches(task_id=second), [])
 
-        # Remote host and conflicting --workdir rejected.
-        err_rem = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic", "--host", "remote-host",
-            "--worktree", "wt-wrk", "--dry-run", "--cmd", "true", code=2,
-        )
-        self.assertEqual(err_rem["details"]["reason"], "remote_not_supported")
-        err_wd = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic", "--workdir", str(self.root),
-            "--worktree", "wt-wrk", "--dry-run", "--cmd", "true", code=2,
-        )
-        self.assertEqual(err_wd["details"]["reason"], "workdir_conflict")
-
-        # Dry-run previews worktree workdir with zero claim side effects.
-        dry = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic",
-            "--worktree", "wt-wrk", "--dry-run", "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass",
-        )
-        self.assertEqual(dry["launch_spec"]["workdir"], wt_path)
-        self.assertIsNone(self.cli("worktree", "show", "wt-wrk")["active_claim"])
-
-        # Real local generic worker running inside worktree writes receipt and exits 0.
-        script = (
-            "import json, os; from pathlib import Path; "
-            f"assert Path.cwd().resolve() == Path({wt_path!r}).resolve(); "
-            "Path(os.environ['MAO_RECEIPT_FILE']).write_text(json.dumps({"
-            "'dispatch_id': os.environ['MAO_DISPATCH_ID'], "
-            "'launch_token': os.environ['MAO_LAUNCH_TOKEN'], "
-            "'outcome': 'succeeded', 'summary': 'ok', 'files_changed': [], 'remaining_work': ''"
-            "}))"
-        )
-        started = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic",
-            "--worktree", "wt-wrk", "--wait", "--timeout", "30",
-            "--cmd", sys.executable, "--cmd=-c", "--cmd", script,
-        )
-        self.assertTrue(started["settled"])
-        self.assertEqual(started["dispatch"]["status"], "completed")
-        # Claim is retained after exit until coordinator runs `worker release` (or explicit `worktree release`).
-        wt_after_exit = self.cli("worktree", "show", "wt-wrk")
-        self.assertIsNotNone(wt_after_exit["active_claim"])
-        self.assertEqual(wt_after_exit["active_claim"]["owner_dispatch_id"], started["dispatch"]["dispatch_id"])
-
-        # Competing task cannot start on the same worktree before release (and leaves no orphan dispatch).
-        err_busy = self.cli(
-            "worker", "start", "--task", t2, "--agent", "generic",
-            "--worktree", "wt-wrk", "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass", code=5,
-        )
-        self.assertEqual(err_busy["details"]["reason"], "worktree_already_claimed")
-        self.assertEqual(self.store.list_dispatches(task_id=t2), [])
-
-        # Releasing the confirmed-exited worker releases the worktree claim automatically.
-        self.cli("worker", "release", started["worker"]["worker_id"])
-        self.assertIsNone(self.cli("worktree", "show", "wt-wrk")["active_claim"])
-
-    def test_w1_live_and_unverifiable_bound_writer_cannot_be_released(self):
+    def test_archived_unverifiable_worktree_writer_cannot_be_released(self):
         self.cli(
             "worktree", "create", "--id", "wt-w1", "--repo", str(self.repo),
             "--path", str(self.wt_base / "wt-w1"), "--branch", "feat-w1",
         )
-        t1, _ = self._new_task("w1-live")
-        started = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic",
-            "--worktree", "wt-w1", "--timeout", "30",
-            "--cmd", sys.executable, "--cmd=-c", "--cmd", "import time; time.sleep(30)",
-        )
-        worker_id = started["worker"]["worker_id"]
-        disp_id = started["dispatch"]["dispatch_id"]
-        sup_pid = started["worker"]["supervisor_pid"]
-        try:
-            st_live = self.cli("worker", "status", worker_id)
-            self.assertEqual(st_live["liveness"], "live")
-
-            # Matching-owner release MUST refuse while bound worker is live!
-            err_match = self.cli(
-                "worktree", "release", "wt-w1", "--task", t1, "--dispatch", disp_id, code=5
-            )
-            self.assertEqual(err_match["details"]["reason"], "bound_worker_live")
-
-            # Mark-stale + --stale release MUST ALSO refuse while bound worker is live!
-            self.cli("worktree", "mark-stale", "wt-w1", "--reason", "operator marked stale")
-            err_stale = self.cli(
-                "worktree", "release", "wt-w1", "--stale", "--reason", "attempted force release", code=5
-            )
-            self.assertEqual(err_stale["details"]["reason"], "bound_worker_live")
-        finally:
-            self.cli("worker", "stop", worker_id)
-            self.cli("worker", "status", worker_id)
-
-        self.assertNotIn(sup_pid, _SPAWNED_SUPERVISORS)
-
-        # After confirmed stop/exit, stale release succeeds.
-        rel_ok = self.cli("worktree", "release", "wt-w1", "--stale", "--reason", "confirmed exited")
-        self.assertEqual(rel_ok["status"], "released")
-
         # Uncertain/unverifiable bound worker remains fenced even after mark-stale.
         t2, _ = self._new_task("w1-uncertain")
-        d2 = self.store.create_dispatch(t2, dispatch_id="w1-unc-01")["dispatch_id"]
-        self.store.register_worker(
-            d2,
-            adapter="generic",
-            host="local",
-            workdir=str(self.wt_base / "wt-w1"),
-            command=[sys.executable, "-c", "pass"],
-            log_file=str(self.root / "w1-unc.log"),
-            status="exited",
-            pid=None,
-            pgid=None,
-        )
+        d2 = archived_dispatch(self.store, t2, dispatch_id="w1-unc-01")["dispatch_id"]
+        archived_worker(self.store, d2)
         with closing(sqlite3.connect(self.store.db_path)) as conn:
             conn.execute(
                 "UPDATE workers SET termination_reason = 'supervisor_crashed', exit_confirmed_at = NULL "
@@ -498,42 +428,20 @@ class WorktreeIsolationTest(RoutingTest):
         )
         self.assertEqual(err_unc["details"]["reason"], "bound_worker_unverifiable")
 
-    def test_f2_worker_release_preserves_replacement_claims_on_same_and_other_worktrees(self):
-        for target in ("same", "other"):
-            with self.subTest(target=target):
-                worktree_id = f"wt-f2-{target}"
-                self.cli(
-                    "worktree", "create", "--id", worktree_id, "--repo", str(self.repo),
-                    "--path", str(self.wt_base / worktree_id), "--branch", f"feat-f2-{target}",
-                )
-                task_id, _ = self._new_task(f"f2-{target}")
-                started = self.cli(
-                    "worker", "start", "--task", task_id, "--agent", "generic",
-                    "--worktree", worktree_id, "--wait", "--timeout", "30",
-                    "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass",
-                )
-                owner_args = ("--task", task_id, "--dispatch", started["dispatch"]["dispatch_id"])
-                old = self.cli("worktree", "release", worktree_id, *owner_args)
-                replacement_id = worktree_id
-                if target == "other":
-                    replacement_id = "wt-f2-replacement"
-                    self.cli(
-                        "worktree", "create", "--id", replacement_id, "--repo", str(self.repo),
-                        "--path", str(self.wt_base / replacement_id), "--branch", "feat-f2-replacement",
-                    )
-                replacement = self.cli("worktree", "claim", replacement_id, *owner_args)
-                self.assertNotEqual(replacement["claim_id"], old["claim_id"])
-                worker_id = started["worker"]["worker_id"]
-                self.cli("worker", "release", worker_id)
-                self.cli("worker", "release", worker_id)
-                shown = self.cli("worktree", "show", replacement_id)
-                self.assertIsNotNone(shown["active_claim"])
-                self.assertEqual(shown["active_claim"]["claim_id"], replacement["claim_id"])
-                err = self.cli("worktree", "release", replacement_id, "--stale",
-                               "--reason", "worker exited", code=5)
-                self.assertEqual(err["details"]["reason"], "claim_not_stale")
-                self.cli("worktree", "remove", replacement_id, "--confirm", code=5)
-                self.assertTrue(Path(shown["worktree_path"]).is_dir())
+    def test_outcome_settlement_leaves_other_worktree_claims_alone(self):
+        self.cli(
+            "worktree", "create", "--id", "manual", "--repo", str(self.repo),
+            "--path", str(self.wt_base / "manual"), "--branch", "feat-manual",
+        )
+        task_id, _ = self._new_task("other-claim")
+        from tests.dispatch_fixtures import finish_report, new_dispatch
+
+        dispatch = new_dispatch(self.store, task_id)
+        claim = self.cli("worktree", "claim", "manual", "--task", task_id, "--dispatch", dispatch["dispatch_id"])
+        finish_report(self.store, dispatch)
+        shown = self.cli("worktree", "show", "manual")
+        self.assertEqual(shown["active_claim"]["claim_id"], claim["claim_id"])
+        self.cli("worktree", "remove", "manual", "--confirm", code=5)
 
     def test_f2_draft_migration_leaves_unbound_claim_for_explicit_release(self):
         wt = self.cli(
@@ -541,63 +449,20 @@ class WorktreeIsolationTest(RoutingTest):
             "--path", str(self.wt_base / "wt-f2-draft"), "--branch", "feat-f2-draft",
         )
         task_id, _ = self._new_task("f2-draft")
-        dispatch_id = self.store.create_dispatch(task_id)["dispatch_id"]
-        worker = self.store.register_worker(
-            dispatch_id, adapter="generic", host="local", workdir=wt["worktree_path"],
-            command=[sys.executable, "-c", "pass"], log_file=str(self.root / "draft.log"),
-            status="exited",
-        )
-        self.store.confirm_worker_exit(worker["worker_id"])
+        dispatch_id = archived_dispatch(self.store, task_id)["dispatch_id"]
+        worker = archived_worker(self.store, dispatch_id)
+        with self.store._connect(write=True) as conn:
+            conn.execute("UPDATE workers SET workdir = ?, exit_confirmed_at = created_at WHERE worker_id = ?",
+                         (wt["worktree_path"], worker["worker_id"]))
         owner_args = ("--task", task_id, "--dispatch", dispatch_id)
         claim = self.cli("worktree", "claim", "wt-f2-draft", *owner_args)
         self.rebuild_draft_table(self.store, "workers", "worktree_claim_id")
         self.store = MaoStore(self.state)
 
-        self.cli("worker", "release", worker["worker_id"])
+        self.cli("worker", "release", worker["worker_id"], code=5)
         shown = self.cli("worktree", "show", "wt-f2-draft")
         self.assertEqual(shown["active_claim"]["claim_id"], claim["claim_id"])
         self.assertEqual(self.cli("worktree", "release", "wt-f2-draft", *owner_args)["status"], "released")
-
-    def test_f2_spawn_and_stale_settlement_only_update_the_launch_claim(self):
-        from mao.worker import WorkerManager
-
-        class AbortLaunch(Exception):
-            pass
-
-        for stale in (False, True):
-            with self.subTest(stale=stale):
-                bound = f"wt-f2-bound-{stale}"
-                manual = f"wt-f2-manual-{stale}"
-                for worktree_id in (bound, manual):
-                    self.cli(
-                        "worktree", "create", "--id", worktree_id, "--repo", str(self.repo),
-                        "--path", str(self.wt_base / worktree_id), "--branch", f"feat-{worktree_id}",
-                    )
-                task_id, _ = self._new_task(f"f2-settle-{stale}")
-
-                def settle_before_spawn(worker, dispatch, _spec):
-                    claim_worktree(self.store, manual, task_id=task_id, dispatch_id=dispatch["dispatch_id"])
-                    reasons = ({"mark_worktree_stale_reason": "startup_timeout"} if stale else
-                               {"release_worktree_reason": "worker_spawn_failed"})
-                    result = self.store.settle_worker_and_dispatch(
-                        worker["worker_id"], "exited", dispatch_status="failed", **reasons,
-                    )
-                    self.assertTrue(result["claimed_worker"])
-                    raise AbortLaunch()
-
-                with self.assertRaises(AbortLaunch):
-                    WorkerManager(self.store).start_worker(
-                        task_id, adapter="generic", worktree_id=bound,
-                        command_template=[sys.executable, "-c", "pass"],
-                        on_worker_registered=settle_before_spawn,
-                    )
-                bound_state = self.cli("worktree", "show", bound)
-                self.assertIsNone(bound_state["active_claim"])
-                with self.store._connect() as conn:
-                    self.assertEqual(conn.execute(
-                        "SELECT status FROM worktree_claims WHERE worktree_id = ?", (bound,),
-                    ).fetchone()[0], "stale" if stale else "released")
-                self.assertIsNotNone(self.cli("worktree", "show", manual)["active_claim"])
 
     def test_w2_remove_commits_removing_state_blocking_concurrent_claim_and_retain(self):
         self.cli(
@@ -644,11 +509,6 @@ class WorktreeIsolationTest(RoutingTest):
         wt_path.rename(moved)
         wt_path.symlink_to(self.repo)
         t1, _ = self._new_task("w3-sym-task")
-        err_dry = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic",
-            "--worktree", "wt-w3-sym", "--dry-run", "--cmd", "true", code=7,
-        )
-        self.assertEqual(err_dry["details"]["reason"], "symlink_escape")
         err_cl = self.cli("worktree", "claim", "wt-w3-sym", "--task", t1, code=7)
         self.assertEqual(err_cl["details"]["reason"], "symlink_escape")
         err_rm = self.cli("worktree", "remove", "wt-w3-sym", "--confirm", code=7)
@@ -769,27 +629,26 @@ class WorktreeIsolationTest(RoutingTest):
         self.assertEqual(rec_rm["status"], "removed")
         self.assertEqual(rec_rm["reconcile_action"], "finalized_removed")
 
-    def test_w6_child_spawn_failure_releases_claim_atomically(self):
-        self.cli(
+    def test_spawn_failure_keeps_checkout_claim_until_rejection(self):
+        wt = self.cli(
             "worktree", "create", "--id", "wt-w6", "--repo", str(self.repo),
             "--path", str(self.wt_base / "wt-w6"), "--branch", "feat-w6",
         )
         t1, _ = self._new_task("w6-missing-bin")
         t2, _ = self._new_task("w6-next-writer")
+        self._bind_checkout(t1, "wt-w6", wt["worktree_path"])
         res = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic",
-            "--worktree", "wt-w6", "--wait", "--timeout", "15",
+            "worker", "start", "--task", t1, "--agent", "generic", "--wait", "--timeout", "15",
             "--cmd", "/nonexistent/mao-missing-executable-xyz",
         )
-        self.assertEqual(res["worker"]["status"], "exited")
         self.assertEqual(res["worker"]["termination_reason"], "spawn_failed")
         self.assertIsNotNone(res["worker"]["exit_confirmed_at"])
-        wt_after = self.cli("worktree", "show", "wt-w6")
-        self.assertIsNone(wt_after["active_claim"])
-        self.assertIsNone(wt_after["stale_claim"])
-        # Next writer can claim immediately without stale stranding.
-        c2 = self.cli("worktree", "claim", "wt-w6", "--task", t2)
-        self.assertEqual(c2["status"], "active")
+        dispatch = res["dispatch"]
+        self.cli("worktree", "claim", "wt-w6", "--task", t2, code=5)
+        self.cli("dispatch", "reject", dispatch["dispatch_id"], "--reason", "Executable is unavailable")
+        self.cli("workspace", "release", "wt-w6", "--dispatch", dispatch["dispatch_id"],
+                 "--generation", str(dispatch["generation"]))
+        self.assertEqual(self.cli("worktree", "claim", "wt-w6", "--task", t2)["status"], "active")
 
     def test_s1_remote_url_userinfo_redacted_from_errors(self):
         for secret_url, secret_token in (
@@ -996,11 +855,6 @@ class WorktreeIsolationTest(RoutingTest):
         t2, _ = self._new_task("w3-shared-b")
         err_claim = self.cli("worktree", "claim", "wt-aa", "--task", t1, code=7)
         self.assertEqual(err_claim["details"]["reason"], "worktree_identity_mismatch")
-        err_dry = self.cli(
-            "worker", "start", "--task", t1, "--agent", "generic",
-            "--worktree", "wt-aa", "--dry-run", "--cmd", "true", code=7,
-        )
-        self.assertEqual(err_dry["details"]["reason"], "worktree_identity_mismatch")
         err_rm = self.cli("worktree", "remove", "wt-aa", "--confirm", code=7)
         self.assertEqual(err_rm["details"]["reason"], "worktree_identity_mismatch")
         self.assertTrue(aa_path.is_dir())
@@ -1118,6 +972,7 @@ class WorktreeIsolationTest(RoutingTest):
             "--path", str(self.wt_base / "wt-n4"), "--branch", "feat-n4",
         )
         t1, tdir = self._new_task("n4-wrapped")
+        self._bind_checkout(t1, "wt-n4", self.wt_base / "wt-n4")
         marker = tdir / "n4-marker.txt"
         orig_popen = subprocess.Popen
         calls: list[list[str]] = []
@@ -1131,7 +986,7 @@ class WorktreeIsolationTest(RoutingTest):
             started = wm.start_worker(
                 t1,
                 adapter="generic",
-                worktree_id="wt-n4",
+                workspace_id="wt-n4",
                 timeout_sec=30,
                 command_template=[
                     sys.executable, "-c",
@@ -1145,7 +1000,7 @@ class WorktreeIsolationTest(RoutingTest):
         self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
         self.assertEqual(started["worker"]["status"], "exited")
         self.assertEqual(started["worker"]["exit_code"], 0)
-        self.assertEqual(started["worktree"]["worktree_id"], "wt-n4")
+        self.assertEqual(started["dispatch"]["workspace_id"], "wt-n4")
 
 
 class SchemaV11MigrationTest(RoutingTest):
@@ -1158,19 +1013,16 @@ class SchemaV11MigrationTest(RoutingTest):
         store = MaoStore(self.state)
         store.create_run("v10-legacy", run_id="run")
         task = store.create_task("run", "legacy", str(self.root / "TASK.md"))
-        store.create_dispatch(task["task_id"], dispatch_id="existing")
-        store.record_receipt("existing", "succeeded", "legacy receipt")
+        archived_dispatch(store, task["task_id"], dispatch_id="existing")
+        archived_receipt(store, "existing", summary="legacy receipt")
         store.create_pool("cheap", 2, per_wave_cap=4, scarcity="low", reserve_floor=0)
         store.reserve_pool("cheap", "plan-1")
         data = empty()
         add(data, "u1", BUILD, pool="cheap")
         data["site"]["quota_pools"]["cheap"].update(max_lanes=2, per_wave_cap=4, scarcity="low", reserve_floor=0)
         registry.import_site(store, data["site"])
-        self.cli(
-            "evidence", "record", "--dispatch", "existing", "--unit", "u1",
-            "--task-family", "build", "--role", "author", "--dimension", BUILD,
-            "--verdict", "verified", "--verdict-source", "independent_review",
-        )
+        archived_attribution(store, "existing", unit="u1", family="build", role="author",
+                             dimension=BUILD, verdict="verified")
 
         self.copy = self.root / "v10-copy"
         self.copy.mkdir()
@@ -1274,7 +1126,7 @@ class SchemaV11MigrationTest(RoutingTest):
                 with closing(sqlite3.connect(bad_db)) as conn:
                     self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
 
-    def test_m2_v10_worker_request_receipt_replays_and_changed_worktree_rejected(self):
+    def test_v10_worker_request_remains_readable_and_cannot_start_new_worker(self):
         upgraded = MaoStore(self.copy)
         self.state = self.copy
         tdir = self.root / "m2-task"
@@ -1320,65 +1172,14 @@ class SchemaV11MigrationTest(RoutingTest):
             )
             conn.commit()
 
-        # Replaying the exact v10 no-worktree start succeeds!
-        replayed = self.cli(
+        receipt = self.cli("request", "show", "req-v10-nowt")
+        self.assertEqual(receipt["method"], "worker.start")
+        self.assertEqual(receipt["response"], cached_resp)
+        self.cli(
             "worker", "start", "--task", task_id, "--agent", "generic",
-            "--request-id", "req-v10-nowt", "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass",
+            "--request-id", "req-v10-nowt", "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass", code=5,
         )
-        self.assertTrue(replayed["replayed"])
-        self.assertEqual(replayed["worker"]["worker_id"], "v10-wrk-01")
-
-        # Replaying the same v10 request_id WITH a worktree_id fails with request_mismatch!
-        err_add_wt = self.cli(
-            "worker", "start", "--task", task_id, "--agent", "generic",
-            "--request-id", "req-v10-nowt", "--worktree", "wt-changed",
-            "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass", code=5,
-        )
-        self.assertEqual(err_add_wt["details"]["reason"], "request_mismatch")
-
-        # Draft v11 hashed the explicit null key. Its completed start also replays.
-        draft_dir = self.root / "m2-draft-v11"
-        draft_db = self._build_prerelease_v11_draft_state(draft_dir)
-        with closing(sqlite3.connect(draft_db)) as conn:
-            conn.execute(
-                "INSERT INTO mutation_receipts (request_id, method, payload_hash, state, response_json, created_at, updated_at) "
-                "VALUES (?, 'worker.start', ?, 'completed', ?, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
-                ("req-draft-nowt", MaoStore._hash_mutation_payload(dict(v10_payload, worktree_id=None)),
-                 json.dumps(cached_resp)),
-            )
-            conn.commit()
-        MaoStore.recover_upgrade(draft_dir)
-        self.state = draft_dir
-        args = ("worker", "start", "--task", task_id, "--agent", "generic",
-                "--request-id", "req-draft-nowt", "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass")
-        replayed = self.cli(*args)
-        self.assertTrue(replayed["replayed"])
-        self.assertEqual(replayed["worker"]["worker_id"], "v10-wrk-01")
-        self.assertEqual(self.cli(*args, "--worktree", "wt-changed", code=5)["details"]["reason"], "request_mismatch")
-        self.state = self.copy
-
-        # Worktree-bound request_id replays with same worktree_id and rejects a different worktree_id!
-        v11_payload = dict(v10_payload, worktree_id="wt-one")
-        v11_hash = MaoStore._hash_mutation_payload(v11_payload)
-        with closing(sqlite3.connect(self.db)) as conn:
-            conn.execute(
-                "INSERT INTO mutation_receipts (request_id, method, payload_hash, state, response_json, created_at, updated_at) "
-                "VALUES (?, 'worker.start', ?, 'completed', ?, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
-                ("req-v11-wt", v11_hash, json.dumps(cached_resp)),
-            )
-            conn.commit()
-        rep_wt = self.cli(
-            "worker", "start", "--task", task_id, "--agent", "generic",
-            "--request-id", "req-v11-wt", "--worktree", "wt-one",
-            "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass",
-        )
-        self.assertTrue(rep_wt["replayed"])
-        err_diff_wt = self.cli(
-            "worker", "start", "--task", task_id, "--agent", "generic",
-            "--request-id", "req-v11-wt", "--worktree", "wt-two",
-            "--cmd", sys.executable, "--cmd=-c", "--cmd", "pass", code=5,
-        )
-        self.assertEqual(err_diff_wt["details"]["reason"], "request_mismatch")
+        self.assertEqual(upgraded.list_dispatches(task_id=task_id), [])
 
     def test_n2_v10_probe_labels_keep_manual_evidence_and_stats(self):
         # Both labels were allowed on manual evidence in schema v10.
@@ -1433,11 +1234,11 @@ class SchemaV11MigrationTest(RoutingTest):
         self.assertEqual(stats["details"]["reason"], "orphan_probe_attribution")
         with store._connect(write=True) as conn:
             conn.execute("UPDATE dispatch_evidence SET verdict = NULL, verdict_source = NULL, verdict_at = NULL")
-        err = self.cli(
+        self.cli(
             "evidence", "verdict", "--dispatch", "existing", "--dimension", "coupled_implementation",
-            "--verdict", "verified", "--verdict-source", "independent_review", code=5,
+            "--verdict", "verified", code=2,
         )
-        self.assertEqual(err["details"]["reason"], "orphan_probe_attribution")
+        self.assertEqual(self.cli("evidence", "stats", code=5)["details"]["reason"], "orphan_probe_attribution")
 
     def test_f4_dry_run_blocks_duplicate_dispatch_when_index_is_missing(self):
         self.state = self.root / "draft-f4"
@@ -1490,9 +1291,9 @@ class SchemaV11MigrationTest(RoutingTest):
         t1 = seed_store.create_task("run-draft", "p1", str(self.root / "P1.md"))["task_id"]
         t2 = seed_store.create_task("run-draft", "p2", str(self.root / "P2.md"))["task_id"]
         t3 = seed_store.create_task("run-draft", "p3", str(self.root / "P3.md"))["task_id"]
-        seed_store.create_dispatch(t1, dispatch_id="d-ok-1")
-        seed_store.create_dispatch(t2, dispatch_id="d-st-1")
-        seed_store.create_dispatch(t3, dispatch_id="d-st-2")
+        archived_dispatch(seed_store, t1, dispatch_id="d-ok-1")
+        archived_dispatch(seed_store, t2, dispatch_id="d-st-1")
+        archived_dispatch(seed_store, t3, dispatch_id="d-st-2")
         db_path = target_dir / "state.db"
         sha64 = "a" * 64
         with closing(sqlite3.connect(db_path)) as conn:

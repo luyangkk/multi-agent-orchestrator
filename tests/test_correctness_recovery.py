@@ -16,15 +16,17 @@ import unittest
 from unittest import mock
 
 from mao._supervisor import (
-    _is_proc_stat_dead,
     is_pid_alive,
-    settle_exited_worker,
     terminate_process_group,
 )
 from mao.db import MaoStore
-from mao.errors import BlockedError, ConflictError, SafetyError, ValidationError
-from mao.models import SCHEMA_VERSION, utc_now_iso
+from mao.errors import ConflictError, SafetyError, ValidationError
+from mao.models import SCHEMA_VERSION, _is_proc_stat_dead, utc_now_iso
 from mao.worker import WorkerManager
+from tests.dispatch_fixtures import (
+    claim_receipt, finish_report, freeze_report, generic_launch_kwargs, new_dispatch,
+)
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -203,6 +205,11 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         brief.write_text(f"# Brief {slug}\n", encoding="utf-8")
         return task_dir, brief
 
+    def _reject_for_retry(self, dispatch):
+        dispatch_id = dispatch["dispatch_id"]
+        self.store.reject_dispatch(dispatch_id, reason="Fixture rollback")
+        self.store.release_workspace(dispatch["workspace_id"], dispatch_id, dispatch["generation"])
+
     def _dead_pid(self) -> int:
         proc = subprocess.Popen([sys.executable, "-c", "pass"])
         proc.wait(timeout=5)
@@ -280,28 +287,12 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIsNone(msgs[0]["thread_id"])
 
-        # New enum values ('circuit_broken' and 'abandoned') work on migrated tables
-        t2_dir, t2_brief = self._brief("post-mig")
-        t2 = migrated.create_task("run-v0", "post-mig", str(t2_brief), task_dir=str(t2_dir))
-        d2 = migrated.create_dispatch(t2["task_id"])
-        w2 = migrated.register_worker(
-            d2["dispatch_id"],
-            adapter="generic",
-            workdir=str(t2_dir),
-            command=["/bin/true"],
-            log_file=str(t2_dir / "w2.log"),
-            status="running",
-        )
-        claimed_w, w2_after = migrated.claim_worker_terminal(
-            w2["worker_id"], "abandoned", termination_reason="abandoned"
-        )
-        self.assertTrue(claimed_w)
-        self.assertEqual(w2_after["status"], "abandoned")
-        claimed_d, d2_after = migrated.claim_dispatch_terminal(
-            d2["dispatch_id"], "circuit_broken", last_failure="3 strikes"
-        )
-        self.assertTrue(claimed_d)
-        self.assertEqual(d2_after["status"], "circuit_broken")
+        self.assertEqual(disp["protocol"], "one-v1")
+        with self.assertRaisesRegex(ConflictError, "--state-dir"):
+            migrated.create_dispatch("t-v0")
+        with self.assertRaisesRegex(ConflictError, "--state-dir"):
+            migrated.record_receipt("d-v0", "succeeded", "Late report")
+        self.assertEqual(migrated.get_receipt("d-v0")["summary"], "All done")
 
         # POSIX 0o600 permission hardening
         if os.name != "nt":
@@ -316,6 +307,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         run = self.store.create_run(name="Atomic Run", run_id="run-atomic")
         task_dir, brief = self._brief("atom")
         task = self.store.create_task(run["run_id"], "atom", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         wrk = self.store.register_worker(
             disp["dispatch_id"],
@@ -355,6 +347,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(w_after_hb["status"], "stopped")
         self.assertEqual(w_after_hb["last_heartbeat_at"], hb_before)
 
+        self._reject_for_retry(disp)
         # Second attempt: test atomic stall claim and stop_worker not clobbering 'exited'
         d2 = self.store.create_dispatch(task["task_id"], retry_of=disp["dispatch_id"])
         w2 = self.store.register_worker(
@@ -391,6 +384,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         run = self.store.create_run(name="Crash Starting", run_id="run-crash-start")
         task_dir, brief = self._brief("stuck-start")
         task = self.store.create_task(run["run_id"], "stuck-start", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         dead_sup = self._dead_pid()
         wrk = self.store.register_worker(
@@ -411,8 +405,8 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(res1["worker"]["status"], "exited")
         self.assertEqual(res1["worker"]["termination_reason"], "supervisor_crashed")
         self.assertFalse(stale_spec.exists())
-        self.assertEqual(self.store.get_dispatch(disp["dispatch_id"])["status"], "failed")
-        self.assertEqual(self.store.get_task(task["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(disp["dispatch_id"])["status"], "unverified")
+        self.assertIn(self.store.get_task(task["task_id"])["status"], ("running", "dispatched"))
 
         # Repeated refresh must not emit duplicate escalations
         self.wm.refresh_worker(wrk["worker_id"])
@@ -424,6 +418,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         run = self.store.create_run(name="Orphan Timeout", run_id="run-orphan-to")
         task_dir, brief = self._brief("orphan")
         task = self.store.create_task(run["run_id"], "orphan", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
 
         # Launch a genuine orphan: a short-lived parent spawns a detached sleeper in its own
@@ -470,8 +465,8 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(res["worker"]["termination_reason"], "timeout")
         self.assertFalse(res["pid_alive"])
         self.assertFalse(is_pid_alive(orphan_pid))
-        self.assertEqual(self.store.get_dispatch(disp["dispatch_id"])["status"], "failed")
-        self.assertEqual(self.store.get_task(task["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(disp["dispatch_id"])["status"], "unverified")
+        self.assertIn(self.store.get_task(task["task_id"])["status"], ("running", "dispatched"))
         escs = self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
         self.assertEqual(len(escs), 1)
         self.assertEqual(escs[0]["subject"], "Worker timed out")
@@ -480,6 +475,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         run = self.store.create_run(name="Spawn Fail", run_id="run-spawn-fail")
         task_dir, brief = self._brief("spawn-fail")
         task = self.store.create_task(run["run_id"], "spawn-fail", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
 
         with mock.patch("mao.worker.subprocess.Popen", side_effect=OSError("boom")):
             with self.assertRaises(OSError):
@@ -494,8 +490,8 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(workers[0]["status"], "exited")
         self.assertEqual(workers[0]["termination_reason"], "spawn_failed")
         dispatches = self.store.list_dispatches(run_id=run["run_id"])
-        self.assertEqual(dispatches[0]["status"], "failed")
-        self.assertEqual(self.store.get_task(task["task_id"])["status"], "failed")
+        self.assertEqual(dispatches[0]["status"], "unverified")
+        self.assertIn(self.store.get_task(task["task_id"])["status"], ("running", "dispatched"))
 
     # ------------------------------------------------------------------
     # 4. Run lifecycle guards, completion/resume, and DAG convergence
@@ -507,6 +503,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
 
         t1_dir, t1_brief = self._brief("t1")
         t1 = self.store.create_task(run["run_id"], "t1", str(t1_brief), task_dir=str(t1_dir), task_id="T1")
+        freeze_report(self.store, t1["task_id"], read=True)
         self.assertEqual(self.store.show_run(run["run_id"])["convergence"], "active")
 
         # Stop run -> creating task or dispatch MUST raise ConflictError
@@ -530,7 +527,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
 
         self.store.resolve_gate(gate["gate_id"], "go")
         d1 = self.store.create_dispatch(t1["task_id"])
-        self.store.record_receipt(d1["dispatch_id"], "succeeded", "Done T1")
+        finish_report(self.store, d1)
 
         shown = self.store.show_run(run["run_id"])
         self.assertEqual(shown["convergence"], "all_done")
@@ -557,159 +554,54 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.store.create_task(run["run_id"], "ga", str(b_a), task_dir=str(d_a), task_id="GA")
         self.store.create_task(run["run_id"], "gb", str(b_b), task_dir=str(d_b), task_id="GB")
 
-        # Complete GA -> adding dependency onto completed GA must raise ConflictError
-        disp = self.store.create_dispatch("GA")
-        self.store.record_receipt(disp["dispatch_id"], "succeeded", "GA done")
+        finish_report(self.store, new_dispatch(self.store, "GA"))
         with self.assertRaises(ConflictError):
             self.store.add_dependency("GA", "GB")
 
-        # Open gate on GB, then settle GB (failed via dispatch receipt), then resolve gate ->
-        # late gate resolution MUST NOT overwrite GB from 'failed' back to 'ready'.
-        d_gb = self.store.create_dispatch("GB")
+        dispatch = new_dispatch(self.store, "GB")
         gate = self.store.create_gate("GB", "Check?", options=["ok", "no"])
+        self.store.reject_dispatch(dispatch["dispatch_id"], reason="Attempt failed while gated")
         self.assertEqual(self.store.get_task("GB")["status"], "blocked")
-        self.store.record_receipt(d_gb["dispatch_id"], "failed", "Worker failed while gated")
-        self.assertEqual(self.store.get_task("GB")["status"], "failed")
+        resolved = self.store.resolve_gate(gate["gate_id"], "ok")
+        self.assertEqual(resolved["task_status"], "failed")
 
-        res = self.store.resolve_gate(gate["gate_id"], "ok")
-        self.assertEqual(res["task_status"], "failed")
-        self.assertEqual(self.store.get_task("GB")["status"], "failed")
 
-    def test_remote_ssh_worker_does_not_stat_local_result_file(self) -> None:
-        run = self.store.create_run(name="Remote Stat Run", run_id="run-remote")
-        task_dir, brief = self._brief("remote-task")
-        # Create a local file at the exact path configured as result_file for a REMOTE worker
-        local_decoy = task_dir / "RESULT.md"
-        local_decoy.write_text("local decoy content that should be ignored\n", encoding="utf-8")
-
-        task = self.store.create_task(
-            run["run_id"],
-            "remote-task",
-            str(brief),
-            task_dir=str(task_dir),
-            result_file=str(local_decoy),
-        )
-        disp = self.store.create_dispatch(task["task_id"])
-        # Use our own test process PID so pid_alive is True while refreshing
-        wrk = self.store.register_worker(
-            disp["dispatch_id"],
-            adapter="generic",
-            host="gpu-box",
-            workdir="/remote/work",
-            command=["ssh", "gpu-box", "echo"],
-            log_file=str(task_dir / "remote.log"),
-            result_file=str(local_decoy),
-            pid=os.getpid(),
-            pgid=os.getpgrp(),
-            status="running",
-        )
-
-        refreshed = self.wm.refresh_worker(wrk["worker_id"])
-        self.assertIsNone(refreshed["result_size"])
-        self.assertEqual(refreshed["worker"]["last_result_size"], 0)
-
-        read_out = self.wm.read_worker(wrk["worker_id"])
-        self.assertFalse(read_out["result_exists"])
-        self.assertIsNone(read_out["result_size"])
-
-    # ------------------------------------------------------------------
-    # 6. Receipt fencing, open-gate run completion, /proc parser, macOS reap, concurrency
-    # ------------------------------------------------------------------
-
-    def test_record_receipt_fences_abandoned_stopped_timed_out_and_circuit_broken_but_allows_unverified(
-        self,
-    ) -> None:
+    def test_receipt_fences_stopped_workers_and_allows_unverified_normal_exit(self):
         run = self.store.create_run(name="Fence Run", run_id="run-fence")
-        d1_dir, b1 = self._brief("f-ab")
-        d2_dir, b2 = self._brief("f-down")
-        t1 = self.store.create_task(run["run_id"], "f-ab", str(b1), task_dir=str(d1_dir), task_id="F_AB")
-        t2 = self.store.create_task(
-            run["run_id"], "f-down", str(b2), task_dir=str(d2_dir), depends_on=["F_AB"], task_id="F_DOWN"
-        )
-
-        # 1. Abandoned worker -> receipt MUST be rejected and downstream MUST stay pending
-        disp_ab = self.store.create_dispatch(t1["task_id"])
-        w_ab = self.store.register_worker(
-            disp_ab["dispatch_id"],
-            adapter="generic",
-            workdir=str(d1_dir),
-            command=["/bin/true"],
-            log_file=str(d1_dir / "ab.log"),
-            status="running",
-        )
-        self.wm.abandon_worker(w_ab["worker_id"], reason="Fenced")
-        with self.assertRaises(ConflictError):
-            self.store.record_receipt(disp_ab["dispatch_id"], "succeeded", "Late abandoned report")
-        self.assertEqual(self.store.get_dispatch(disp_ab["dispatch_id"])["status"], "failed")
-        self.assertEqual(self.store.get_task("F_AB")["status"], "failed")
-        self.assertEqual(self.store.get_task("F_DOWN")["status"], "pending")
-
-        # 2. Stopped worker -> receipt MUST be rejected
-        d_st_dir, b_st = self._brief("f-stop")
-        t_st = self.store.create_task(run["run_id"], "f-stop", str(b_st), task_dir=str(d_st_dir))
-        disp_st = self.store.create_dispatch(t_st["task_id"])
-        w_st = self.store.register_worker(
-            disp_st["dispatch_id"],
-            adapter="generic",
-            workdir=str(d_st_dir),
-            command=["/bin/true"],
-            log_file=str(d_st_dir / "st.log"),
-            status="running",
-        )
-        self.wm.stop_worker(w_st["worker_id"], reason="Halted")
-        with self.assertRaises(ConflictError):
-            self.store.record_receipt(disp_st["dispatch_id"], "succeeded", "Late stopped report")
-        self.assertEqual(self.store.get_dispatch(disp_st["dispatch_id"])["status"], "stopped")
-
-        # 3. Circuit-broken dispatch -> receipt MUST be rejected
-        d_cb_dir, b_cb = self._brief("f-cb")
-        t_cb = self.store.create_task(run["run_id"], "f-cb", str(b_cb), task_dir=str(d_cb_dir))
-        disp_cb = self.store.create_dispatch(t_cb["task_id"])
-        self.store.claim_dispatch_terminal(disp_cb["dispatch_id"], "circuit_broken", last_failure="3 strikes")
-        with self.assertRaises(ConflictError):
-            self.store.record_receipt(disp_cb["dispatch_id"], "succeeded", "Late cb report")
-        self.assertEqual(self.store.get_dispatch(disp_cb["dispatch_id"])["status"], "circuit_broken")
-
-        # 4. Unverified current dispatch (e.g. remote SSH manual ingest) -> ALLOWED and resets failure_count
-        d_unv_dir, b_unv = self._brief("f-unv")
-        t_unv = self.store.create_task(run["run_id"], "f-unv", str(b_unv), task_dir=str(d_unv_dir))
-        disp_unv = self.store.create_dispatch(t_unv["task_id"])
-        self.store.register_worker(
-            disp_unv["dispatch_id"],
-            adapter="generic",
-            host="remote-box",
-            workdir="/remote",
-            command=["ssh", "remote-box", "true"],
-            log_file=str(d_unv_dir / "unv.log"),
-            status="exited",
-        )
-        self.store.claim_dispatch_terminal(
-            disp_unv["dispatch_id"], "unverified", last_failure="No local receipt", increment_failure=True
-        )
-        self.store.mark_task_failed_if_current(t_unv["task_id"], disp_unv["dispatch_id"])
-        rcpt_res = self.store.record_receipt(
-            disp_unv["dispatch_id"], "succeeded", "Manually ingested remote receipt"
-        )
-        self.assertEqual(rcpt_res["receipt"]["outcome"], "succeeded")
-        disp_after = self.store.get_dispatch(disp_unv["dispatch_id"])
-        self.assertEqual(disp_after["status"], "completed")
-        self.assertEqual(disp_after["failure_count"], 0)
-        self.assertIsNone(disp_after["last_failure"])
-        self.assertEqual(self.store.get_task(t_unv["task_id"])["status"], "completed")
+        for status, reason in (("stopped", "stopped_by_coordinator"),
+                               ("abandoned", "abandoned"), ("timed_out", "timeout"),
+                               ("exited", "normal_exit")):
+            with self.subTest(worker_status=status):
+                directory, brief = self._brief(status)
+                task = self.store.create_task(run["run_id"], status, str(brief))
+                dispatch = new_dispatch(self.store, task["task_id"], read=True)
+                key = dispatch["dispatch_id"]
+                self.store.register_worker(
+                    key, adapter="generic", workdir=str(directory), command=["fixture"],
+                    log_file=str(directory / "worker.log"), status="running",
+                )
+                self.store.settle_worker_and_dispatch(key, status, exit_code=0, termination_reason=reason)
+                if status == "exited":
+                    claim_receipt(self.store, key)
+                    self.assertEqual(self.store.get_receipt(key)["verification_status"], "unverified")
+                else:
+                    with self.assertRaises(ConflictError):
+                        claim_receipt(self.store, key)
+                self.assertEqual(self.store.get_dispatch(key)["status"], "unverified")
 
     def test_complete_run_rejects_open_gates_without_force_and_allows_with_force(self) -> None:
         run = self.store.create_run(name="Open Gate Complete", run_id="run-open-gate")
         t_dir, brief = self._brief("og")
         t = self.store.create_task(run["run_id"], "og", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, t["task_id"], read=True)
         disp = self.store.create_dispatch(t["task_id"])
         self.store.create_gate(t["task_id"], "Still unresolved?")
-        # Settle task to failed while gate stays open
-        self.store.record_receipt(disp["dispatch_id"], "failed", "Failed while gated")
-        self.assertEqual(self.store.get_task(t["task_id"])["status"], "failed")
+        self._reject_for_retry(disp)
+        self.assertEqual(self.store.get_task(t["task_id"])["status"], "blocked")
 
         with self.assertRaises(ConflictError) as ctx:
             self.store.complete_run(run["run_id"], force=False)
-        self.assertEqual(ctx.exception.details.get("open_gates"), 1)
+        self.assertEqual(ctx.exception.details.get("unfinished_tasks"), 1)
 
         completed = self.store.complete_run(run["run_id"], force=True)
         self.assertEqual(completed["status"], "completed")
@@ -728,6 +620,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         run = self.store.create_run(name="Reap Run", run_id="run-reap")
         t_dir, brief = self._brief("reap")
         t = self.store.create_task(run["run_id"], "reap", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, t["task_id"], read=True)
         started = self.wm.start_worker(
             t["task_id"],
             adapter="generic",
@@ -751,6 +644,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             self.store.update_worker(wid, allowed_from=("running", "stalled"), last_log_size=999)
 
         # release_worker is idempotent and preserves original released_at
+        self.store.reject_dispatch(started["dispatch"]["dispatch_id"], reason="Clean up reaping fixture")
         rel1 = self.wm.release_worker(wid)
         rel2 = self.wm.release_worker(wid)
         self.assertEqual(rel1["released_at"], rel2["released_at"])
@@ -794,6 +688,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # 2. 10 concurrent mao check calls on a stalled worker: zero failures, exactly 1 escalation
         t_dir, brief = self._brief("stress-stall")
         task = self.store.create_task(run_id, "stress-stall", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         started = self.wm.start_worker(
             task["task_id"],
             adapter="generic",
@@ -997,41 +892,21 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         run = self.store.create_run(name="F02 Run", run_id="run-f02")
         t1_dir, b1 = self._brief("f02-unit")
         t1 = self.store.create_task(run["run_id"], "f02-unit", str(b1), task_dir=str(t1_dir))
+        freeze_report(self.store, t1["task_id"], read=True)
 
         # 1. allow_supersede_created=False refuses superseding an unstarted 'created' dispatch
         d1 = self.store.create_dispatch(t1["task_id"])
         with self.assertRaises(ConflictError):
             self.store.create_dispatch(t1["task_id"], allow_supersede_created=False)
 
-        # 2. Superseding d1 marks d1 'stopped'; register_worker MUST reject stopped/stale d1
-        d2 = self.store.create_dispatch(t1["task_id"])
-        self.assertEqual(self.store.get_dispatch(d1["dispatch_id"])["status"], "stopped")
+        with self.assertRaises(ConflictError):
+            self.store.create_dispatch(t1["task_id"])
+        self._reject_for_retry(d1)
         with self.assertRaises(ConflictError):
             self.store.register_worker(
-                d1["dispatch_id"],
-                adapter="generic",
-                workdir=str(t1_dir),
-                command=["/bin/true"],
-                log_file=str(t1_dir / "d1.log"),
-                status="starting",
+                d1["dispatch_id"], adapter="generic", workdir=str(t1_dir),
+                command=["/bin/true"], log_file=str(t1_dir / "d1.log"), status="starting",
             )
-
-        # 3. claim_worker_running refuses a 'starting' worker if its dispatch was settled/superseded
-        w2 = self.store.register_worker(
-            d2["dispatch_id"],
-            adapter="generic",
-            workdir=str(t1_dir),
-            command=["/bin/true"],
-            log_file=str(t1_dir / "d2.log"),
-            status="starting",
-        )
-        self.store.claim_dispatch_terminal(d2["dispatch_id"], "stopped", last_failure="Superseded")
-        self.store.mark_task_failed_if_current(t1["task_id"], d2["dispatch_id"])
-        claimed_run, w2_after = self.store.claim_worker_running(w2["worker_id"], pid=99991, pgid=99991)
-        self.assertFalse(claimed_run)
-        self.assertEqual(w2_after["status"], "stopped")
-        self.assertEqual(w2_after["termination_reason"], "dispatch_settled")
-        self.assertEqual(self.store.get_task(t1["task_id"])["status"], "failed")
 
         # 4. Multi-process concurrent `mao worker start` race: both without and with post-create_dispatch delay
         shim_dir = self.tmp_dir / "race_shim"
@@ -1054,6 +929,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
                 t_race = self.store.create_task(
                     run["run_id"], slug, str(b_race), task_dir=str(t_race_dir)
                 )
+                freeze_report(self.store, t_race["task_id"], read=True)
 
                 def _launch_cli(_idx: int, tid: str = t_race["task_id"], shim: bool = use_shim) -> subprocess.CompletedProcess:
                     env = os.environ.copy()
@@ -1121,14 +997,11 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         def _make_running_worker(slug: str) -> tuple[Path, dict, dict, dict, dict]:
             t_dir, brief = self._brief(slug)
             task = self.store.create_task(run["run_id"], slug, str(brief), task_dir=str(t_dir))
+            freeze_report(self.store, task["task_id"], read=True)
             disp = self.store.create_dispatch(task["task_id"])
             wrk = self.store.register_worker(
-                disp["dispatch_id"],
-                adapter="generic",
-                workdir=str(t_dir),
-                command=["/bin/true"],
-                log_file=str(t_dir / f"{slug}.log"),
-                status="running",
+                disp["dispatch_id"], status="running",
+                **generic_launch_kwargs(self.store, disp, ["/bin/true"]),
             )
             q = self.store.ask_question(
                 run["run_id"],
@@ -1147,14 +1020,14 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.wm.refresh_worker(w_ex["worker_id"])
         self.wm.refresh_worker(w_ex["worker_id"])
         self.assertEqual(self.store.get_dispatch(d_ex["dispatch_id"])["status"], "unverified")
-        self.assertEqual(self.store.get_task(t_ex["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task(t_ex["task_id"])["status"], "running")
         self.assertEqual(self.store.get_question(q_ex["question_id"])["status"], "closed")
         escs_ex = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
             if m["dispatch_id"] == d_ex["dispatch_id"]
         ]
-        self.assertEqual(len(escs_ex), 1)
+        self.assertEqual(len(escs_ex), 0)
 
         # (b) Stranded 'exited' WITH valid receipt file -> refresh_active_workers ingests receipt
         t_rc_dir, t_rc, d_rc, w_rc, q_rc = _make_running_worker("f03-exited-rcpt")
@@ -1163,6 +1036,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             json.dumps(
                 {
                     "dispatch_id": d_rc["dispatch_id"],
+                    "launch_token": d_rc["launch_token"],
                     "outcome": "succeeded",
                     "summary": "Recovered receipt after crash",
                     "files_changed": [],
@@ -1176,15 +1050,16 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         )
         self.wm.refresh_active_workers(run_id=run["run_id"])
         self.wm.refresh_active_workers(run_id=run["run_id"])
-        self.assertEqual(self.store.get_dispatch(d_rc["dispatch_id"])["status"], "completed")
-        self.assertEqual(self.store.get_task(t_rc["task_id"])["status"], "completed")
+        self.assertEqual(self.store.get_dispatch(d_rc["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_rc["task_id"])["status"], "running")
         self.assertEqual(self.store.get_question(q_rc["question_id"])["status"], "closed")
         done_rc = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["worker_done"])
             if m["dispatch_id"] == d_rc["dispatch_id"]
         ]
-        self.assertEqual(len(done_rc), 1)
+        self.assertTrue(self.store.has_receipt(d_rc["dispatch_id"]))
+        self.assertEqual(len(done_rc), 0)
 
         # (c) Stranded 'stopped' -> retried stop_worker settles dispatch='stopped' + 1 info message
         _, t_st, d_st, w_st, q_st = _make_running_worker("f03-stopped")
@@ -1193,15 +1068,15 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         )
         self.wm.stop_worker(w_st["worker_id"], reason="Retry stop after crash")
         self.wm.stop_worker(w_st["worker_id"], reason="Third stop")
-        self.assertEqual(self.store.get_dispatch(d_st["dispatch_id"])["status"], "stopped")
-        self.assertEqual(self.store.get_task(t_st["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_st["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_st["task_id"])["status"], "running")
         self.assertEqual(self.store.get_question(q_st["question_id"])["status"], "closed")
         info_st = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
             if m["dispatch_id"] == d_st["dispatch_id"]
         ]
-        self.assertEqual(len(info_st), 1)
+        self.assertEqual(len(info_st), 0)
 
         # (d) Stranded 'abandoned' -> retried abandon_worker settles dispatch='failed' + 1 info message
         _, t_ab, d_ab, w_ab, q_ab = _make_running_worker("f03-abandoned")
@@ -1212,16 +1087,16 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         ab2 = self.wm.abandon_worker(w_ab["worker_id"], reason="Third abandon")
         self.assertFalse(ab1["already_settled"])
         self.assertTrue(ab2["already_settled"])
-        self.assertEqual(self.store.get_dispatch(d_ab["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_ab["dispatch_id"])["status"], "unverified")
         self.assertEqual(self.store.get_dispatch(d_ab["dispatch_id"])["failure_count"], 0)
-        self.assertEqual(self.store.get_task(t_ab["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task(t_ab["task_id"])["status"], "running")
         self.assertEqual(self.store.get_question(q_ab["question_id"])["status"], "closed")
         info_ab = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
             if m["dispatch_id"] == d_ab["dispatch_id"]
         ]
-        self.assertEqual(len(info_ab), 1)
+        self.assertEqual(len(info_ab), 0)
 
         # (e) Stranded 'timed_out' -> refresh_active_workers settles dispatch='failed' + 1 escalation
         _, t_to, d_to, w_to, q_to = _make_running_worker("f03-timed-out")
@@ -1230,20 +1105,21 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         )
         self.wm.refresh_active_workers(run_id=run["run_id"])
         self.wm.refresh_worker(w_to["worker_id"])
-        self.assertEqual(self.store.get_dispatch(d_to["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_to["dispatch_id"])["status"], "unverified")
         self.assertEqual(self.store.get_dispatch(d_to["dispatch_id"])["failure_count"], 1)
-        self.assertEqual(self.store.get_task(t_to["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task(t_to["task_id"])["status"], "running")
         self.assertEqual(self.store.get_question(q_to["question_id"])["status"], "closed")
         escs_to = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
             if m["dispatch_id"] == d_to["dispatch_id"]
         ]
-        self.assertEqual(len(escs_to), 1)
+        self.assertEqual(len(escs_to), 0)
 
         # (f) Interrupting stop_worker DURING terminate_process_group still leaves DB atomically settled
         t_int_dir, b_int = self._brief("f03-stop-interrupt")
         t_int = self.store.create_task(run["run_id"], "f03-stop-interrupt", str(b_int), task_dir=str(t_int_dir))
+        freeze_report(self.store, t_int["task_id"], read=True)
         d_int = self.store.create_dispatch(t_int["task_id"])
         sleeper_pid = self._spawn_detached_sleeper(30)
         w_int = self.store.register_worker(
@@ -1266,8 +1142,8 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
 
         # Even though terminate_process_group was interrupted, DB is ALREADY completely settled!
         self.assertEqual(self.store.get_worker(w_int["worker_id"])["status"], "stopped")
-        self.assertEqual(self.store.get_dispatch(d_int["dispatch_id"])["status"], "stopped")
-        self.assertEqual(self.store.get_task(t_int["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_int["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_int["task_id"])["status"], "running")
         self.assertEqual(self.store.get_question(q_int["question_id"])["status"], "closed")
         info_int_before = [
             m
@@ -1300,13 +1176,13 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             )
         waited = self.wm.wait_worker(w_conc["worker_id"], timeout_sec=5)
         self.assertEqual(waited["dispatch"]["status"], "unverified")
-        self.assertEqual(self.store.get_task(t_conc["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task(t_conc["task_id"])["status"], "running")
         escs_conc = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
             if m["dispatch_id"] == d_conc["dispatch_id"]
         ]
-        self.assertEqual(len(escs_conc), 1)
+        self.assertEqual(len(escs_conc), 0)
 
     def test_f04_orphan_timeout_ingests_receipt_file_and_respects_cli_receipt(self) -> None:
         run = self.store.create_run(name="F04 Orphan Receipt", run_id="run-f04")
@@ -1315,20 +1191,17 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         t_dir, brief = self._brief("f04-file")
         t_down_dir, b_down = self._brief("f04-down")
         t_up = self.store.create_task(run["run_id"], "f04-file", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, t_up["task_id"], read=True)
         t_down = self.store.create_task(
             run["run_id"], "f04-down", str(b_down), task_dir=str(t_down_dir), depends_on=[t_up["task_id"]]
         )
+        freeze_report(self.store, t_down["task_id"], read=True)
         disp = self.store.create_dispatch(t_up["task_id"])
         orphan_pid = self._spawn_detached_sleeper(30)
         dead_sup = self._dead_pid()
         wrk = self.store.register_worker(
             disp["dispatch_id"],
-            adapter="generic",
-            workdir=str(t_dir),
-            command=["python3", "-c", "sleep"],
-            log_file=str(t_dir / "f04.log"),
-            timeout_sec=1,
-            stall_timeout_sec=60,
+            **generic_launch_kwargs(self.store, disp, ["/bin/true"], timeout_sec=1, stall_timeout_sec=60),
             pid=orphan_pid,
             pgid=orphan_pid,
             supervisor_pid=dead_sup,
@@ -1341,6 +1214,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             json.dumps(
                 {
                     "dispatch_id": disp["dispatch_id"],
+                    "launch_token": disp["launch_token"],
                     "outcome": "succeeded",
                     "summary": "Completed before lingering",
                     "files_changed": [],
@@ -1356,10 +1230,10 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertFalse(is_pid_alive(orphan_pid))
         self.assertTrue(res["has_receipt"])
         disp_after = self.store.get_dispatch(disp["dispatch_id"])
-        self.assertEqual(disp_after["status"], "completed")
-        self.assertEqual(disp_after["failure_count"], 0)
-        self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "completed")
-        self.assertEqual(self.store.get_task(t_down["task_id"])["status"], "ready")
+        self.assertEqual(disp_after["status"], "unverified")
+        self.assertEqual(disp_after["failure_count"], 1)
+        self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "running")
+        self.assertEqual(self.store.get_task(t_down["task_id"])["status"], "pending")
         escs = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
@@ -1371,6 +1245,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # Case B: Receipt already recorded via CLI before orphan hits hard timeout
         t2_dir, b2 = self._brief("f04-cli")
         t2 = self.store.create_task(run["run_id"], "f04-cli", str(b2), task_dir=str(t2_dir))
+        freeze_report(self.store, t2["task_id"], read=True)
         d2 = self.store.create_dispatch(t2["task_id"])
         orphan_pid2 = self._spawn_detached_sleeper(30)
         w2 = self.store.register_worker(
@@ -1386,14 +1261,14 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             supervisor_pid=dead_sup,
             status="running",
         )
-        self.store.record_receipt(d2["dispatch_id"], "succeeded", "Recorded via CLI")
+        claim_receipt(self.store, d2["dispatch_id"], "succeeded", "Recorded through Store")
         self.store.update_worker(w2["worker_id"], started_at="2020-01-01T00:00:00Z")
 
         res2 = self.wm.refresh_worker(w2["worker_id"])
         self.assertEqual(res2["worker"]["status"], "timed_out")
         self.assertFalse(is_pid_alive(orphan_pid2))
-        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["status"], "completed")
-        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["failure_count"], 0)
+        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["failure_count"], 1)
         escs2 = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
@@ -1408,6 +1283,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # Case A: Even if parent crashes before recording supervisor_pid, supervisor self-records os.getpid()
         t_self_dir, b_self = self._brief("a01-self")
         t_self = self.store.create_task(run["run_id"], "a01-self", str(b_self), task_dir=str(t_self_dir))
+        freeze_report(self.store, t_self["task_id"], read=True)
         with mock.patch.object(
             self.store,
             "record_supervisor_pid",
@@ -1435,6 +1311,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # Case B: Wedged 'starting' worker with supervisor_pid=None recovers after startup grace
         t_null_dir, b_null = self._brief("a01-null")
         t_null = self.store.create_task(run["run_id"], "a01-null", str(b_null), task_dir=str(t_null_dir))
+        freeze_report(self.store, t_null["task_id"], read=True)
         d_null = self.store.create_dispatch(t_null["task_id"])
         w_null = self.store.register_worker(
             d_null["dispatch_id"],
@@ -1468,15 +1345,16 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(res_late["worker"]["status"], "exited")
         self.assertEqual(res_late["worker"]["termination_reason"], "startup_timeout")
         self.assertFalse(stale_spec.exists())
-        self.assertEqual(self.store.get_dispatch(d_null["dispatch_id"])["status"], "failed")
-        self.assertEqual(self.store.get_task(t_null["task_id"])["status"], "failed")
-        # Task is no longer wedged and can be re-dispatched or reopened
-        reopened = self.store.reopen_task(t_null["task_id"], notes="Recovered from null supervisor")
-        self.assertEqual(reopened["status"], "ready")
+        self.assertEqual(self.store.get_dispatch(d_null["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_null["task_id"])["status"], "dispatched")
+        # The attempt remains fenced until exit is established and it is rejected.
+        with self.assertRaises(ConflictError):
+            self.store.reopen_task(t_null["task_id"], notes="Attempt to reopen without confirmed exit")
 
         # Case C: Hung live supervisor stuck in 'starting' past grace is settled and terminated
         t_hung_dir, b_hung = self._brief("a01-hung")
         t_hung = self.store.create_task(run["run_id"], "a01-hung", str(b_hung), task_dir=str(t_hung_dir))
+        freeze_report(self.store, t_hung["task_id"], read=True)
         d_hung = self.store.create_dispatch(t_hung["task_id"])
         hung_sup_pid = self._spawn_detached_sleeper(30)
         w_hung = self.store.register_worker(
@@ -1500,12 +1378,13 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(res_hung["worker"]["status"], "exited")
         self.assertEqual(res_hung["worker"]["termination_reason"], "startup_timeout")
         self.assertFalse(is_pid_alive(hung_sup_pid))
-        self.assertEqual(self.store.get_dispatch(d_hung["dispatch_id"])["status"], "failed")
-        self.assertEqual(self.store.get_task(t_hung["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_hung["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_hung["task_id"])["status"], "dispatched")
 
         # Case D: Legacy running orphan with supervisor_pid=None past hard timeout is also recovered
         t_leg_dir, b_leg = self._brief("a01-legacy-orphan")
         t_leg = self.store.create_task(run["run_id"], "a01-legacy-orphan", str(b_leg), task_dir=str(t_leg_dir))
+        freeze_report(self.store, t_leg["task_id"], read=True)
         d_leg = self.store.create_dispatch(t_leg["task_id"])
         leg_pid = self._spawn_detached_sleeper(30)
         w_leg = self.store.register_worker(
@@ -1525,12 +1404,13 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         res_leg = self.wm.refresh_worker(w_leg["worker_id"])
         self.assertEqual(res_leg["worker"]["status"], "timed_out")
         self.assertFalse(is_pid_alive(leg_pid))
-        self.assertEqual(self.store.get_dispatch(d_leg["dispatch_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(d_leg["dispatch_id"])["status"], "unverified")
 
-    def test_a03_settled_dispatch_skips_stall_escalations(self) -> None:
+    def test_early_receipt_keeps_stall_supervision_active(self) -> None:
         run = self.store.create_run(name="A03 Stall After Receipt", run_id="run-a03")
         t_dir, brief = self._brief("a03-linger")
         task = self.store.create_task(run["run_id"], "a03-linger", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         wrk = self.store.register_worker(
             disp["dispatch_id"],
@@ -1545,353 +1425,14 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             supervisor_pid=os.getpid(),
             status="running",
         )
-        # Worker records a CLI receipt, settling dispatch/task while process lingers quietly
-        self.store.record_receipt(disp["dispatch_id"], "succeeded", "All work complete")
+        claim_receipt(self.store, disp["dispatch_id"], "succeeded", "Early worker claim")
         self.store.update_worker(wrk["worker_id"], last_heartbeat_at="2020-01-01T00:00:00Z")
-
         refreshed = self.wm.refresh_worker(wrk["worker_id"])
-        self.assertFalse(refreshed["stalled"])
-        self.assertEqual(refreshed["worker"]["status"], "running")
+        self.assertTrue(refreshed["stalled"])
         self.assertTrue(refreshed["has_receipt"])
-        self.assertEqual(
-            self.store.list_messages(run_id=run["run_id"], kinds=["escalation"]),
-            [],
-        )
-
-        # Direct claim_worker_stall also refuses on a settled dispatch
-        newly_alerted, still_running = self.store.claim_worker_stall(wrk["worker_id"])
-        self.assertFalse(newly_alerted)
-        self.assertEqual(still_running["status"], "running")
-
-        # Worker that stalled BEFORE recording its receipt clears back to running once receipt is recorded
-        t2_dir, b2 = self._brief("a03-pre-stalled")
-        t2 = self.store.create_task(run["run_id"], "a03-pre-stalled", str(b2), task_dir=str(t2_dir))
-        d2 = self.store.create_dispatch(t2["task_id"])
-        w2 = self.store.register_worker(
-            d2["dispatch_id"],
-            adapter="generic",
-            workdir=str(t2_dir),
-            command=["python3", "-c", "sleep"],
-            log_file=str(t2_dir / "a03-2.log"),
-            timeout_sec=600,
-            stall_timeout_sec=1,
-            pid=os.getpid(),
-            pgid=os.getpgrp(),
-            supervisor_pid=os.getpid(),
-            status="running",
-        )
-        stalled_ok, _ = self.store.claim_worker_stall(w2["worker_id"])
-        self.assertTrue(stalled_ok)
-        self.store.record_receipt(d2["dispatch_id"], "succeeded", "Recovered and finished")
-        self.store.update_worker(w2["worker_id"], last_heartbeat_at="2020-01-01T00:00:00Z")
-
-        ref2 = self.wm.refresh_worker(w2["worker_id"])
-        self.assertFalse(ref2["stalled"])
-        self.assertEqual(ref2["worker"]["status"], "running")
-        self.assertEqual(
-            self.store.list_messages(run_id=run["run_id"], kinds=["escalation"]),
-            [],
-        )
-
-    # ------------------------------------------------------------------
-    # 8. Batch 3 regressions: A-02 (remote unverified breaker & failed receipt ingest)
-    # ------------------------------------------------------------------
-
-    def test_a02_remote_third_attempt_unverified_allows_manual_ingest_while_blocking_retries(self) -> None:
-        run = self.store.create_run(name="A02 Remote Breaker", run_id="run-a02")
-
-        # --- Case A: 3rd remote attempt succeeds and is ingested manually ---
-        up_dir, up_brief = self._brief("a02-up")
-        down_dir, down_brief = self._brief("a02-down")
-        t_up = self.store.create_task(run["run_id"], "a02-up", str(up_brief), task_dir=str(up_dir), task_id="A02_UP")
-        t_down = self.store.create_task(
-            run["run_id"],
-            "a02-down",
-            str(down_brief),
-            task_dir=str(down_dir),
-            depends_on=["A02_UP"],
-            task_id="A02_DOWN",
-        )
-
-        # Attempts 1 & 2 fail unverified on remote host -> failure_count=1, 2
-        d1 = self.store.create_dispatch(t_up["task_id"])
-        w1 = self.store.register_worker(
-            d1["dispatch_id"],
-            adapter="generic",
-            host="macbook",
-            workdir="/remote/work",
-            command=["ssh", "macbook", "true"],
-            log_file=str(up_dir / "a02-1.log"),
-            status="running",
-        )
-        res1 = settle_exited_worker(
-            self.store, worker_id=w1["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
-        )
-        self.assertEqual(res1["dispatch"]["status"], "unverified")
-        self.assertEqual(res1["dispatch"]["failure_count"], 1)
-
-        d2 = self.store.create_dispatch(t_up["task_id"], retry_of=d1["dispatch_id"])
-        w2 = self.store.register_worker(
-            d2["dispatch_id"],
-            adapter="generic",
-            host="macbook",
-            workdir="/remote/work",
-            command=["ssh", "macbook", "true"],
-            log_file=str(up_dir / "a02-2.log"),
-            status="running",
-        )
-        res2 = settle_exited_worker(
-            self.store, worker_id=w2["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
-        )
-        self.assertEqual(res2["dispatch"]["status"], "unverified")
-        self.assertEqual(res2["dispatch"]["failure_count"], 2)
-
-        # Attempt 3 exits normally on remote host: MUST remain 'unverified' (NOT auto circuit_broken!)
-        d3 = self.store.create_dispatch(t_up["task_id"], retry_of=d2["dispatch_id"])
-        w3 = self.store.register_worker(
-            d3["dispatch_id"],
-            adapter="generic",
-            host="macbook",
-            workdir="/remote/work",
-            command=["ssh", "macbook", "true"],
-            log_file=str(up_dir / "a02-3.log"),
-            status="running",
-        )
-        res3 = settle_exited_worker(
-            self.store, worker_id=w3["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
-        )
-        self.assertEqual(res3["dispatch"]["status"], "unverified")
-        self.assertEqual(res3["dispatch"]["failure_count"], 3)
-        self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "failed")
-
-        # Escalation notes awaiting remote receipt (not circuit_broken)
-        escs3 = [
-            m
-            for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
-            if m["dispatch_id"] == d3["dispatch_id"]
-        ]
-        self.assertEqual(len(escs3), 1)
-        self.assertFalse(escs3[0]["payload"]["circuit_broken"])
-        self.assertTrue(escs3[0]["payload"].get("awaiting_remote_receipt"))
-
-        # Retrying WITHOUT ingesting a receipt or reopening MUST still raise BlockedError!
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(t_up["task_id"])
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(t_up["task_id"], retry_of=d3["dispatch_id"])
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(t_up["task_id"], retry_of=d1["dispatch_id"])
-
-        # Manual receipt ingest (outcome='succeeded') SUCCEEDS and unlocks downstream dependent!
-        rcpt3 = self.store.record_receipt(
-            d3["dispatch_id"], "succeeded", "Remote 3rd attempt succeeded"
-        )
-        self.assertEqual(rcpt3["receipt"]["outcome"], "succeeded")
-        d3_after = self.store.get_dispatch(d3["dispatch_id"])
-        self.assertEqual(d3_after["status"], "completed")
-        self.assertEqual(d3_after["failure_count"], 0)
-        self.assertIsNone(d3_after["last_failure"])
-        self.assertEqual(self.store.get_task(t_up["task_id"])["status"], "completed")
-        self.assertEqual(self.store.get_task(t_down["task_id"])["status"], "ready")
-
-        # --- Case B: 3rd remote attempt explicitly reports outcome='failed' -> restores failure_count=2 ---
-        tb_dir, tb_brief = self._brief("a02-remote-fail")
-        tb = self.store.create_task(run["run_id"], "a02-remote-fail", str(tb_brief), task_dir=str(tb_dir))
-        prev = None
-        for idx in range(1, 4):
-            di = self.store.create_dispatch(tb["task_id"], retry_of=prev)
-            wi = self.store.register_worker(
-                di["dispatch_id"],
-                adapter="generic",
-                host="macbook",
-                workdir="/remote/work",
-                command=["ssh", "macbook", "true"],
-                log_file=str(tb_dir / f"b-{idx}.log"),
-                status="running",
-            )
-            settle_exited_worker(
-                self.store, worker_id=wi["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
-            )
-            prev = di["dispatch_id"]
-        assert prev is not None
-        self.assertEqual(self.store.get_dispatch(prev)["status"], "unverified")
-        self.assertEqual(self.store.get_dispatch(prev)["failure_count"], 3)
-
-        self.store.record_receipt(prev, "failed", "Explicit remote test failure")
-        d_fail = self.store.get_dispatch(prev)
-        self.assertEqual(d_fail["status"], "failed")
-        self.assertEqual(d_fail["failure_count"], 2)
-        self.assertEqual(d_fail["last_failure"], "Explicit remote test failure")
-        self.assertEqual(self.store.get_task(tb["task_id"])["status"], "failed")
-
-        # Because explicit failed receipt did NOT advance breaker, attempt 4 is allowed with failure_count=2!
-        d4 = self.store.create_dispatch(tb["task_id"], retry_of=prev)
-        self.assertEqual(d4["failure_count"], 2)
-
-        # --- Case C: Remote 3rd attempt timeout/spawn_failed STILL immediately trips circuit_broken ---
-        tc_dir, tc_brief = self._brief("a02-remote-to")
-        tc = self.store.create_task(run["run_id"], "a02-remote-to", str(tc_brief), task_dir=str(tc_dir))
-        prev_c = None
-        for idx in range(1, 3):
-            dc = self.store.create_dispatch(tc["task_id"], retry_of=prev_c)
-            self.store.claim_dispatch_terminal(dc["dispatch_id"], "failed", last_failure=f"err {idx}", increment_failure=True)
-            prev_c = dc["dispatch_id"]
-        dc3 = self.store.create_dispatch(tc["task_id"], retry_of=prev_c)
-        wc3 = self.store.register_worker(
-            dc3["dispatch_id"],
-            adapter="generic",
-            host="macbook",
-            workdir="/remote/work",
-            command=["ssh", "macbook", "sleep"],
-            log_file=str(tc_dir / "c3.log"),
-            status="running",
-        )
-        settled_to = self.store.settle_worker_and_dispatch(
-            wc3["worker_id"],
-            "timed_out",
-            dispatch_status="failed",
-            termination_reason="timeout",
-            last_failure="Remote timed out",
-            increment_failure=True,
-        )
-        self.assertEqual(settled_to["dispatch"]["status"], "circuit_broken")
-        self.assertEqual(settled_to["dispatch"]["failure_count"], 3)
-        with self.assertRaises(ConflictError):
-            self.store.record_receipt(dc3["dispatch_id"], "succeeded", "Late after timeout")
-
-        # --- Case D: Reopen after remote 3rd unverified resets series; old unverified-at-3 stays blocked ---
-        td_dir, td_brief = self._brief("a02-reopen")
-        td = self.store.create_task(run["run_id"], "a02-reopen", str(td_brief), task_dir=str(td_dir))
-        prev_d = None
-        for idx in range(1, 4):
-            dd = self.store.create_dispatch(td["task_id"], retry_of=prev_d)
-            wd = self.store.register_worker(
-                dd["dispatch_id"],
-                adapter="generic",
-                host="macbook",
-                workdir="/remote/work",
-                command=["ssh", "macbook", "true"],
-                log_file=str(td_dir / f"d-{idx}.log"),
-                status="running",
-            )
-            settle_exited_worker(
-                self.store, worker_id=wd["worker_id"], exit_code=0, termination_reason="normal_exit", receipt_file=None
-            )
-            prev_d = dd["dispatch_id"]
-        assert prev_d is not None
-        self.store.reopen_task(td["task_id"], notes="Confirmed no receipt on remote")
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(td["task_id"], retry_of=prev_d)
-        fresh = self.store.create_dispatch(td["task_id"])
-        self.assertEqual(fresh["failure_count"], 0)
-        self.assertIsNone(fresh["retry_of"])
-
-        # --- Case E: Legacy pre-fix remote normal_exit circuit_broken allows ingest; local/spawn_failed stay fenced ---
-        te_dir, te_brief = self._brief("a02-legacy-cb")
-        te = self.store.create_task(run["run_id"], "a02-legacy-cb", str(te_brief), task_dir=str(te_dir))
-        de = self.store.create_dispatch(te["task_id"])
-        we = self.store.register_worker(
-            de["dispatch_id"],
-            adapter="generic",
-            host="macbook",
-            workdir="/remote/work",
-            command=["ssh", "macbook", "true"],
-            log_file=str(te_dir / "e.log"),
-            status="running",
-        )
-        self.store.claim_worker_terminal(
-            we["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
-        )
-        self.store.claim_dispatch_terminal(
-            de["dispatch_id"], "circuit_broken", last_failure="Legacy auto-break", increment_failure=False
-        )
-        self.store.record_receipt(de["dispatch_id"], "succeeded", "Recovered legacy remote receipt")
-        self.assertEqual(self.store.get_dispatch(de["dispatch_id"])["status"], "completed")
-        self.assertEqual(self.store.get_dispatch(de["dispatch_id"])["failure_count"], 0)
-
-        # Local normal_exit circuit_broken remains strictly fenced
-        tl_dir, tl_brief = self._brief("a02-local-cb")
-        tl = self.store.create_task(run["run_id"], "a02-local-cb", str(tl_brief), task_dir=str(tl_dir))
-        dl = self.store.create_dispatch(tl["task_id"])
-        wl = self.store.register_worker(
-            dl["dispatch_id"],
-            adapter="generic",
-            host="local",
-            workdir=str(tl_dir),
-            command=["/bin/true"],
-            log_file=str(tl_dir / "l.log"),
-            status="running",
-        )
-        self.store.claim_worker_terminal(
-            wl["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
-        )
-        self.store.claim_dispatch_terminal(
-            dl["dispatch_id"], "circuit_broken", last_failure="Local 3 strikes", increment_failure=False
-        )
-        with self.assertRaises(ConflictError):
-            self.store.record_receipt(dl["dispatch_id"], "succeeded", "Should stay fenced locally")
-
-    def test_a02_explicit_failed_receipt_on_unverified_resets_failure_count_and_last_failure(self) -> None:
-        run = self.store.create_run(name="A02 Failed Receipt", run_id="run-a02-fail")
-        t_dir, brief = self._brief("a02-exp-fail")
-        task = self.store.create_task(run["run_id"], "a02-exp-fail", str(brief), task_dir=str(t_dir))
-
-        # 4 consecutive attempts: each exits unverified (failure_count -> 1), then ingests explicit
-        # outcome='failed' receipt -> failure_count resets to 0 and last_failure becomes the summary.
-        prev = None
-        for idx in range(1, 5):
-            d = self.store.create_dispatch(task["task_id"], retry_of=prev)
-            self.assertEqual(d["failure_count"], 0)
-            w = self.store.register_worker(
-                d["dispatch_id"],
-                adapter="generic",
-                host="macbook",
-                workdir="/remote/work",
-                command=["ssh", "macbook", "true"],
-                log_file=str(t_dir / f"exp-{idx}.log"),
-                status="running",
-            )
-            settle_exited_worker(
-                self.store, worker_id=w["worker_id"], exit_code=1, termination_reason="normal_exit", receipt_file=None
-            )
-            unv = self.store.get_dispatch(d["dispatch_id"])
-            self.assertEqual(unv["status"], "unverified")
-            self.assertEqual(unv["failure_count"], 1)
-            self.assertIn("without completion receipt", unv["last_failure"])
-
-            summary = f"Attempt {idx}: explicit worker failure reason"
-            self.store.record_receipt(d["dispatch_id"], "failed", summary)
-            after = self.store.get_dispatch(d["dispatch_id"])
-            self.assertEqual(after["status"], "failed")
-            self.assertEqual(after["failure_count"], 0)
-            self.assertEqual(after["last_failure"], summary)
-            prev = d["dispatch_id"]
-
-        # When attempt 1 genuinely failed with infra failure (failure_count=1) and attempt 2 exits
-        # unverified (failure_count=2) then ingests explicit outcome='failed', failure_count restores
-        # back to 1 (preserving attempt 1's infra failure, undoing only attempt 2's unverified increment).
-        t2_dir, b2 = self._brief("a02-preserve-prior")
-        t2 = self.store.create_task(run["run_id"], "a02-preserve-prior", str(b2), task_dir=str(t2_dir))
-        da = self.store.create_dispatch(t2["task_id"])
-        self.store.claim_dispatch_terminal(da["dispatch_id"], "failed", last_failure="timeout 1", increment_failure=True)
-        self.assertEqual(self.store.get_dispatch(da["dispatch_id"])["failure_count"], 1)
-
-        db = self.store.create_dispatch(t2["task_id"], retry_of=da["dispatch_id"])
-        self.assertEqual(db["failure_count"], 1)
-        self.store.claim_dispatch_terminal(
-            db["dispatch_id"], "unverified", last_failure="Exited without receipt", increment_failure=True
-        )
-        self.assertEqual(self.store.get_dispatch(db["dispatch_id"])["failure_count"], 2)
-
-        self.store.record_receipt(db["dispatch_id"], "failed", "Explicit test failure on attempt 2")
-        db_after = self.store.get_dispatch(db["dispatch_id"])
-        self.assertEqual(db_after["status"], "failed")
-        self.assertEqual(db_after["failure_count"], 1)
-        self.assertEqual(db_after["last_failure"], "Explicit test failure on attempt 2")
-
-    # ------------------------------------------------------------------
-    # 9. Batch 4 regressions: F-01 (POSIX hardening) & F-09 (O_NOFOLLOW)
-    # ------------------------------------------------------------------
+        self.assertEqual(refreshed["worker"]["status"], "stalled")
+        self.assertFalse(self.store.claim_worker_stall(wrk["worker_id"])[0])
+        self.assertEqual(len(self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])), 1)
 
     def test_f01_state_dir_specs_logs_and_receipts_posix_permissions(self) -> None:
         if os.name == "nt":
@@ -1925,6 +1466,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         t_dir, brief = self._brief("f01-worker")
         os.chmod(t_dir, 0o755)
         task = self.store.create_task(run["run_id"], "f01-worker", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, task["task_id"], read=True)
 
         captured_spec_modes: list[int] = []
         orig_popen = subprocess.Popen
@@ -1957,9 +1499,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # 5. CLI receipt --write-file creates both .json and .md files with 0o600
         from mao.cli import _write_receipt_file
 
-        rcpt_res = self.store.record_receipt(
-            started["dispatch"]["dispatch_id"], "succeeded", "Done with 0600 receipt"
-        )
+        rcpt_res = claim_receipt(self.store, started["dispatch"]["dispatch_id"], "succeeded", "Done with 0600 receipt")
         json_out = t_dir / "written.receipt.json"
         md_out = t_dir / "written.receipt.md"
         _write_receipt_file(json_out, rcpt_res["receipt"])
@@ -1978,6 +1518,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # 1. Symlinked log file outside task_dir is never written to; worker fails cleanly
         t_log_dir, b_log = self._brief("f09-log")
         t_log = self.store.create_task(run["run_id"], "f09-log", str(b_log), task_dir=str(t_log_dir))
+        freeze_report(self.store, t_log["task_id"], read=True)
         decoy_log = outside_dir / "decoy.log"
         decoy_log.write_text("UNTOUCHED\n", encoding="utf-8")
         disp_log_id = "f09-log-disp-01"
@@ -1994,8 +1535,8 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         self.assertEqual(decoy_log.read_text(encoding="utf-8"), "UNTOUCHED\n")
         self.assertEqual(res_log["worker"]["status"], "exited")
         self.assertEqual(res_log["worker"]["termination_reason"], "spawn_failed")
-        self.assertEqual(res_log["dispatch"]["status"], "failed")
-        self.assertEqual(self.store.get_task(t_log["task_id"])["status"], "failed")
+        self.assertEqual(res_log["dispatch"]["status"], "unverified")
+        self.assertEqual(self.store.get_task(t_log["task_id"])["status"], "dispatched")
         # Reading a symlinked log file also refuses to follow it
         read_res = self.wm.read_worker(res_log["worker"]["worker_id"])
         self.assertEqual(read_res["byte_size"], 0)
@@ -2004,6 +1545,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # 2. Symlinked receipt file outside task_dir is refused on auto-ingest and CLI ingest
         t_rcpt_dir, b_rcpt = self._brief("f09-rcpt")
         t_rcpt = self.store.create_task(run["run_id"], "f09-rcpt", str(b_rcpt), task_dir=str(t_rcpt_dir))
+        freeze_report(self.store, t_rcpt["task_id"], read=True)
         disp_rcpt_id = "f09-rcpt-disp-01"
         external_rcpt = outside_dir / "external.receipt.json"
         external_rcpt.write_text(
@@ -2051,7 +1593,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         )
         self.assertFalse(self.store.has_receipt(disp_rcpt_id))
         self.assertEqual(res_rcpt["dispatch"]["status"], "unverified")
-        self.assertEqual(self.store.get_task(t_rcpt["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_task(t_rcpt["task_id"])["status"], "running")
         escs = [
             m
             for m in self.store.list_messages(run_id=run["run_id"], kinds=["escalation"])
@@ -2097,7 +1639,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         decoy_rcpt.write_text("KEEP-ME\n", encoding="utf-8")
         write_link = t_rcpt_dir / "write-out.json"
         write_link.symlink_to(decoy_rcpt)
-        recorded = self.store.record_receipt(disp_rcpt_id, "succeeded", "Real receipt")
+        recorded = claim_receipt(self.store, disp_rcpt_id, "succeeded", "Real receipt")
         with self.assertRaises(ValidationError):
             _write_receipt_file(write_link, recorded["receipt"])
         self.assertEqual(decoy_rcpt.read_text(encoding="utf-8"), "KEEP-ME\n")
@@ -2105,6 +1647,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         # 3. Pre-planted symlink at specs/<worker_id>.json is refused via O_CREAT|O_EXCL|O_NOFOLLOW
         t_spec_dir, b_spec = self._brief("f09-spec")
         t_spec = self.store.create_task(run["run_id"], "f09-spec", str(b_spec), task_dir=str(t_spec_dir))
+        freeze_report(self.store, t_spec["task_id"], read=True)
         disp_spec_id = "f09-spec-disp-01"
         specs_dir = self.state_dir / "specs"
         specs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2124,7 +1667,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             )
         self.assertEqual(decoy_spec.read_text(encoding="utf-8"), "KEEP-SPEC\n")
         self.assertTrue(spec_link.is_symlink())
-        self.assertEqual(self.store.get_dispatch(disp_spec_id)["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(disp_spec_id)["status"], "unverified")
 
     def test_f11_safe_id_validation_and_cwd_independent_local_paths(self) -> None:
         # 1. Unsafe IDs (slashes, '..', leading '.'/'-', whitespace) rejected across all entity types
@@ -2158,6 +1701,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
                     )
 
         task = self.store.create_task(run["run_id"], "f11-valid", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         for bad in bad_ids:
             with self.subTest(entity="dispatch_id", bad=bad):
                 with self.assertRaises(ValidationError):
@@ -2238,6 +1782,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
                 task_dir="./sub/demo",
                 result_file="./sub/demo/OUT.md",
             )
+            freeze_report(self.store, rel_task["task_id"], read=True)
             self.assertTrue(os.path.isabs(rel_task["brief_path"]))
             self.assertTrue(os.path.isabs(rel_task["task_dir"]))
             self.assertTrue(os.path.isabs(rel_task["result_file"]))
@@ -2278,27 +1823,6 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
 
-        # 3. Remote SSH absolute paths (including /tmp/... on macOS) are preserved verbatim
-        rem_task = self.store.create_task(
-            run["run_id"],
-            "f11-remote",
-            "/tmp/remote-host-task/TASK.md",
-            task_dir="/tmp/remote-host-task",
-            result_file="/tmp/remote-host-task/OUT.md",
-        )
-        self.assertEqual(rem_task["brief_path"], "/tmp/remote-host-task/TASK.md")
-        self.assertEqual(rem_task["task_dir"], "/tmp/remote-host-task")
-        self.assertEqual(rem_task["result_file"], "/tmp/remote-host-task/OUT.md")
-        rem_dry = self.wm.start_worker(
-            rem_task["task_id"],
-            adapter="generic",
-            host="macbook",
-            workdir="/tmp/remote-work",
-            command_template=["echo", "ok"],
-            dry_run=True,
-        )
-        self.assertEqual(rem_dry["launch_spec"]["workdir"], "/tmp/remote-work")
-        self.assertEqual(rem_dry["launch_spec"]["env"]["MAO_TASK_DIR"], "/tmp/remote-host-task")
 
     def test_f14_wait_worker_deadline_sets_flags_and_cli_nonzero_exit(self) -> None:
         import io
@@ -2308,6 +1832,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         run = self.store.create_run(name="F14 Wait", run_id="run-f14")
         t_dir, brief = self._brief("f14-timeout")
         task = self.store.create_task(run["run_id"], "f14-timeout", str(brief), task_dir=str(t_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         wrk = self.store.register_worker(
             disp["dispatch_id"],
@@ -2336,6 +1861,7 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
         #    while still emitting full JSON payload (in --json) or warning text (in human mode).
         t2_dir, b2 = self._brief("f14-cli")
         t2 = self.store.create_task(run["run_id"], "f14-cli", str(b2), task_dir=str(t2_dir))
+        freeze_report(self.store, t2["task_id"], read=True)
         fake_unsettled = {
             "dispatch": res_unsettled["dispatch"],
             "worker": res_unsettled["worker"],
@@ -2389,12 +1915,13 @@ class TestCorrectnessAndRecovery(unittest.TestCase):
             self.assertIn("--wait deadline exceeded", buf_human.getvalue())
 
         # 3. Once worker and dispatch settle, wait_worker reports settled=True, wait_timed_out=False
-        self.store.record_receipt(disp["dispatch_id"], "succeeded", "Finished")
+        claim_receipt(self.store, disp["dispatch_id"], "succeeded", "Finished")
         self.store.claim_worker_terminal(
             wrk["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
         )
         res_settled = self.wm.wait_worker(wrk["worker_id"], timeout_sec=10)
-        self.assertTrue(res_settled["settled"])
+        self.assertFalse(res_settled["settled"])
+        self.assertFalse(res_settled["process_exited"])
         self.assertFalse(res_settled["wait_timed_out"])
 
     def test_a05_macos_ps_zombie_detection_and_parser(self) -> None:

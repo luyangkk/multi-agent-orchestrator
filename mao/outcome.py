@@ -14,7 +14,19 @@ from mao.errors import ConflictError, ValidationError
 from mao.models import open_regular_nofollow, validate_safe_id
 
 
-PROTOCOLS = ("one-v1", "outcome-v2")
+PROTOCOLS = ("outcome-v2",)
+
+
+def require_current_protocol(protocol: str) -> None:
+    if protocol == "one-v1":
+        raise ConflictError(
+            "one-v1 dispatches are historical. Use a new --state-dir for outcome-v2 execution",
+            details={"reason": "legacy_dispatch_protocol"},
+        )
+    if protocol not in PROTOCOLS:
+        raise ValidationError(f"Unsupported dispatch protocol {protocol!r}")
+
+
 COMPLETIONS = ("complete", "no_op", "partial", "failed", "unknown")
 REVIEW_VERDICTS = ("pass", "fail", "waived")
 EFFECT_STATES = ("planned", "approved", "in_flight", "confirmed", "failed", "unknown", "unmediated")
@@ -126,7 +138,7 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
     canonical_json(spec)
     spec = dict(_object(
         spec, "TaskSpec", "family workspace required_outcomes checks",
-        "profile allow_no_op partial_policy effects risk",
+        "profile allow_no_op partial_policy effects risk probe",
     ))
     _identifier(spec["family"], "family")
     if "profile" in spec:
@@ -150,6 +162,16 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
     for check in spec["checks"]:
         if type(check["required"]) is not bool:
             raise ValidationError("checks.required must be a boolean")
+    if "probe" in spec:
+        binding = _object(spec["probe"], "probe", "suite_version suite_sha256 case_id probe_run_id unit_id effort")
+        for key in ("suite_version", "case_id", "probe_run_id", "unit_id", "effort"):
+            _identifier(binding[key], f"probe.{key}")
+        require_digest(binding["suite_sha256"], "probe.suite_sha256")
+        if not any(
+            check["id"] == "review" and check["kind"] in ("reviewer", "human") and check["required"]
+            for check in spec["checks"]
+        ):
+            raise ValidationError("Probe TaskSpec requires an independent 'review' check")
 
     spec["effects"] = _items(spec.get("effects", []), "effects", "id kind target action risk", "params")
     from mao.effect_providers import validate_effect

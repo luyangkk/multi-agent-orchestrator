@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from mao._supervisor import run_supervisor
-from mao.adapters import render_launch_spec
 from mao.db import MaoStore
-from mao.errors import BlockedError, ConflictError, ValidationError
-from mao.models import SCHEMA_VERSION, utc_today_str
+from mao.errors import BlockedError, ConflictError
+from mao.models import SCHEMA_VERSION
 from mao.worker import WorkerManager
+from tests.dispatch_fixtures import claim_receipt, finish_report, freeze_report
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -62,424 +60,69 @@ class TestP006LaunchBindingAndReceiptAuthenticity(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_p0_06_fresh_state_dir_cannot_adopt_prior_run_receipt(self) -> None:
-        """Exact probe_p0_06 scenario: fresh state_b on same task_dir & slug must not adopt state_a receipt."""
-        state_a = self.tmp_dir / "state_a"
-        state_b = self.tmp_dir / "state_b"
-        shared_task_dir = self.tmp_dir / "shared_workspace"
-        shared_task_dir.mkdir(parents=True, exist_ok=True)
-        brief = shared_task_dir / "TASK.md"
-        brief.write_text("# Brief A\n", encoding="utf-8")
+    def _attempt(self, state, name, *, dispatch_id=None):
+        store = MaoStore(state)
+        run = store.create_run(name)
+        directory = self.tmp_dir / "shared-workspace"
+        directory.mkdir(exist_ok=True)
+        brief = directory / "TASK.md"
+        brief.write_text("Fixture brief", encoding="utf-8")
+        task = store.create_task(run["run_id"], "report", str(brief))
+        freeze_report(store, task["task_id"], read=True)
+        return store, store.create_dispatch(task["task_id"], dispatch_id=dispatch_id)
 
-        store_a = MaoStore(state_a)
-        wm_a = WorkerManager(store_a)
-        run_a = store_a.create_run("run-a", "first run")
-        task_a = store_a.create_task(
-            run_a["run_id"], "refresh", str(brief), task_dir=str(shared_task_dir)
-        )
-        writer_a = (
-            "import json, os, pathlib; "
-            "pathlib.Path(os.environ['MAO_RECEIPT_FILE']).write_text(json.dumps({"
-            "'dispatch_id': os.environ['MAO_DISPATCH_ID'], "
-            "'outcome': 'succeeded', "
-            "'summary': 'only run A', "
-            "'files_changed': ['out.md'], "
-            "'remaining_work': ''}))"
-        )
-        res_a = wm_a.start_worker(
-            task_a["task_id"],
-            adapter="generic",
-            command_template=[sys.executable, "-c", writer_a],
-            timeout_sec=10,
-            wait=True,
-        )
-        disp_a_id = res_a["dispatch"]["dispatch_id"]
-        today = utc_today_str()
-        self.assertRegex(disp_a_id, rf"^{re.escape(today)}-refresh-01-[0-9a-f]{{8}}$")
-        self.assertEqual(store_a.get_task(task_a["task_id"])["status"], "completed")
-
-        rcpt_a_path = shared_task_dir / f"{disp_a_id}.receipt.json"
-        self.assertTrue(rcpt_a_path.is_file())
-        rcpt_a_bytes_before = rcpt_a_path.read_bytes()
-        rcpt_a_mtime_before = rcpt_a_path.stat().st_mtime_ns
-
-        # Update brief and run from a brand-new state dir with a worker that crashes (exit 42)
-        brief.write_text("# Brief B (new requirements)\n", encoding="utf-8")
-        store_b = MaoStore(state_b)
-        wm_b = WorkerManager(store_b)
-        run_b = store_b.create_run("run-b", "second run")
-        task_b = store_b.create_task(
-            run_b["run_id"], "refresh", str(brief), task_dir=str(shared_task_dir)
-        )
-        res_b = wm_b.start_worker(
-            task_b["task_id"],
-            adapter="generic",
-            command_template=[sys.executable, "-c", "import sys; sys.exit(42)"],
-            timeout_sec=10,
-            wait=True,
-        )
-        disp_b_id = res_b["dispatch"]["dispatch_id"]
-        self.assertRegex(disp_b_id, rf"^{re.escape(today)}-refresh-01-[0-9a-f]{{8}}$")
-        self.assertNotEqual(disp_a_id, disp_b_id)
-
-        # Prior run's receipt file is preserved untouched for audit
-        self.assertEqual(rcpt_a_path.read_bytes(), rcpt_a_bytes_before)
-        self.assertEqual(rcpt_a_path.stat().st_mtime_ns, rcpt_a_mtime_before)
-
-        # Crashed Run B must NEVER report completed or all_succeeded
-        show_b = store_b.show_run(run_b["run_id"])
-        task_b_after = store_b.get_task(task_b["task_id"])
-        self.assertEqual(res_b["worker"]["exit_code"], 42)
-        self.assertEqual(res_b["dispatch"]["status"], "unverified")
-        self.assertIsNone(res_b["dispatch"].get("receipt"))
-        self.assertFalse(store_b.has_receipt(disp_b_id))
-        self.assertEqual(task_b_after["status"], "failed")
-        self.assertFalse(show_b["all_succeeded"])
-
-    def test_p0_06_explicit_dispatch_id_refuses_preexisting_receipt_locally_and_in_supervisor(
-        self,
-    ) -> None:
-        state_a = self.tmp_dir / "state_explicit_a"
-        state_b = self.tmp_dir / "state_explicit_b"
-        shared_dir = self.tmp_dir / "shared_explicit"
-        shared_dir.mkdir(parents=True, exist_ok=True)
-        brief = shared_dir / "TASK.md"
-        brief.write_text("# Shared brief\n", encoding="utf-8")
-
-        store_a = MaoStore(state_a)
-        wm_a = WorkerManager(store_a)
-        run_a = store_a.create_run("exp-a")
-        task_a = store_a.create_task(run_a["run_id"], "job", str(brief), task_dir=str(shared_dir))
-        writer_a = (
-            "import json, os, pathlib; "
-            "pathlib.Path(os.environ['MAO_RECEIPT_FILE']).write_text(json.dumps({"
-            "'dispatch_id': os.environ['MAO_DISPATCH_ID'], "
-            "'launch_token': os.environ['MAO_LAUNCH_TOKEN'], "
-            "'outcome': 'succeeded', "
-            "'summary': 'explicit run A', "
-            "'files_changed': [], "
-            "'remaining_work': ''}))"
-        )
-        res_a = wm_a.start_worker(
-            task_a["task_id"],
-            adapter="generic",
-            dispatch_id="shared-explicit-01",
-            command_template=[sys.executable, "-c", writer_a],
-            timeout_sec=10,
-            wait=True,
-        )
-        self.assertEqual(res_a["dispatch"]["status"], "completed")
-        rcpt_path = shared_dir / "shared-explicit-01.receipt.json"
-        before_bytes = rcpt_path.read_bytes()
-
-        # State B tries to launch with the same explicit dispatch_id -> refused before DB commit
-        store_b = MaoStore(state_b)
-        wm_b = WorkerManager(store_b)
-        run_b = store_b.create_run("exp-b")
-        task_b = store_b.create_task(run_b["run_id"], "job", str(brief), task_dir=str(shared_dir))
-        with self.assertRaises(ConflictError) as ctx:
-            wm_b.start_worker(
-                task_b["task_id"],
-                adapter="generic",
-                dispatch_id="shared-explicit-01",
-                command_template=[sys.executable, "-c", "import sys; sys.exit(42)"],
-                timeout_sec=10,
-                wait=True,
-            )
-        self.assertEqual(ctx.exception.details.get("reason"), "preexisting_receipt_file")
-        self.assertEqual(rcpt_path.read_bytes(), before_bytes)
-        self.assertEqual(store_b.get_task(task_b["task_id"])["status"], "ready")
-        self.assertEqual(store_b.list_dispatches(task_id=task_b["task_id"]), [])
-        self.assertEqual(store_b.list_workers(run_id=run_b["run_id"]), [])
-
-        # CLI with --request-id rolls back cleanly on pre-existing receipt conflict
+    def test_fresh_state_cannot_adopt_another_dispatch_receipt(self):
+        state_a, state_b = self.tmp_dir / "a", self.tmp_dir / "b"
+        a, first = self._attempt(state_a, "first", dispatch_id="fixed-attempt")
+        b, second = self._attempt(state_b, "second", dispatch_id="fixed-attempt")
+        key = first["dispatch_id"]
+        self.assertNotEqual(first["launch_token"], second["launch_token"])
+        exported = self.tmp_dir / "export.json"
         rc, _, err = _run_mao_cli(
-            state_b,
-            "worker",
-            "start",
-            "--request-id",
-            "req-preexisting-01",
-            "--task",
-            task_b["task_id"],
-            "--agent",
-            "generic",
-            "--dispatch-id",
-            "shared-explicit-01",
-            "--",
-            sys.executable,
-            "-c",
-            "import sys; sys.exit(42)",
+            state_a, "receipt", "record", "--dispatch", key, "--outcome", "succeeded",
+            "--summary", "First run", "--launch-token", first["launch_token"], "--write-file", str(exported),
         )
-        self.assertEqual(rc, 5, err)
-        self.assertEqual(json.loads(err)["error"]["code"], "conflict")
-        self.assertEqual(store_b.list_mutation_receipts(), [])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(a.has_receipt(key))
+        rc, _, err = _run_mao_cli(state_b, "receipt", "ingest", "--dispatch", key, "--file", str(exported))
+        self.assertEqual(rc, 2, err)
+        self.assertFalse(b.has_receipt(key))
+        self.assertEqual(b.get_task(second["task_id"])["status"], "dispatched")
 
-        # Supervisor TOCTOU defense: receipt file appears between registration and supervisor Popen
-        sup_dir = self.tmp_dir / "sup_toctou"
-        sup_dir.mkdir(parents=True, exist_ok=True)
-        sup_brief = sup_dir / "TASK.md"
-        sup_brief.write_text("# TOCTOU\n", encoding="utf-8")
-        task_t = store_b.create_task(
-            run_b["run_id"], "toctou", str(sup_brief), task_dir=str(sup_dir)
-        )
-        disp_t = store_b.create_dispatch(task_t["task_id"], dispatch_id="toctou-01")
-        log_t = sup_dir / "toctou-01.log"
-        rcpt_t = sup_dir / "toctou-01.receipt.json"
-        wrk_t = store_b.register_worker(
-            disp_t["dispatch_id"],
-            adapter="generic",
-            workdir=str(sup_dir),
-            command=[sys.executable, "-c", "import sys; sys.exit(42)"],
-            log_file=str(log_t),
-            timeout_sec=10,
-            status="starting",
-        )
-        # Plant stale receipt file right before supervisor runs
-        stale_bytes = json.dumps(
-            {
-                "dispatch_id": "toctou-01",
-                "outcome": "succeeded",
-                "summary": "stale toctou receipt",
-                "files_changed": [],
-                "remaining_work": "",
-            }
-        ).encode("utf-8")
-        rcpt_t.write_bytes(stale_bytes)
-        spec_t = self.tmp_dir / "toctou_spec.json"
-        spec_t.write_text(
-            json.dumps(
-                {
-                    "worker_id": wrk_t["worker_id"],
-                    "dispatch_id": disp_t["dispatch_id"],
-                    "launch_token": disp_t["launch_token"],
-                    "task_id": task_t["task_id"],
-                    "run_id": run_b["run_id"],
-                    "adapter": "generic",
-                    "host": "local",
-                    "workdir": str(sup_dir),
-                    "exec_command": [sys.executable, "-c", "import sys; sys.exit(42)"],
-                    "env": {},
-                    "log_file": str(log_t),
-                    "result_file": None,
-                    "receipt_file": str(rcpt_t),
-                    "timeout_sec": 10,
-                }
-            ),
-            encoding="utf-8",
-        )
-        sup_rc = run_supervisor(state_b, wrk_t["worker_id"], spec_t)
-        self.assertEqual(sup_rc, 1)
-        self.assertEqual(rcpt_t.read_bytes(), stale_bytes)
-        self.assertFalse(store_b.has_receipt("toctou-01"))
-        self.assertEqual(store_b.get_worker(wrk_t["worker_id"])["termination_reason"], "spawn_failed")
-        self.assertEqual(store_b.get_dispatch("toctou-01")["status"], "failed")
-        self.assertEqual(store_b.get_task(task_t["task_id"])["status"], "failed")
+    def test_existing_receipt_path_refuses_worker_start(self):
+        store, dispatch = self._attempt(self.tmp_dir / "state", "first", dispatch_id="fixed-attempt")
+        path = Path(dispatch["task_dir"]) / "fixed-attempt.receipt.json"
+        path.write_text("previous receipt", encoding="utf-8")
+        with self.assertRaises(ConflictError):
+            WorkerManager(store).start_worker(dispatch["task_id"], dispatch_id="fixed-attempt",
+                                              adapter="generic", command_template=["/bin/true"])
+        self.assertFalse(store.has_receipt("fixed-attempt"))
+        self.assertIsNone(store.get_dispatch("fixed-attempt")["worker"])
 
-    def test_p0_06_remote_ssh_wrapper_refuses_preexisting_receipt_and_exports_launch_token(
-        self,
-    ) -> None:
-        remote_dir = self.tmp_dir / "remote_task"
-        remote_dir.mkdir(parents=True, exist_ok=True)
-        marker_file = remote_dir / "ran.marker"
-        rcpt_file = remote_dir / "remote-disp-01.receipt.json"
-        token = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
-
-        spec = render_launch_spec(
-            adapter="generic",
-            host="ubuntu-box",
-            brief_path=str(remote_dir / "TASK.md"),
-            dispatch_id="remote-disp-01",
-            task_id="run-1-remote",
-            run_id="run-1",
-            task_dir=str(remote_dir),
-            workdir=str(remote_dir),
-            state_dir=str(self.tmp_dir / "state"),
-            command_template=[
-                sys.executable,
-                "-c",
-                "import os, pathlib, sys; "
-                "pathlib.Path(sys.argv[1]).write_text(os.environ['MAO_LAUNCH_TOKEN'])",
-                str(marker_file),
-            ],
-            timeout_sec=10,
-            launch_token=token,
+    def test_supervisor_rejects_receipt_from_wrong_launch(self):
+        state = self.tmp_dir / "state"
+        store, dispatch = self._attempt(state, "validate")
+        writer = """
+import json, os
+from pathlib import Path
+Path(os.environ["MAO_RECEIPT_FILE"]).write_text(json.dumps({
+    "dispatch_id": os.environ["MAO_DISPATCH_ID"],
+    "launch_token": "f" * 32,
+    "outcome": "succeeded",
+    "summary": "Wrong launch",
+    "files_changed": [],
+    "remaining_work": "",
+}))
+"""
+        attempt = WorkerManager(store).start_worker(
+            dispatch["task_id"], dispatch_id=dispatch["dispatch_id"], adapter="generic",
+            command_template=[sys.executable, "-c", writer], timeout_sec=10, wait=True,
         )
-        self.assertEqual(spec.launch_token, token)
-        self.assertEqual(spec.env["MAO_LAUNCH_TOKEN"], token)
-        self.assertIn(token, spec.prompt)
-        remote_script = spec.exec_command[-1]
-        self.assertIn(f"export MAO_LAUNCH_TOKEN={token}", remote_script)
-
-        # 1. Pre-existing regular receipt file on remote host -> refused with exit 126 before exec
-        rcpt_file.write_text('{"dispatch_id":"remote-disp-01","outcome":"succeeded"}', encoding="utf-8")
-        proc_exists = subprocess.run(
-            ["/bin/sh", "-c", remote_script],
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-        )
-        self.assertEqual(proc_exists.returncode, 126)
-        self.assertIn("refused pre-existing receipt file", proc_exists.stderr)
-        self.assertFalse(marker_file.exists())
-
-        # 2. Pre-existing broken symlink on remote host -> also refused with exit 126
-        rcpt_file.unlink()
-        rcpt_file.symlink_to(remote_dir / "nonexistent-target.json")
-        proc_link = subprocess.run(
-            ["/bin/sh", "-c", remote_script],
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-        )
-        self.assertEqual(proc_link.returncode, 126)
-        self.assertFalse(marker_file.exists())
-        rcpt_file.unlink()
-
-        # 3. Clean remote dir -> executes normally and receives MAO_LAUNCH_TOKEN
-        proc_ok = subprocess.run(
-            ["/bin/sh", "-c", remote_script],
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-        )
-        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-        self.assertEqual(marker_file.read_text(encoding="utf-8"), token)
-
-    def test_p0_06_launch_token_validation_across_auto_ingest_cli_ingest_and_record(self) -> None:
-        state_a = self.tmp_dir / "tok_state_a"
-        state_b = self.tmp_dir / "tok_state_b"
-        store_a = MaoStore(state_a)
-        store_b = MaoStore(state_b)
-        wm_b = WorkerManager(store_b)
-
-        run_a = store_a.create_run("tok-a")
-        run_b = store_b.create_run("tok-b")
-
-        dir_a = self.tmp_dir / "tok_dir_a"
-        dir_b = self.tmp_dir / "tok_dir_b"
-        dir_bad = self.tmp_dir / "tok_dir_bad"
-        dir_rec = self.tmp_dir / "tok_dir_rec"
-        for d in (dir_a, dir_b, dir_bad, dir_rec):
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "TASK.md").write_text("# Brief\n", encoding="utf-8")
-
-        # 1. Receipt written with State A's launch_token (via CLI --write-file) cannot be ingested into State B
-        t_a = store_a.create_task(run_a["run_id"], "same", str(dir_a / "TASK.md"), task_dir=str(dir_a))
-        store_a.create_dispatch(t_a["task_id"], dispatch_id="same-id-01")
-        exported_rcpt = self.tmp_dir / "state_a_exported.receipt.json"
-        rc_w, _, err_w = _run_mao_cli(
-            state_a,
-            "receipt",
-            "record",
-            "--dispatch",
-            "same-id-01",
-            "--outcome",
-            "succeeded",
-            "--summary",
-            "from state A",
-            "--write-file",
-            str(exported_rcpt),
-        )
-        self.assertEqual(rc_w, 0, err_w)
-        exported_data = json.loads(exported_rcpt.read_text(encoding="utf-8"))
-        self.assertEqual(
-            exported_data["launch_token"], store_a.get_dispatch("same-id-01")["launch_token"]
-        )
-
-        t_b = store_b.create_task(run_b["run_id"], "same", str(dir_b / "TASK.md"), task_dir=str(dir_b))
-        d_b = store_b.create_dispatch(t_b["task_id"], dispatch_id="same-id-01")
-        self.assertNotEqual(d_b["launch_token"], exported_data["launch_token"])
-
-        rc_ing, _, err_ing = _run_mao_cli(
-            state_b,
-            "receipt",
-            "ingest",
-            "--dispatch",
-            "same-id-01",
-            "--file",
-            str(exported_rcpt),
-        )
-        self.assertEqual(rc_ing, 2, err_ing)
-        self.assertEqual(json.loads(err_ing)["error"]["code"], "validation_error")
-        self.assertFalse(store_b.has_receipt("same-id-01"))
-
-        # 2. Auto-ingest rejects mismatched launch_token with escalation
-        t_bad = store_b.create_task(
-            run_b["run_id"], "badtok", str(dir_bad / "TASK.md"), task_dir=str(dir_bad)
-        )
-        bad_writer = (
-            "import json, os, pathlib; "
-            "pathlib.Path(os.environ['MAO_RECEIPT_FILE']).write_text(json.dumps({"
-            "'dispatch_id': os.environ['MAO_DISPATCH_ID'], "
-            "'launch_token': 'deadbeef' * 4, "
-            "'outcome': 'succeeded', "
-            "'summary': 'spoofed token', "
-            "'files_changed': [], "
-            "'remaining_work': ''}))"
-        )
-        res_bad = wm_b.start_worker(
-            t_bad["task_id"],
-            adapter="generic",
-            command_template=[sys.executable, "-c", bad_writer],
-            timeout_sec=10,
-            wait=True,
-        )
-        self.assertEqual(res_bad["dispatch"]["status"], "unverified")
-        self.assertFalse(store_b.has_receipt(res_bad["dispatch"]["dispatch_id"]))
-        escs = [
-            m
-            for m in store_b.list_messages(run_id=run_b["run_id"], kinds=["escalation"])
-            if m["dispatch_id"] == res_bad["dispatch"]["dispatch_id"]
-        ]
-        self.assertTrue(
-            any(m["subject"] == "Receipt launch_token mismatch" for m in escs),
-            f"Expected launch_token mismatch escalation, got: {escs}",
-        )
-
-        # 3. CLI `receipt record`: wrong --launch-token rejected; outer unrelated MAO_* env does not break coordinator
-        t_rec = store_b.create_task(
-            run_b["run_id"], "rec", str(dir_rec / "TASK.md"), task_dir=str(dir_rec)
-        )
-        d_rec = store_b.create_dispatch(t_rec["task_id"])
-        with self.assertRaises(ValidationError) as ctx_tok:
-            store_b.record_receipt(
-                d_rec["dispatch_id"], "succeeded", "bad token api", launch_token="wrong-token"
-            )
-        self.assertEqual(ctx_tok.exception.details.get("reason"), "launch_token_mismatch")
-        rc_wrong, _, err_wrong = _run_mao_cli(
-            state_b,
-            "receipt",
-            "record",
-            "--dispatch",
-            d_rec["dispatch_id"],
-            "--launch-token",
-            "wrong-token",
-            "--outcome",
-            "succeeded",
-            "--summary",
-            "bad token",
-        )
-        self.assertEqual(rc_wrong, 2, err_wrong)
-        self.assertFalse(store_b.has_receipt(d_rec["dispatch_id"]))
-
-        # Coordinator running inside an outer worker's env (different MAO_DISPATCH_ID & MAO_LAUNCH_TOKEN)
-        rc_outer, _, err_outer = _run_mao_cli(
-            state_b,
-            "receipt",
-            "record",
-            "--dispatch",
-            d_rec["dispatch_id"],
-            "--outcome",
-            "succeeded",
-            "--summary",
-            "recorded by coordinator",
-            extra_env={
-                "MAO_DISPATCH_ID": "some-other-outer-dispatch",
-                "MAO_LAUNCH_TOKEN": "outer-worker-token-unrelated",
-            },
-        )
-        self.assertEqual(rc_outer, 0, err_outer)
-        self.assertEqual(store_b.get_task(t_rec["task_id"])["status"], "completed")
+        self.assertEqual(attempt["dispatch"]["status"], "unverified")
+        self.assertFalse(store.has_receipt(dispatch["dispatch_id"]))
+        self.assertIn("Receipt launch_token mismatch", [
+            message["subject"] for message in store.list_messages(kinds=["escalation"])
+        ])
 
 
 class TestP008DagProvenanceAndInvalidation(unittest.TestCase):
@@ -510,339 +153,49 @@ class TestP008DagProvenanceAndInvalidation(unittest.TestCase):
             depends_on=deps,
             task_id=task_id,
         )
+        freeze_report(self.store, task["task_id"])
         return task, td
 
-    def test_p0_08_reopen_without_cascade_invalidates_downstream_unverified_dispatch(self) -> None:
-        """Exact probe_p0_08 Case A: A -> B -> C; B unverified; reopen A (no cascade) invalidates B."""
-        run = self.store.create_run("p08-reopen", "late receipt after reopen")
-        tA, _ = self._mk_task(run["run_id"], "a", task_id="A")
-        tB, _ = self._mk_task(run["run_id"], "b", [tA["task_id"]], task_id="B")
-        tC, _ = self._mk_task(run["run_id"], "c", [tB["task_id"]], task_id="C")
-
-        # Complete A (v1)
-        dA1 = self.store.create_dispatch(tA["task_id"])
-        self.assertEqual(dA1["upstream_dispatches"], {})
-        self.store.record_receipt(dA1["dispatch_id"], "succeeded", "old A output")
-
-        # Run B -> exits without receipt -> dispatch unverified, task B failed
-        resB1 = self.wm.start_worker(
-            tB["task_id"],
-            adapter="generic",
-            command_template=[sys.executable, "-c", "pass"],
-            timeout_sec=10,
-            wait=True,
-        )
-        dB1_id = resB1["dispatch"]["dispatch_id"]
-        self.assertEqual(resB1["dispatch"]["status"], "unverified")
-        self.assertEqual(resB1["dispatch"]["upstream_dispatches"], {"A": dA1["dispatch_id"]})
-        self.assertEqual(self.store.get_task("B")["status"], "failed")
-
-        # Reopen A WITHOUT --cascade -> must invalidate B's unverified dispatch
-        self.store.reopen_task("A", notes="found bug in A")
-        self.assertEqual(self.store.get_task("A")["status"], "ready")
-        tB_after = self.store.get_task("B")
-        self.assertEqual(tB_after["status"], "pending")
-        self.assertIsNone(tB_after["current_dispatch_id"])
-
-        reopen_msgs = [
-            m
-            for m in self.store.list_messages(run_id=run["run_id"], kinds=["info"])
-            if m["task_id"] == "A"
-        ]
-        self.assertEqual(reopen_msgs[-1]["payload"]["invalidated_dependents"], ["B"])
-        self.assertEqual(reopen_msgs[-1]["payload"]["invalidated_dispatches"], [dB1_id])
-
-        # Late receipt for B1 (derived from old A) arrives via CLI receipt ingest -> MUST fail!
-        rcpt_file = self.tmp_dir / "late_b1.receipt.json"
-        rcpt_file.write_text(
-            json.dumps(
-                {
-                    "dispatch_id": dB1_id,
-                    "outcome": "succeeded",
-                    "summary": "derived from old A",
-                    "files_changed": ["b.md"],
-                    "remaining_work": "",
-                }
-            ),
-            encoding="utf-8",
-        )
-        rc_ing1, _, err_ing1 = _run_mao_cli(
-            self.state_dir, "receipt", "ingest", "--dispatch", dB1_id, "--file", str(rcpt_file)
-        )
-        self.assertEqual(rc_ing1, 5, err_ing1)
-        self.assertEqual(json.loads(err_ing1)["error"]["code"], "conflict")
-        self.assertFalse(self.store.has_receipt(dB1_id))
-        self.assertEqual(self.store.get_task("B")["status"], "pending")
-        self.assertEqual(self.store.get_task("C")["status"], "pending")
-
-        # Even after A re-runs and completes (dA2), stale B1 receipt MUST STILL be rejected!
-        dA2 = self.store.create_dispatch("A")
-        self.store.record_receipt(dA2["dispatch_id"], "succeeded", "corrected new A")
-        self.assertEqual(self.store.get_task("B")["status"], "ready")
-        self.assertEqual(self.store.get_task("C")["status"], "pending")
-
-        rc_ing2, _, err_ing2 = _run_mao_cli(
-            self.state_dir, "receipt", "ingest", "--dispatch", dB1_id, "--file", str(rcpt_file)
-        )
-        self.assertEqual(rc_ing2, 5, err_ing2)
-        self.assertFalse(self.store.has_receipt(dB1_id))
-        self.assertFalse(self.store.show_run(run["run_id"])["all_succeeded"])
-
-        # Re-running B against new A (dA2) records fresh provenance and completes the chain cleanly
-        dB2 = self.store.create_dispatch("B")
-        self.assertIsNone(dB2["retry_of"])
-        self.assertEqual(dB2["upstream_dispatches"], {"A": dA2["dispatch_id"]})
-        self.store.record_receipt(dB2["dispatch_id"], "succeeded", "derived from new A")
-        self.assertEqual(self.store.get_task("C")["status"], "ready")
-
-        dC1 = self.store.create_dispatch("C")
-        self.assertEqual(dC1["upstream_dispatches"], {"B": dB2["dispatch_id"]})
-        self.store.record_receipt(dC1["dispatch_id"], "succeeded", "C from fresh B")
-        show_final = self.store.show_run(run["run_id"])
-        self.assertTrue(show_final["all_succeeded"])
-        self.assertEqual(show_final["convergence"], "all_done")
-
-    def test_p0_08_record_receipt_transactional_unmet_dep_and_provenance_checks(self) -> None:
-        """Defense-in-depth inside record_receipt: verifies _unmet_dependencies and upstream snapshot."""
-        run = self.store.create_run("p08-prov", "transactional provenance checks")
-        self._mk_task(run["run_id"], "a", task_id="PA")
-        self._mk_task(run["run_id"], "b", ["PA"], task_id="PB")
-        self._mk_task(run["run_id"], "extra", task_id="PX")
-
-        dA1 = self.store.create_dispatch("PA")
-        self.store.record_receipt(dA1["dispatch_id"], "succeeded", "PA v1")
-        dB1 = self.store.create_dispatch("PB")
-        self.assertEqual(dB1["upstream_dispatches"], {"PA": dA1["dispatch_id"]})
-
-        # Simulate PA becoming incomplete while PB still holds dB1 as current_dispatch_id
-        conn = sqlite3.connect(str(self.state_dir / "state.db"))
-        conn.execute("UPDATE tasks SET status = 'ready', current_dispatch_id = NULL WHERE task_id = 'PA'")
-        conn.commit()
-        conn.close()
-
-        with self.assertRaises(ConflictError) as ctx_unmet:
-            self.store.record_receipt(dB1["dispatch_id"], "succeeded", "should fail unmet dep")
-        self.assertEqual(ctx_unmet.exception.details.get("reason"), "unmet_dependencies")
-        self.assertEqual(ctx_unmet.exception.details.get("unmet_dependencies"), ["PA"])
-        self.assertFalse(self.store.has_receipt(dB1["dispatch_id"]))
-        self.assertNotEqual(self.store.get_task("PB")["status"], "completed")
-
-        # Now PA re-completes under a NEW dispatch dA2 -> deps are met, but provenance mismatches!
-        dA2 = self.store.create_dispatch("PA")
-        self.store.record_receipt(dA2["dispatch_id"], "succeeded", "PA v2")
-        with self.assertRaises(ConflictError) as ctx_prov:
-            self.store.record_receipt(dB1["dispatch_id"], "succeeded", "should fail provenance")
-        self.assertEqual(ctx_prov.exception.details.get("reason"), "upstream_provenance_mismatch")
-        self.assertEqual(ctx_prov.exception.details.get("mismatched_dependencies"), ["PA"])
-        self.assertEqual(
-            ctx_prov.exception.details.get("expected_upstream_dispatches"),
-            {"PA": dA1["dispatch_id"]},
-        )
-        self.assertEqual(
-            ctx_prov.exception.details.get("actual_upstream_dispatches"),
-            {"PA": dA2["dispatch_id"]},
-        )
-        self.assertFalse(self.store.has_receipt(dB1["dispatch_id"]))
-
-        # Explicit failed receipt is still recordable for audit without falsely completing PB
-        fail_res = self.store.record_receipt(dB1["dispatch_id"], "failed", "aborted stale attempt")
-        self.assertEqual(fail_res["receipt"]["outcome"], "failed")
-        self.assertEqual(self.store.get_task("PB")["status"], "failed")
-
-        # Adding a newly completed prerequisite directly in DB after dispatch snapshot is also caught
-        dX1 = self.store.create_dispatch("PX")
-        self.store.record_receipt(dX1["dispatch_id"], "succeeded", "PX done")
-        dB2 = self.store.create_dispatch("PB")
-        self.assertEqual(dB2["upstream_dispatches"], {"PA": dA2["dispatch_id"]})
-        conn2 = sqlite3.connect(str(self.state_dir / "state.db"))
-        conn2.execute(
-            "INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES ('PB', 'PX')"
-        )
-        conn2.commit()
-        conn2.close()
-        with self.assertRaises(ConflictError) as ctx_added:
-            self.store.record_receipt(dB2["dispatch_id"], "succeeded", "missed PX")
-        self.assertEqual(ctx_added.exception.details.get("reason"), "upstream_provenance_mismatch")
-        self.assertEqual(ctx_added.exception.details.get("mismatched_dependencies"), ["PX"])
-
-    def test_p0_08_add_dependency_blocked_on_gate_created_and_failed_unverified_dispatches(
-        self,
-    ) -> None:
-        """Exact probe_p0_08 Cases B & C plus controls."""
-        run = self.store.create_run("p08-adddep", "add_dependency guards")
-        t_pre, _ = self._mk_task(run["run_id"], "prereq", task_id="PRE")
-        t_gate, _ = self._mk_task(run["run_id"], "gated", task_id="GATED")
-        t_unv, _ = self._mk_task(run["run_id"], "unverified", task_id="UNV")
-        t_gate_clean, _ = self._mk_task(run["run_id"], "gated-clean", task_id="GATED_CLEAN")
-        t_stopped, _ = self._mk_task(run["run_id"], "stopped", task_id="STOPPED")
-
-        # Case B: gate-blocked task holding a 'created' dispatch -> add_dependency MUST raise ConflictError
-        d_gate = self.store.create_dispatch(t_gate["task_id"])
-        self.store.create_gate(t_gate["task_id"], "need decision", options=["go", "stop"])
-        self.assertEqual(self.store.get_task("GATED")["status"], "blocked")
-        with self.assertRaises(ConflictError) as ctx_b:
-            self.store.add_dependency(t_gate["task_id"], t_pre["task_id"])
-        self.assertEqual(ctx_b.exception.details.get("dispatch_id"), d_gate["dispatch_id"])
-        self.assertEqual(ctx_b.exception.details.get("dispatch_status"), "created")
-
-        # Case C: failed task holding an 'unverified' dispatch -> add_dependency MUST raise ConflictError
-        res_u = self.wm.start_worker(
-            t_unv["task_id"],
-            adapter="generic",
-            command_template=[sys.executable, "-c", "pass"],
-            timeout_sec=10,
-            wait=True,
-        )
-        self.assertEqual(self.store.get_task("UNV")["status"], "failed")
-        self.assertEqual(res_u["dispatch"]["status"], "unverified")
-        with self.assertRaises(ConflictError) as ctx_c:
-            self.store.add_dependency(t_unv["task_id"], t_pre["task_id"])
-        self.assertEqual(ctx_c.exception.details.get("dispatch_id"), res_u["dispatch"]["dispatch_id"])
-        self.assertEqual(ctx_c.exception.details.get("dispatch_status"), "unverified")
-
-        # Control 1: gate-blocked task with NO dispatch CAN accept a new dependency; resolve_gate -> pending
-        gate_clean = self.store.create_gate(t_gate_clean["task_id"], "wait?", options=["ok"])
-        self.store.add_dependency(t_gate_clean["task_id"], t_pre["task_id"])
-        res_gc = self.store.resolve_gate(gate_clean["gate_id"], "ok")
-        self.assertEqual(res_gc["task_status"], "pending")
-        self.assertEqual(self.store.get_task("GATED_CLEAN")["status"], "pending")
-
-        # Control 2: failed task with a non-ingestible 'stopped' dispatch CAN accept a new dependency
-        d_st = self.store.create_dispatch(t_stopped["task_id"])
-        self.store.update_dispatch_status(d_st["dispatch_id"], "stopped")
-        self.store.mark_task_failed_if_current(t_stopped["task_id"], d_st["dispatch_id"])
-        updated_st = self.store.add_dependency(t_stopped["task_id"], t_pre["task_id"])
-        self.assertEqual(updated_st["depends_on"], ["PRE"])
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(t_stopped["task_id"])
-
-    def test_p0_08_resolve_gate_rechecks_unmet_deps_and_provenance_before_restoring_dispatched(
-        self,
-    ) -> None:
-        """resolve_gate must never restore 'dispatched' if dependencies are unmet or provenance drifted."""
-        run = self.store.create_run("p08-gate-resolve", "resolve_gate dep & provenance recheck")
-        self._mk_task(run["run_id"], "pre", task_id="GR_PRE")
-        self._mk_task(run["run_id"], "tgt1", task_id="GR_TGT1")
-        self._mk_task(run["run_id"], "up", task_id="GR_UP")
-        self._mk_task(run["run_id"], "tgt2", ["GR_UP"], task_id="GR_TGT2")
-
-        # 1. Legacy/drifted state: gate-blocked task with 'created' dispatch AND unmet dependency
-        d1 = self.store.create_dispatch("GR_TGT1")
-        g1 = self.store.create_gate("GR_TGT1", "approve?", options=["go"])
-        conn = sqlite3.connect(str(self.state_dir / "state.db"))
-        conn.execute(
-            "INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES ('GR_TGT1', 'GR_PRE')"
-        )
-        conn.commit()
-        conn.close()
-
-        res1 = self.store.resolve_gate(g1["gate_id"], "go")
-        self.assertEqual(res1["task_status"], "pending")
-        t1_after = self.store.get_task("GR_TGT1")
-        self.assertEqual(t1_after["status"], "pending")
-        self.assertIsNone(t1_after["current_dispatch_id"])
-        self.assertEqual(self.store.get_dispatch(d1["dispatch_id"])["status"], "stopped")
+    def test_reopen_requires_downstream_attempt_to_settle(self):
+        run = self.store.create_run("provenance")
+        parent, _ = self._mk_task(run["run_id"], "up")
+        child, _ = self._mk_task(run["run_id"], "down", [parent["task_id"]])
+        upstream = self.store.create_dispatch(parent["task_id"])
+        finish_report(self.store, upstream)
+        downstream = self.store.create_dispatch(child["task_id"])
+        self.assertEqual(downstream["upstream_dispatches"], {parent["task_id"]: upstream["dispatch_id"]})
         with self.assertRaises(ConflictError):
-            self.store.record_receipt(d1["dispatch_id"], "succeeded", "stale gate receipt")
+            self.store.reopen_task(parent["task_id"], notes="Needs recheck")
 
-        # 2. Upstream completed -> TGT2 dispatched & gated -> upstream changed to new dispatch ->
-        #    resolve_gate sees stale provenance, retires created dispatch, sets status='ready'
-        d_up1 = self.store.create_dispatch("GR_UP")
-        self.store.record_receipt(d_up1["dispatch_id"], "succeeded", "up v1")
-        d2 = self.store.create_dispatch("GR_TGT2")
-        g2 = self.store.create_gate("GR_TGT2", "approve 2?", options=["go"])
-
-        # Simulate upstream re-completed under a new dispatch while TGT2 was gated
-        d_up2_id = "gr-up-new-disp-02"
-        conn2 = sqlite3.connect(str(self.state_dir / "state.db"))
-        conn2.execute(
-            "INSERT INTO dispatches (dispatch_id, task_id, run_id, attempt, retry_of, change_summary, "
-            "task_dir, brief_path, status, failure_count, created_at) "
-            "VALUES (?, 'GR_UP', ?, 2, ?, '', '/tmp', '/tmp/TASK.md', 'completed', 0, '2026-12-15T00:00:00Z')",
-            (d_up2_id, run["run_id"], d_up1["dispatch_id"]),
-        )
-        conn2.execute(
-            "UPDATE tasks SET current_dispatch_id = ? WHERE task_id = 'GR_UP'",
-            (d_up2_id,),
-        )
-        conn2.commit()
-        conn2.close()
-
-        res2 = self.store.resolve_gate(g2["gate_id"], "go")
-        self.assertEqual(res2["task_status"], "ready")
-        t2_after = self.store.get_task("GR_TGT2")
-        self.assertEqual(t2_after["status"], "ready")
-        self.assertIsNone(t2_after["current_dispatch_id"])
-        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["status"], "stopped")
-
-    def test_p0_08_reopen_invalidates_remote_unverified_and_blocked_downstream_dispatches(
-        self,
-    ) -> None:
-        run = self.store.create_run("p08-remote-blocked", "remote unverified & blocked downstream")
-        self._mk_task(run["run_id"], "up", task_id="RB_UP")
-        _, rem_dir = self._mk_task(run["run_id"], "rem", ["RB_UP"], task_id="RB_REM")
-        _, blk_dir = self._mk_task(run["run_id"], "blk", ["RB_UP"], task_id="RB_BLK")
-
-        d_up1 = self.store.create_dispatch("RB_UP")
-        self.store.record_receipt(d_up1["dispatch_id"], "succeeded", "up v1")
-
-        # 1. Remote SSH worker exiting at 3 consecutive failures (unverified, failure_count=3)
-        d_rem = self.store.create_dispatch("RB_REM")
-        w_rem = self.store.register_worker(
-            d_rem["dispatch_id"],
-            adapter="generic",
-            host="ubuntu-box",
-            workdir="/remote/work",
-            command=["ssh", "ubuntu-box", "true"],
-            log_file=str(rem_dir / "rem.log"),
-            status="running",
-        )
-        self.store.claim_worker_terminal(
-            w_rem["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
-        )
-        self.store.claim_dispatch_terminal(
-            d_rem["dispatch_id"], "unverified", last_failure="awaiting remote receipt", increment_failure=True
-        )
-        self.store.mark_task_failed_if_current("RB_REM", d_rem["dispatch_id"])
-
-        # 2. Downstream task that became unverified and then had a decision gate opened on top
-        d_blk = self.store.create_dispatch("RB_BLK")
-        w_blk = self.store.register_worker(
-            d_blk["dispatch_id"],
-            adapter="generic",
-            host="local",
-            workdir=str(blk_dir),
-            command=[sys.executable, "-c", "pass"],
-            log_file=str(blk_dir / "blk.log"),
-            status="running",
-        )
-        self.store.claim_worker_terminal(
-            w_blk["worker_id"], "exited", exit_code=0, termination_reason="normal_exit"
-        )
-        self.store.claim_dispatch_terminal(
-            d_blk["dispatch_id"], "unverified", last_failure="no receipt", increment_failure=True
-        )
-        self.store.mark_task_failed_if_current("RB_BLK", d_blk["dispatch_id"])
-        g_blk = self.store.create_gate("RB_BLK", "investigate?", options=["retry"])
-        self.assertEqual(self.store.get_task("RB_BLK")["status"], "blocked")
-
-        # Reopen RB_UP without --cascade -> invalidates BOTH RB_REM and RB_BLK's unverified dispatches
-        self.store.reopen_task("RB_UP", notes="redo upstream")
-        rem_after = self.store.get_task("RB_REM")
-        blk_after = self.store.get_task("RB_BLK")
-        self.assertEqual(rem_after["status"], "pending")
-        self.assertIsNone(rem_after["current_dispatch_id"])
-        # RB_BLK keeps its open gate ('blocked') while its stale unverified dispatch is invalidated
-        self.assertEqual(blk_after["status"], "blocked")
-        self.assertIsNone(blk_after["current_dispatch_id"])
-
+        key = downstream["dispatch_id"]
+        self.store.reject_dispatch(key, reason="Recheck upstream")
+        self.store.release_workspace(downstream["workspace_id"], key, downstream["generation"])
+        self.store.reopen_task(parent["task_id"], notes="Needs recheck", cascade=True)
         with self.assertRaises(ConflictError):
-            self.store.record_receipt(d_rem["dispatch_id"], "succeeded", "stale remote receipt")
-        # Resolving RB_BLK's gate transitions it to 'pending' (since RB_UP is reopened), never 'dispatched'
-        res_blk = self.store.resolve_gate(g_blk["gate_id"], "retry")
-        self.assertEqual(res_blk["task_status"], "pending")
+            claim_receipt(self.store, key)
+        self.assertEqual(self.store.get_task(child["task_id"])["status"], "pending")
+
+    def test_new_dependency_cannot_rebind_a_prepared_attempt(self):
+        run = self.store.create_run("dependency")
+        parent, _ = self._mk_task(run["run_id"], "up")
+        child, _ = self._mk_task(run["run_id"], "down")
+        dispatch = self.store.create_dispatch(child["task_id"])
+        gate = self.store.create_gate(child["task_id"], "Proceed?")
         with self.assertRaises(ConflictError):
-            self.store.record_receipt(d_blk["dispatch_id"], "succeeded", "stale gated receipt")
+            self.store.add_dependency(child["task_id"], parent["task_id"])
+
+        # Exercise the start-time check against an old or interrupted coordinator's writes.
+        with self.store._connect(write=True) as conn:
+            conn.execute("INSERT INTO task_dependencies VALUES (?, ?)", (child["task_id"], parent["task_id"]))
+        resolved = self.store.resolve_gate(gate["gate_id"], "yes")
+        self.assertEqual(resolved["task_status"], "pending")
+        with self.assertRaisesRegex(BlockedError, "upstream dependencies"):
+            self.store.register_worker(
+                dispatch["dispatch_id"], adapter="claude", workdir=dispatch["task_dir"],
+                command=["fixture"], log_file=str(self.tmp_dir / "worker.log"),
+            )
+        self.assertEqual(claim_receipt(self.store, dispatch["dispatch_id"])["unblocked_tasks"], [])
+        self.assertEqual(self.store.get_task(child["task_id"])["status"], "pending")
 
 
 class TestBatch2SchemaMigrations(unittest.TestCase):
@@ -1087,23 +440,13 @@ class TestBatch2SchemaMigrations(unittest.TestCase):
         self.assertIsNone(leg_ok["launch_token"])
         self.assertIsNone(leg_ok["upstream_dispatches"])
 
-        # Valid in-flight legacy v4 unverified dispatch (upstream t-up IS completed) still ingests cleanly
-        store.record_receipt("d-ok-1", "succeeded", "legacy v4 remote receipt")
-        self.assertEqual(store.get_task("t-ok-down")["status"], "completed")
-
-        # Legacy v4 unverified dispatch with unmet upstream dependency is STILL blocked!
-        with self.assertRaises(ConflictError) as ctx_leg:
-            store.record_receipt("d-bad-1", "succeeded", "should be blocked by unmet dep")
-        self.assertEqual(ctx_leg.exception.details.get("reason"), "unmet_dependencies")
-        self.assertFalse(store.has_receipt("d-bad-1"))
-
-        # New dispatches created on upgraded v5 store populate launch_token and upstream_dispatches
-        t_new = store.create_task(
-            "run-v4", "v5-child", "/tmp/v5/TASK.md", task_dir="/tmp/v5", depends_on=["t-ok-down"]
-        )
-        d_new = store.create_dispatch(t_new["task_id"])
-        self.assertRegex(d_new["launch_token"], r"^[0-9a-f]{32}$")
-        self.assertEqual(d_new["upstream_dispatches"], {"t-ok-down": "d-ok-1"})
+        for dispatch_id in ("d-ok-1", "d-bad-1"):
+            with self.assertRaisesRegex(ConflictError, "--state-dir"):
+                store.record_receipt(dispatch_id, "succeeded", "Late historical receipt")
+            self.assertFalse(store.has_receipt(dispatch_id))
+        self.assertEqual(store.get_task("t-ok-down")["status"], "failed")
+        with self.assertRaisesRegex(ConflictError, "--state-dir"):
+            store.create_dispatch("t-ok-down")
 
     def test_legacy_v2_with_duplicate_active_workers_recovers_to_v5(self) -> None:
         """P0-12 compatibility: legacy v2 DB with duplicate starting rows recovers and upgrades cleanly to v5."""

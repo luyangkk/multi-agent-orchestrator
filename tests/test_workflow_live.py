@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from mao.cli import _routing_file
 from mao.db import MaoStore
-from mao.errors import BlockedError, ConflictError, SafetyError, ValidationError
+from mao.errors import BlockedError, ConflictError, NotFoundError, SafetyError, ValidationError
 from mao.orchestration.context import write_bundle
 from mao.orchestration.live import (
     advance_workflow, load_bundle, observe_workflow, reconcile_workflow, register_workflow, watch_workflow,
@@ -106,7 +106,7 @@ class WorkflowLiveTests(unittest.TestCase):
         plan = create_plan(contract)
         run = register_workflow(self.store, self.make_bundle(plan, "linked"), self.assignments, "register-linked")
         task_id = run["tasks"]["execute"]
-        with self.assertRaisesRegex(ConflictError, "require outcome-v2"):
+        with self.assertRaisesRegex(NotFoundError, "TaskSpec not found"):
             self.store.create_dispatch(task_id)
         task = self.store.get_task(task_id)
         self.store.register_workspace(task_id, "task_dir", task["task_dir"])
@@ -116,8 +116,7 @@ class WorkflowLiveTests(unittest.TestCase):
         spec["checks"].extend(checks)
         frozen = self.store.set_task_spec(task_id, spec)
         with self.assertRaisesRegex(ConflictError, "missing required workflow acceptance checks"):
-            self.store.create_dispatch(task_id, protocol="outcome-v2", workspace_id=task_id,
-                                       spec_version=old["version"])
+            self.store.create_dispatch(task_id, spec_version=old["version"])
         self.assertEqual(self.store.list_dispatches(), [])
         dispatch_id = self.launch(run["run_id"], checks=checks)
         self.assertEqual(self.store.get_dispatch(dispatch_id)["spec_sha"], frozen["spec_sha"])

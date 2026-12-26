@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from mao import outcome
 from mao._supervisor import (
     _safe_getpgid,
     ingest_receipt_file_if_present,
@@ -25,7 +26,7 @@ from mao._supervisor import (
 )
 from mao.adapters import LaunchSpec, assert_distinct_launch_paths, launch_paths, render_launch_spec, validate_launch_requirements
 from mao.db import MaoStore
-from mao.errors import ConflictError, NotFoundError, ValidationError
+from mao.errors import ConflictError, NotFoundError, SafetyError, ValidationError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
     DEFAULT_COORDINATOR_RECIPIENT,
@@ -38,17 +39,10 @@ from mao.models import (
     compute_worker_liveness,
     ensure_private_dir,
     inspect_worker_process,
-    is_confirmed_remote_exit as _is_confirmed_remote_exit,
-    is_pgid_alive,
     open_regular_nofollow,
     utc_now_iso,
     utc_today_str,
     validate_safe_id,
-)
-from mao.worktrees import (
-    claim_worktree_conn,
-    get_worktree,
-    verify_worktree_identity,
 )
 
 _SETTLED_DISPATCH_STATUSES = TERMINAL_DISPATCH_STATUSES
@@ -299,7 +293,7 @@ class WorkerManager:
         retry_of: str | None = None,
         change_summary: str = "",
         dispatch_id: str | None = None,
-        protocol: str = "one-v1",
+        protocol: str = "outcome-v2",
         _offline_demo: bool = False,
         spec_version: int | None = None,
         workspace_id: str | None = None,
@@ -332,101 +326,57 @@ class WorkerManager:
         if dispatch_id is not None:
             dispatch_id = validate_safe_id(dispatch_id, "dispatch_id")
 
-        binding = None
-        if protocol == "outcome-v2":
-            if worktree_id is not None:
-                raise ValidationError("outcome-v2 binds its workspace through --workspace-id")
-            if dispatch_id is not None:
-                try:
-                    binding = self.store.get_dispatch(dispatch_id)
-                except NotFoundError:
-                    pass
-                else:
-                    if binding.get("protocol") != protocol or binding["task_id"] != task_id:
-                        raise ConflictError("Existing dispatch does not match the requested task and protocol")
-            selected_workspace = workspace_id or (binding["workspace_id"] if binding else None)
-            if selected_workspace is None:
-                raise ValidationError("outcome-v2 worker start requires --workspace-id or an existing dispatch")
-            workspace = self.store.get_workspace(selected_workspace)
-            if workdir is None:
-                workdir = workspace["root"]
-            work_root = os.path.realpath(workdir) if host == "local" else workdir
-            if (host, work_root) != (workspace["host"], workspace["root"]):
-                raise ConflictError("Worker directory does not match the registered workspace")
-            workdir = work_root
-        elif protocol != "one-v1" or spec_version is not None or workspace_id is not None:
-            raise ValidationError("Workspace and spec options require outcome-v2")
-
-        wt_info: dict[str, Any] | None = None
-        wt_identity: dict[str, Any] | None = None
+        outcome.require_current_protocol(protocol)
+        if host != "local" or env_path is not None:
+            raise ValidationError("Use dispatch ssh for managed remote report execution")
         if worktree_id is not None:
-            worktree_id = validate_safe_id(worktree_id, "worktree_id")
-            if host != "local":
-                raise ValidationError(
-                    "--worktree is supported for local workers only (--host local)",
-                    details={"reason": "remote_not_supported", "host": host, "worktree_id": worktree_id},
-                )
-            if workdir is not None and workdir.strip():
-                raise ValidationError(
-                    "Specify either --worktree or --workdir, not both",
-                    details={"reason": "workdir_conflict", "worktree_id": worktree_id},
-                )
-            wt_info = get_worktree(self.store, worktree_id)
-            if wt_info["status"] != "active":
-                raise ConflictError(
-                    f"Cannot bind worker to worktree {worktree_id!r} in status {wt_info['status']!r}",
-                    details={"reason": f"worktree_{wt_info['status']}", "worktree_id": worktree_id},
-                )
-            # W3: Revalidate no-follow path, inode, Git registration, common directory, and branch (even for --dry-run!).
-            wt_identity = verify_worktree_identity(wt_info, require_branch_match=True)
-            if wt_info["stale_claim"] is not None:
-                raise ConflictError(
-                    f"Worktree {worktree_id!r} has an unresolved stale writer claim; release it before launching",
-                    details={"reason": "stale_claim_present", "worktree_id": worktree_id},
-                )
-            if wt_info["active_claim"] is not None:
-                raise ConflictError(
-                    f"Worktree {worktree_id!r} is already claimed by another active writer",
-                    details={
-                        "reason": "worktree_already_claimed",
-                        "worktree_id": worktree_id,
-                        "active_claim": wt_info["active_claim"],
-                    },
-                )
+            raise ValidationError("Bind a coding TaskSpec and registered git_worktree workspace")
+        if dangerously_skip_permissions:
+            raise SafetyError("outcome-v2 does not allow skipping worker permissions")
+        if override_prior_worker:
+            raise ValidationError("outcome-v2 requires confirmed prior worker exit")
+
+        binding = None
+        if dispatch_id is not None:
+            try:
+                binding = self.store.get_dispatch(dispatch_id)
+            except NotFoundError:
+                pass
+            else:
+                outcome.require_current_protocol(binding["protocol"])
+                if self.store.get_ssh_dispatch_link(dispatch_id) is not None:
+                    raise ConflictError("Resume this dispatch through its recorded SSH request")
+                if binding["task_id"] != task_id:
+                    raise ConflictError("Existing dispatch does not match the requested task")
+                if spec_version is not None and spec_version != binding["spec_version"]:
+                    raise ConflictError("Existing dispatch requires its frozen TaskSpec version")
+                if workspace_id is not None and workspace_id != binding["workspace_id"]:
+                    raise ConflictError("Existing dispatch requires its frozen workspace")
 
         task = self.store.get_task(task_id)
-        if host == "local":
-            effective_brief_path = canonicalize_local_path(task["brief_path"], "brief_path")
-            effective_task_dir = canonicalize_local_path(task["task_dir"], "task_dir")
-            if wt_info is not None:
-                effective_workdir = wt_info["worktree_path"]
-            elif workdir is not None and workdir.strip():
-                effective_workdir = canonicalize_local_path(workdir, "workdir")
-            else:
-                effective_workdir = effective_task_dir
-            raw_result_file = result_file if result_file is not None else task["result_file"]
-            effective_result_file = (
-                canonicalize_local_path(str(raw_result_file), "result_file")
-                if raw_result_file is not None and str(raw_result_file).strip()
-                else raw_result_file
-            )
-        else:
-            effective_brief_path = task["brief_path"]
-            effective_task_dir = task["task_dir"]
-            effective_workdir = (
-                workdir.strip() if workdir is not None and workdir.strip() else task["task_dir"]
-            )
-            effective_result_file = result_file if result_file is not None else task["result_file"]
+        if binding is None:
+            with self.store._connect() as conn:
+                self.store._require_current_run_conn(conn, task["run_id"])
+        if binding is not None:
+            spec_version, workspace_id = binding["spec_version"], binding["workspace_id"]
+        frozen = self.store.get_task_spec(task_id, spec_version)
+        spec_version = frozen["version"]
+        task_spec = frozen["spec"]
+        workspace_id = workspace_id or task_spec["workspace"]["ref"]
+        workspace = self.store.get_workspace(workspace_id)
+        effective_workdir = (
+            os.path.realpath(canonicalize_local_path(workdir, "workdir")) if workdir else workspace["root"]
+        )
+        if workspace["host"] != "local" or effective_workdir != workspace["root"]:
+            raise ConflictError("Worker directory does not match the registered local workspace")
+        effective_brief_path = canonicalize_local_path(task["brief_path"], "brief_path")
+        effective_task_dir = canonicalize_local_path(task["task_dir"], "task_dir")
+        raw_result_file = result_file if result_file is not None else task["result_file"]
+        effective_result_file = (
+            canonicalize_local_path(str(raw_result_file), "result_file")
+            if raw_result_file is not None and str(raw_result_file).strip() else raw_result_file
+        )
         open_gates = self.store.list_gates(task_id=task_id, status="open")
-
-        worktree_spec = None
-        if wt_info is not None and wt_identity is not None:
-            worktree_spec = {
-                **{field: wt_info[field] for field in (
-                    "worktree_id", "repo_root", "git_common_dir", "worktree_path", "branch",
-                )},
-                "dev": wt_identity["dev"], "ino": wt_identity["ino"],
-            }
         log_override = canonicalize_local_path(log_file, "log_file") if log_file and log_file.strip() else None
 
         def _render(disp: dict[str, Any], *, validate_brief: bool) -> LaunchSpec:
@@ -442,7 +392,7 @@ class WorkerManager:
                 stall_timeout_sec=stall_timeout_sec, binary=binary, command_template=command_template,
                 env_path=env_path, validate_brief_exists=validate_brief, open_gates=open_gates,
                 prompt_prefix=prompt_prefix, launch_token=disp.get("launch_token"), protocol=protocol,
-                outcome_binding_hash=disp.get("launch_spec_hash"), worktree=worktree_spec,
+                outcome_binding_hash=disp.get("launch_spec_hash"),
                 _offline_demo=_offline_demo,
             )
 
@@ -452,19 +402,10 @@ class WorkerManager:
         preview_spec = _render(
             binding or {"dispatch_id": preview_dispatch_id, "retry_of": retry_of}, validate_brief=True,
         )
-        if protocol == "outcome-v2":
-            frozen_version = binding["spec_version"] if binding else spec_version
-            task_spec = self.store.get_task_spec(task_id, frozen_version)["spec"]
-            validate_launch_requirements(preview_spec.descriptor, task_spec)
+        validate_launch_requirements(preview_spec.descriptor, task_spec)
 
         if dry_run:
-            dry_out: dict[str, Any] = {
-                "dry_run": True,
-                "launch_spec": preview_spec.to_dict(),
-            }
-            if wt_info is not None:
-                dry_out["worktree"] = wt_info
-            return dry_out
+            return {"dry_run": True, "launch_spec": preview_spec.to_dict()}
 
         # Refresh any existing active/stalled, termination-pending, or stranded workers for this task.
         for existing in self.store.list_workers_needing_refresh(run_id=task["run_id"]):
@@ -529,24 +470,10 @@ class WorkerManager:
                 "launch_spec": rendered,
             }
 
-        def _before_commit(conn: Any, disp: dict[str, Any], wrk: dict[str, Any]) -> None:
-            if worktree_id is not None:
-                claim = claim_worktree_conn(
-                    self.store,
-                    conn,
-                    worktree_id,
-                    task_id=task_id,
-                    dispatch_id=disp["dispatch_id"],
-                )
-                conn.execute(
-                    "UPDATE workers SET worktree_claim_id = ? WHERE worker_id = ?",
-                    (claim["claim_id"], wrk["worker_id"]),
-                )
+        def _before_commit(_conn: Any, _disp: dict[str, Any], _wrk: dict[str, Any]) -> None:
             if on_before_worker_commit is not None:
                 on_before_worker_commit()
 
-        # Atomically claim dispatch, register worker, and (if opt-in) claim worktree in one BEGIN IMMEDIATE transaction
-        # so concurrent worker starts cannot launch duplicate agents or competing writers.
         dispatch, worker = self.store.start_dispatch_and_worker(
             task_id=task_id,
             build_worker_kwargs=_build_worker_kwargs,
@@ -557,7 +484,7 @@ class WorkerManager:
             protocol=protocol,
             spec_version=spec_version,
             workspace_id=workspace_id,
-            on_before_commit=_before_commit if worktree_id is not None or on_before_worker_commit else None,
+            on_before_commit=_before_commit if on_before_worker_commit else None,
         )
         real_dispatch_id = dispatch["dispatch_id"]
         spec = spec_holder[0]
@@ -648,7 +575,6 @@ class WorkerManager:
             self.store.settle_worker_and_dispatch(
                 worker["worker_id"],
                 "exited",
-                dispatch_status="failed",
                 allowed_from=("starting",),
                 exit_code=126,
                 ended_at=now,
@@ -656,8 +582,6 @@ class WorkerManager:
                 termination_pending=False,
                 exit_confirmed_at=now,
                 last_failure=f"Failed to launch supervisor: {exc}",
-                increment_failure=True,
-                release_worktree_reason="worker_spawn_failed" if worktree_id is not None else None,
                 message_builder=_launch_fail_msg,
             )
             raise
@@ -717,7 +641,6 @@ class WorkerManager:
             settled_early = self.store.settle_worker_and_dispatch(
                 worker["worker_id"],
                 "exited",
-                dispatch_status="failed",
                 allowed_from=("starting",),
                 exit_code=sup_rc,
                 ended_at=now,
@@ -725,8 +648,6 @@ class WorkerManager:
                 termination_pending=False,
                 exit_confirmed_at=None,
                 last_failure=f"Supervisor exited with code {sup_rc} before starting worker",
-                increment_failure=True,
-                mark_worktree_stale_reason="supervisor_crashed_before_pid" if worktree_id is not None else None,
                 message_builder=_early_sup_crash_msg,
             )
             worker = settled_early["worker"]
@@ -739,8 +660,6 @@ class WorkerManager:
                 timeout_sec=timeout_sec,
                 launch_spec=spec.to_dict(),
             )
-            if worktree_id is not None:
-                waited["worktree"] = get_worktree(self.store, worktree_id)
             return waited
 
         worker = self.store.get_worker(worker["worker_id"])
@@ -750,8 +669,6 @@ class WorkerManager:
             "worker": worker,
             "launch_spec": spec.to_dict(),
         }
-        if worktree_id is not None:
-            out_start["worktree"] = get_worktree(self.store, worktree_id)
         return out_start
 
     def wait_worker(
@@ -805,7 +722,7 @@ class WorkerManager:
         settled = (
             worker["status"] not in ACTIVE_WORKER_STATUSES
             and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
-            and not (dispatch.get("protocol") == "outcome-v2" and dispatch["status"] == "unverified")
+            and dispatch["status"] != "unverified"
         )
         term_pending = bool(worker.get("termination_pending"))
         group_alive = bool(ref["pid_alive"] or ref["pgid_alive"])
@@ -858,6 +775,7 @@ class WorkerManager:
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
+        outcome.require_current_protocol(self.store.get_dispatch(dispatch_id)["protocol"])
         is_local = worker["host"] == "local"
 
         log_exists, log_size_opt, log_mtime = _stat_file(
@@ -1036,7 +954,6 @@ class WorkerManager:
                     settled = self.store.settle_worker_and_dispatch(
                         worker_id,
                         "exited",
-                        dispatch_status="failed",
                         allowed_from=("starting",),
                         ended_at=now,
                         termination_reason="supervisor_crashed",
@@ -1045,8 +962,6 @@ class WorkerManager:
                         last_log_size=log_size,
                         last_result_size=result_size_db,
                         last_failure="Worker supervisor crashed before child started",
-                        increment_failure=True,
-                        mark_worktree_stale_reason="supervisor_crashed_before_pid",
                         message_builder=_sup_crash_msg,
                     )
                     worker = settled["worker"]
@@ -1132,7 +1047,6 @@ class WorkerManager:
                         settled = self.store.settle_worker_and_dispatch(
                             worker_id,
                             "exited",
-                            dispatch_status="failed",
                             allowed_from=("starting",),
                             ended_at=now,
                             termination_reason=term_reason,
@@ -1141,8 +1055,6 @@ class WorkerManager:
                             last_log_size=log_size,
                             last_result_size=result_size_db,
                             last_failure=last_fail,
-                            increment_failure=True,
-                            mark_worktree_stale_reason=f"worker_{term_reason}",
                             message_builder=_startup_grace_msg,
                         )
                         worker = settled["worker"]
@@ -1294,7 +1206,6 @@ class WorkerManager:
             settled_to = self.store.settle_worker_and_dispatch(
                 worker_id,
                 "timed_out",
-                dispatch_status="failed",
                 allowed_from=("running", "stalled"),
                 ended_at=now,
                 termination_reason="timeout",
@@ -1305,8 +1216,6 @@ class WorkerManager:
                     f"Worker exceeded timeout of {worker['timeout_sec']}s "
                     "(recovered after supervisor exit)"
                 ),
-                increment_failure=True,
-                skip_dispatch_if_receipt=True,
                 message_builder=_orphan_timeout_msg,
             )
             worker = settled_to["worker"]
@@ -1330,7 +1239,6 @@ class WorkerManager:
             disp_curr = self.store.get_dispatch(dispatch_id)
             dispatch_settled = (
                 disp_curr["status"] in TERMINAL_DISPATCH_STATUSES
-                or (disp_curr.get("protocol", "one-v1") == "one-v1" and self.store.has_receipt(dispatch_id))
             )
             if dispatch_settled:
                 stalled = False
@@ -1605,6 +1513,7 @@ class WorkerManager:
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
+        outcome.require_current_protocol(self.store.get_dispatch(dispatch_id)["protocol"])
         is_remote = worker["host"] != "local"
         remote_warning = (
             f"Stopped local SSH session for remote host {worker['host']!r}; "
@@ -1723,15 +1632,12 @@ class WorkerManager:
         settled = self.store.settle_worker_and_dispatch(
             worker_id,
             "stopped",
-            dispatch_status="stopped",
             allowed_from=ACTIVE_WORKER_STATUSES,
             ended_at=worker["ended_at"] or now,
             termination_reason="stopped_by_coordinator",
             termination_pending=True,
             exit_confirmed_at=None,
             last_failure=reason,
-            task_only_if_statuses=("running", "dispatched"),
-            respect_open_gates=True,
             message_builder=_stop_info_msg,
         )
         worker = settled["worker"]
@@ -1766,6 +1672,7 @@ class WorkerManager:
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
+        outcome.require_current_protocol(self.store.get_dispatch(dispatch_id)["protocol"])
         now = utc_now_iso()
         warning = (
             "Dispatch fenced and settled as abandoned without terminating the underlying "
@@ -1810,15 +1717,10 @@ class WorkerManager:
         settled = self.store.settle_worker_and_dispatch(
             worker_id,
             "abandoned",
-            dispatch_status="failed",
             allowed_from=ACTIVE_WORKER_STATUSES,
             ended_at=worker["ended_at"] or now,
             termination_reason="abandoned",
             last_failure=f"Abandoned: {reason}",
-            increment_failure=False,
-            task_only_if_statuses=("running", "dispatched"),
-            respect_open_gates=True,
-            mark_worktree_stale_reason=f"worker_abandoned: {reason}",
             message_builder=_abandon_info_msg,
         )
         if not settled["claimed_worker"]:
@@ -1837,10 +1739,8 @@ class WorkerManager:
             "warning": warning,
         }
 
-    def release_worker(
-        self, worker_or_dispatch_id: str, *, force: bool = False
-    ) -> dict[str, Any]:
-        """Release a settled worker handle, refusing if active, live (PID or PGID), or unverifiable without force."""
+    def release_worker(self, worker_or_dispatch_id: str) -> dict[str, Any]:
+        """Release a settled worker after confirming its process group has exited."""
         status_info = self.refresh_worker(worker_or_dispatch_id)
         worker = status_info["worker"]
         if worker["status"] == "released":
@@ -1866,11 +1766,11 @@ class WorkerManager:
                     "liveness": status_info["liveness"],
                 },
             )
-        if status_info["liveness"] == "unverifiable" and not force:
+        if status_info["liveness"] == "unverifiable":
             raise ConflictError(
                 f"Cannot verify exit for worker {worker['worker_id']!r} "
                 f"(host={worker['host']!r}, status={worker['status']!r}, liveness='unverifiable'); "
-                "confirm the remote/underlying process has exited and pass --force to release.",
+                "Confirm the process has exited before releasing the worker.",
                 details={
                     "worker_id": worker["worker_id"],
                     "host": worker["host"],
@@ -1883,5 +1783,4 @@ class WorkerManager:
         return self.store.release_worker(
             worker["worker_id"],
             mark_exit_confirmed=(status_info["liveness"] == "exited"),
-            update_worktree_claim=True,
         )

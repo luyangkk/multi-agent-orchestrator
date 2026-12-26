@@ -34,6 +34,7 @@ from mao.one import finish_dispatch
 from mao.outcome import canonical_task_spec, digest
 from mao.shadow import show_comparison
 from mao.worker import WorkerManager
+from tests.dispatch_fixtures import archived_dispatch, archived_receipt, new_dispatch, finish_report
 
 
 class OutcomeV2Fixture(unittest.TestCase):
@@ -49,10 +50,11 @@ class OutcomeV2Fixture(unittest.TestCase):
         self.store = MaoStore(self.root / "state")
         self.run_id = self.store.create_run("outcomes", run_id="run")["run_id"]
         self.a = self.task("upstream")
-        legacy = self.store.create_dispatch(self.a)
-        self.store.record_receipt(legacy["dispatch_id"], "succeeded", "upstream output")
         self.b = self.task("author", [self.a])
         self.c = self.task("downstream", [self.b])
+        upstream = self.attempt(task_id=self.a, work_id="upstream-workspace")
+        self.settled_evidence(upstream)
+        self.finish(upstream)
 
     def task(self, name, deps=None):
         folder = self.root / name
@@ -242,11 +244,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
     def assert_startup_failure_reconciles_once(self, key, reason, question):
         worker = self.store.get_worker(key)
         self.assertEqual((worker["status"], worker["termination_reason"]), ("exited", reason))
-        self.assertIsNone(self.store.get_dispatch(key)["ended_at"])
-        self.assertEqual(self.store.get_question(question["question_id"])["status"], "pending")
         manager = WorkerManager(self.store)
-        refreshed = manager.refresh_active_workers(self.run_id)
-        self.assertIn(key, [result["worker"]["dispatch_id"] for result in refreshed])
         dispatch = self.store.get_dispatch(key)
         self.assertEqual(dispatch["status"], "unverified")
         self.assertIsNotNone(dispatch["ended_at"])
@@ -288,7 +286,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
                 key = dispatch["dispatch_id"]
                 question = self.store.ask_question(self.run_id, "Proceed?", dispatch_id=key)["question"]
                 self.store.settle_worker_and_dispatch(
-                    key, "exited", dispatch_status="failed", termination_reason=reason,
+                    key, "exited", termination_reason=reason,
                 )
                 self.assert_startup_failure_reconciles_once(key, reason, question)
 
@@ -670,7 +668,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
             with self.subTest(spec=spec), self.assertRaises(ValidationError):
                 self.store.set_task_spec(self.b, spec)
         with self.store._connect() as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_specs").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_specs WHERE task_id = ?", (self.b,)).fetchone()[0], 0)
 
     def test_f02_frozen_spec_brief_and_dispatch_request_replay(self):
         self.store.set_task_spec(self.b, self.spec(), version=1)
@@ -913,14 +911,19 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.store.resolve_gate(gate["gate_id"], "yes", resolved_by="coordinator")
         self.store.update_dispatch_status(dispatch["dispatch_id"], "unverified")
         change = self.store.create_gate(self.b, "Update upstream?")
-        self.store.add_dependency(self.b, self._completed_task())
+        extra = self._completed_task()
+        with self.assertRaises(ConflictError):
+            self.store.add_dependency(self.b, extra)
+        with self.store._connect(write=True) as conn:
+            conn.execute("INSERT INTO task_dependencies VALUES (?, ?)", (self.b, extra))
         self.store.resolve_gate(change["gate_id"], "yes")
         self.assert_blocked(BlockedError, lambda: self.finish(dispatch), message="upstream")
 
     def _completed_task(self):
         task = self.task("extra")
-        dispatch = self.store.create_dispatch(task)
-        self.store.record_receipt(dispatch["dispatch_id"], "succeeded", "new upstream")
+        dispatch = self.attempt(task_id=task, work_id="extra-workspace")
+        self.settled_evidence(dispatch)
+        self.finish(dispatch)
         return task
 
     def test_w01_n04_n06_n23_workspace_alias_conflict_and_generation(self):
@@ -1040,35 +1043,26 @@ class OutcomeV2Tests(OutcomeV2Fixture):
     def test_finish_under_system_alias(self):
         alias = self.root / "alias"
         alias.symlink_to(self.root.resolve(), target_is_directory=True)
-        result = alias / self.b / "result.md"
-        result.write_text("output")
-        task = self.store.create_task(self.run_id, "alias", str(result.parent / "TASK.md"),
-                                      result_file=str(result))
-        dispatch = self.store.create_dispatch(task["task_id"])["dispatch_id"]
-        self.store.record_receipt(dispatch, "succeeded", "ready")
         with patch("mao.models._SYSTEM_ALIASES", {str(alias): str(alias.resolve())}):
-            verified = finish_dispatch(self.store.state_dir, dispatch, status="verified", notes="checked")
+            task = self.store.create_task(self.run_id, "alias", str(alias / self.b / "TASK.md"))
+            dispatch = new_dispatch(self.store, task["task_id"])
+            verified = finish_report(self.store, dispatch)
         self.assertEqual(verified["verification_status"], "verified")
 
-    def test_one_v1_receipt_unlocks_and_finish_still_requires_result(self):
-        result_file = self.root / "legacy-result.md"
-        legacy = self.store.create_task(
-            self.run_id, "legacy", str(self.root / self.b / "TASK.md"), result_file=str(result_file),
-        )
-        dep = self.task("legacy-dependent", [legacy["task_id"]])
-        dispatch = self.store.create_dispatch(legacy["task_id"])
-        self.assertNotIn("spec_sha", dispatch)
-        receipt = self.store.record_receipt(dispatch["dispatch_id"], "succeeded", "legacy")
-        self.assertEqual(receipt["unblocked_tasks"], [dep])
-        with self.assertRaises(ValidationError):
-            finish_dispatch(self.store.state_dir, dispatch["dispatch_id"], status="verified", notes="checked")
-        result_file.write_text("legacy output", encoding="utf-8")
-        self.assertEqual(
-            finish_dispatch(self.store.state_dir, dispatch["dispatch_id"], status="verified", notes="checked")[
-                "verification_status"
-            ],
-            "verified",
-        )
+    def test_archived_receipt_cannot_unlock_its_downstream(self):
+        legacy = self.task("legacy")
+        dispatch = archived_dispatch(self.store, legacy)
+        archived_receipt(self.store, dispatch["dispatch_id"], status="verified")
+        dep = self.task("legacy-dependent", [legacy])
+        self.assertEqual(self.store.get_task(dep)["status"], "pending")
+        self.assertEqual(self.store.get_receipt(dispatch["dispatch_id"])["verification_status"], "verified")
+        upstream, = self.store.list_dispatches(task_id=self.a)
+        old_seal = self.store.get_outcome(upstream["dispatch_id"])["seal"]
+        self.assertEqual(self.finish(upstream, seal=old_seal)["seal"], old_seal)
+        with self.assertRaisesRegex(ConflictError, "--state-dir"):
+            self.store.create_dispatch(dep)
+        with self.assertRaisesRegex(ConflictError, "--state-dir"):
+            finish_dispatch(self.store.state_dir, dispatch["dispatch_id"], notes="checked")
 
 
 class MigrationTests(unittest.TestCase):
@@ -1178,7 +1172,7 @@ class MigrationTests(unittest.TestCase):
         with MaoStore(self.root)._connect() as conn:
             self.assertTrue(_inspect_schema_gaps_conn(conn)["is_complete"])
 
-    def test_v11_routing_and_one_v1_finish_work_after_upgrade(self):
+    def test_v11_routing_is_readable_and_finish_refuses_archived_dispatch(self):
         now = utc_now_iso()
         result = self.root / "legacy-result.md"
         result.write_text("Legacy local fixture\n")
@@ -1205,10 +1199,12 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(show_comparison(store, "legacy")["outcome"], "verified")
         env = {key: value for key, value in os.environ.items() if not key.startswith("MAO_")}
         with patch.dict(os.environ, env, clear=True):
-            verification = finish_dispatch(self.root, "d-a", status="verified", notes="Inspected the legacy result")
-        self.assertEqual(verification["verification_status"], "verified")
+            with self.assertRaisesRegex(ConflictError, "--state-dir"):
+                finish_dispatch(self.root, "d-a", status="verified", notes="Inspected the legacy result")
+        self.assertEqual(store.get_receipt("d-a")["summary"], "old claim")
+        self.assertEqual(store.get_receipt("d-a")["verification_status"], "unverified")
         quality = compute_stats(store, task_family="report")["quality"]
-        self.assertEqual([(entry["n"], entry["s"]) for entry in quality], [(1, 1)])
+        self.assertEqual(sum(entry["n"] for entry in quality), 0)
         with store._connect() as conn:
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 

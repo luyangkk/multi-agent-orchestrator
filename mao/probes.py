@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 from typing import Any
 
+from mao import outcome, task_profiles
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, NotFoundError, SafetyError, ValidationError
@@ -20,15 +21,13 @@ from mao.evidence import (
     DEFAULT_WINDOW_DAYS,
     EVIDENCE_DIMENSIONS,
     EVIDENCE_ROLES,
-    VERDICTS,
-    VERDICT_SOURCES,
-    _deserialize_attribution,
-    _load_contract_verdicts_by_dispatch,
+    _OPERATIONAL_FAILURE_CLASSES,
+    _in_range,
     _parse_ts,
     record_evidence,
-    resolve_dispatch_quality_outcome,
 )
-from mao.models import open_regular_nofollow, read_bounded_utf8_fd, utc_now_iso
+from mao.failures import classify_failure
+from mao.models import open_regular_nofollow, read_bounded_utf8_fd
 from mao.registry import _read_site
 from mao.routing_data import (
     _reject_secret_argv,
@@ -685,6 +684,31 @@ def _strip_hidden_acceptance(case: dict[str, Any], *, include_acceptance: bool) 
     return out
 
 
+def _probe_binding(suite: dict[str, Any], case_id: str, probe_run_id: str, unit_id: str, effort: str) -> dict[str, str]:
+    return {
+        "suite_version": suite["suite_version"], "suite_sha256": suite["suite_sha256"],
+        "case_id": case_id, "probe_run_id": probe_run_id, "unit_id": unit_id, "effort": effort,
+    }
+
+
+def render_probe_spec(
+    *, workspace_id: str, unit_id: str, effort: str, case_id: str, probe_run_id: str,
+    suite_version: str = DEFAULT_SUITE_VERSION, suite_file: str | Path | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Render the report profile with an immutable probe binding for TaskSpec set."""
+    for key, value in (("unit_id", unit_id), ("effort", effort), ("case_id", case_id), ("probe_run_id", probe_run_id)):
+        identifier(value, key)
+    suite = load_suite(suite_version=suite_version, suite_file=suite_file, expected_sha256=expected_sha256)
+    case = next((case for case in suite["cases"] if case["case_id"] == case_id), None)
+    if case is None:
+        raise ValidationError(f"Unknown probe case_id {case_id!r} in suite {suite_version!r}")
+    spec = task_profiles.render_profile("report", workspace_id)
+    spec["family"] = case["task_family"]
+    spec["probe"] = _probe_binding(suite, case_id, probe_run_id, unit_id, effort)
+    return spec
+
+
 def _validate_approval(
     *,
     approver: str | None,
@@ -1043,8 +1067,8 @@ def plan_probe(
             "reasons": reasons,
             "min_interval_days": float(min_interval_days),
             "max_cases": max_cases,
-            "last_probe_at": _iso_utc(last_probe_dt) if last_probe_dt is not None else None,
-            "next_eligible_at": _iso_utc(next_eligible_dt),
+            "last_probe_at": last_probe_dt.isoformat().replace("+00:00", "Z") if last_probe_dt else None,
+            "next_eligible_at": next_eligible_dt.isoformat().replace("+00:00", "Z"),
             "cases": public_cases,
             "approval": public_approval,
             "reserved": False,
@@ -1423,15 +1447,27 @@ def _evaluate_complete_set_drift_conn(
         }
 
     run_start = conn.execute(
-        "SELECT MIN(probe_result_id) AS first_result_id, MIN(created_at) AS first_result_at "
-        "FROM probe_results WHERE probe_run_id = ? AND unit_id = ? AND effort = ? "
-        "AND suite_version = ? AND suite_sha256 = ?",
+        "SELECT MIN(p.probe_result_id) AS first_result_id, MIN(p.created_at) AS first_result_at, "
+        "MIN(CASE WHEN d.protocol = 'outcome-v2' THEN d.created_at END) AS first_v2_dispatch_at "
+        "FROM probe_results p JOIN dispatches d ON d.dispatch_id = p.dispatch_id "
+        "WHERE p.probe_run_id = ? AND p.unit_id = ? AND p.effort = ? "
+        "AND p.suite_version = ? AND p.suite_sha256 = ?",
         (probe_run_id, unit_id, effort, sv, sha),
     ).fetchone()
     min_result_id = int(run_start["first_result_id"])
     run_meta = conn.execute(
         "SELECT created_at, started_after_drift_event_id FROM probe_runs WHERE probe_run_id = ?", (probe_run_id,)
     ).fetchone()
+    first_v2_dispatch = _parse_ts(run_start["first_v2_dispatch_at"])
+
+    def dispatch_predates(event: sqlite3.Row | None) -> bool:
+        if first_v2_dispatch is None or event is None:
+            return False
+        event_time = timestamp(event["created_at"])
+        # Legacy drift events only have second precision.
+        if "." not in event["created_at"]:
+            event_time += timedelta(seconds=1)
+        return first_v2_dispatch <= event_time
 
     if existing is None:
         # After explicit --clear-baseline, delayed older sets predating the reset cannot establish a baseline.
@@ -1447,6 +1483,7 @@ def _evaluate_complete_set_drift_conn(
             if (
                 (isinstance(reset_anchor, int) and min_result_id <= reset_anchor)
                 or _reservation_predates_event(run_meta, last_reset)
+                or dispatch_predates(last_reset)
             ):
                 return {
                     "complete_set": True,
@@ -1546,6 +1583,7 @@ def _evaluate_complete_set_drift_conn(
         min_result_id <= anchor_id
         or (was_stale and stale_since is not None and run_start["first_result_at"] < stale_since)
         or _reservation_predates_event(run_meta, last_freeze)
+        or dispatch_predates(last_freeze)
     ):
         evaluated_runs.append(probe_run_id)
         conn.execute(
@@ -1726,39 +1764,6 @@ def _evaluate_complete_set_drift_conn(
     }
 
 
-def _validate_receipt_verdict_source(
-    receipt_row: sqlite3.Row | None,
-    *,
-    dispatch_id: str,
-    verdict: str | None,
-    verdict_source: str | None,
-) -> None:
-    if verdict_source != "receipt":
-        return
-    if receipt_row is None:
-        raise ConflictError(
-            f"verdict_source='receipt' requires an existing receipt for dispatch {dispatch_id!r}",
-            details={"reason": "missing_receipt", "dispatch_id": dispatch_id},
-        )
-    if verdict == "unverified":
-        return
-    status = receipt_row["verification_status"]
-    outcome = receipt_row["outcome"]
-    if status != "verified":
-        raise ConflictError(
-            f"verdict_source='receipt' requires an independently verified receipt for dispatch {dispatch_id!r}",
-            details={"reason": "unverified_receipt", "dispatch_id": dispatch_id,
-                     "outcome": outcome, "verification_status": status},
-        )
-    expected_outcome = "succeeded" if verdict == "verified" else "failed"
-    if outcome != expected_outcome:
-        raise ConflictError(
-            f"Receipt outcome {outcome!r} disagrees with verdict {verdict!r} on dispatch {dispatch_id!r}",
-            details={"reason": "receipt_verdict_conflict", "dispatch_id": dispatch_id},
-        )
-
-
-
 def _probe_duplicate_flag_conn(
     conn: sqlite3.Connection, run_id: str, unit_id: str, effort: str, version: str, case_id: str,
 ) -> int:
@@ -1774,6 +1779,73 @@ def _probe_duplicate_flag_conn(
             details={"probe_run_id": run_id, "case_id": case_id},
         )
     return int(any(not row["is_duplicate_case"] for row in previous))
+
+
+def _outcome_probe_verdict_conn(
+    store: MaoStore, conn: sqlite3.Connection, dispatch: sqlite3.Row, spec: dict[str, Any], now: datetime,
+) -> tuple[str, str | None, str | None]:
+    """Return the recorded verdict, eligible quality outcome, and exclusion reason."""
+    dispatch_id = dispatch["dispatch_id"]
+    settled = conn.execute(
+        "SELECT * FROM outcome_settlements WHERE dispatch_id = ?", (dispatch_id,),
+    ).fetchone()
+    if settled is None:
+        raise BlockedError("Probe recording requires a settled outcome-v2 dispatch")
+    since = now - timedelta(days=DEFAULT_WINDOW_DAYS)
+    if not _in_range(_parse_ts(settled["created_at"]), since, now):
+        return "unverified", None, "outside_window"
+    if dispatch["attempt"] != 1 or dispatch["retry_of"] is not None:
+        return "unverified", None, "retry"
+
+    failures = {row["failure_class"] for row in conn.execute(
+        "SELECT failure_class, created_at FROM failure_ledger WHERE dispatch_id = ?", (dispatch_id,),
+    ) if _in_range(_parse_ts(row["created_at"]), since, now)}
+    worker = store._outcome_worker_row(conn, dispatch_id)
+    if worker is not None:
+        if (worker["effort"] or "default") != spec["probe"]["effort"]:
+            raise ConflictError("Probe worker effort differs from the frozen TaskSpec")
+        signal = classify_failure("", termination_reason=worker["termination_reason"])
+        if signal:
+            failures.add(signal[0])
+        if worker["status"] == "timed_out":
+            failures.add("TRUNCATION")
+    for failure in ("CONTRACT_VIOLATION", *_OPERATIONAL_FAILURE_CLASSES):
+        if failure in failures:
+            return "unverified", None, failure.lower()
+    if (
+        worker is None or not worker["exit_confirmed_at"] or worker["termination_pending"]
+        or worker["exit_code"] != 0 or worker["termination_reason"] != "normal_exit"
+    ):
+        return "unverified", None, "unverified"
+
+    declared = conn.execute("SELECT * FROM outcomes WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+    if declared is None:
+        return "unverified", None, "unverified"
+    evidence = store._outcome_evidence_conn(conn, dispatch, declared)
+    if settled["decision"] == "accepted":
+        if (
+            declared["state"] != "sealed" or not declared["seal"]
+            or declared["seal"] != evidence["candidate_seal"]
+            or declared["seal"] != json.loads(settled["result_json"]).get("seal")
+        ):
+            raise ConflictError("Probe outcome seal disagrees with the stored settlement")
+        return "verified", "verified", None
+
+    observations = store._latest_observations_conn(conn, declared)
+    if not all(
+        item["id"] in observations and observations[item["id"]]["error"] is None
+        for item in spec["required_outcomes"]
+    ):
+        return "unverified", None, "unverified"
+    case_review = next((
+        review for review in reversed(evidence["reviews"])
+        if review["check_id"] == "review" and review["subject_digest"] == evidence["subject_digest"]
+        and review["created_at"] <= settled["created_at"]
+    ), None)
+    if case_review is not None and case_review["verdict"] == "fail":
+        store._assert_independent_actor_conn(conn, dispatch_id, case_review["reviewer"])
+        return "refuted", "refuted", None
+    return "unverified", None, "unverified"
 
 
 def record_probe_result(
@@ -1828,20 +1900,8 @@ def record_probe_result(
             details={"reason": "as_of_not_allowed_on_write"},
         )
 
-    if verdict is None:
-        require(
-            verdict_source is None and verdict_at is None,
-            "verdict_source and verdict_at require --verdict",
-        )
-    else:
-        require(verdict in VERDICTS, f"verdict must be one of {', '.join(VERDICTS)}")
-        if verdict_source is not None:
-            require(
-                verdict_source in VERDICT_SOURCES,
-                f"verdict_source must be one of {', '.join(VERDICT_SOURCES)}",
-            )
-        if verdict_at is not None:
-            timestamp(verdict_at)
+    if any(value is not None for value in (verdict, verdict_source, verdict_at)):
+        raise ConflictError("Probe verdicts require independent outcome settlement")
 
     suite = load_suite(
         suite_version=suite_version,
@@ -1869,13 +1929,11 @@ def record_probe_result(
 
     with store._connect(write=True) as conn:
         trusted_now_dt = _trusted_now_utc()
-        trusted_now_iso = _iso_utc(trusted_now_dt)
-        since_dt = trusted_now_dt - timedelta(days=DEFAULT_WINDOW_DAYS)
-
         _check_or_seal_suite_conn(conn, suite, write=True)
         disp_row = store._get_dispatch_row(conn, dispatch_id)
-        if disp_row["protocol"] == "outcome-v2":
-            raise ConflictError("Probe recording requires one-v1; use outcome settlement for outcome-v2 evidence")
+        outcome.require_current_protocol(disp_row["protocol"])
+        spec = store._outcome_spec_conn(conn, disp_row)
+        trusted_now_iso = trusted_now_dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
         site = _read_site(conn)
         index = validate_site(site)
         if unit_id not in index["unit"]:
@@ -1907,6 +1965,11 @@ def record_probe_result(
             resolved_effort in allowed_tiers,
             f"effort {resolved_effort!r} is not declared on unit {unit_id!r} (allowed: {', '.join(allowed_tiers)})",
         )
+        if (
+            spec["family"] != task_family
+            or spec.get("probe") != _probe_binding(suite, case_id, probe_run_id, unit_id, resolved_effort)
+        ):
+            raise ConflictError("Requested probe case does not match the dispatch's frozen TaskSpec")
 
         # E1: Enforce one distinct dispatch per probe case (and idempotency on exact replay).
         existing_res = conn.execute(
@@ -1931,7 +1994,6 @@ def record_probe_result(
                 and existing_res["effort"] == resolved_effort
                 and existing_res["suite_version"] == sv
                 and existing_res["suite_sha256"] == sha
-                and (verdict is None or existing_res["verdict"] == verdict)
             )
             if not same:
                 raise ConflictError(
@@ -2008,100 +2070,8 @@ def record_probe_result(
                     },
                 )
 
-        # E1 & E3: Resolve verdict via shared Phase A window-aware resolver (trusted current time).
-        ledger_rows = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM failure_ledger WHERE dispatch_id = ? ORDER BY entry_id ASC",
-                (dispatch_id,),
-            ).fetchall()
-        ]
-        contract_map = _load_contract_verdicts_by_dispatch(conn, {disp_row["task_id"]})
-        contract_info = contract_map.get(dispatch_id)
-        receipt_row = conn.execute(
-            "SELECT outcome, verification_status, verified_at, created_at FROM receipts WHERE dispatch_id = ?",
-            (dispatch_id,),
-        ).fetchone()
-        _validate_receipt_verdict_source(
-            receipt_row,
-            dispatch_id=dispatch_id,
-            verdict=verdict,
-            verdict_source=verdict_source,
-        )
-
-        # Check conflicts against in-window sealed contract / manual QUALITY ledger before applying explicit verdict.
-        prior_resolved = resolve_dispatch_quality_outcome(
-            attempt=int(disp_row["attempt"]),
-            retry_of=disp_row["retry_of"],
-            ledger_entries=ledger_rows,
-            contract_info=contract_info,
-            explicit_verdict=None,
-            explicit_verdict_at=None,
-            attribution_created_at=trusted_now_iso,
-            receipt_outcome=receipt_row["outcome"] if receipt_row else None,
-            receipt_verification_status=receipt_row["verification_status"] if receipt_row else None,
-            receipt_verified_at=receipt_row["verified_at"] if receipt_row else None,
-            receipt_created_at=receipt_row["created_at"] if receipt_row else None,
-            dispatch_ended_at=disp_row["ended_at"],
-            dispatch_created_at=disp_row["created_at"],
-            since_dt=since_dt,
-            as_of_dt=trusted_now_dt,
-        )
-        if verdict is not None:
-            if prior_resolved["source"] == "contract" and verdict != prior_resolved["verdict"]:
-                raise ConflictError(
-                    f"Explicit verdict {verdict!r} conflicts with sealed contract verdict {prior_resolved['verdict']!r}",
-                    details={
-                        "dispatch_id": dispatch_id,
-                        "explicit_verdict": verdict,
-                        "contract_verdict": prior_resolved["verdict"],
-                    },
-                )
-            if prior_resolved["source"] == "manual_quality_ledger" and verdict == "verified":
-                raise ConflictError(
-                    "Explicit verdict 'verified' conflicts with in-window manual QUALITY failure ledger entry",
-                    details={"dispatch_id": dispatch_id},
-                )
-
-        resolved = resolve_dispatch_quality_outcome(
-            attempt=int(disp_row["attempt"]),
-            retry_of=disp_row["retry_of"],
-            ledger_entries=ledger_rows,
-            contract_info=contract_info,
-            explicit_verdict=verdict,
-            explicit_verdict_at=verdict_at or trusted_now_iso if verdict is not None else None,
-            attribution_created_at=trusted_now_iso,
-            receipt_outcome=receipt_row["outcome"] if receipt_row else None,
-            receipt_verification_status=receipt_row["verification_status"] if receipt_row else None,
-            receipt_verified_at=receipt_row["verified_at"] if receipt_row else None,
-            receipt_created_at=receipt_row["created_at"] if receipt_row else None,
-            dispatch_ended_at=disp_row["ended_at"],
-            dispatch_created_at=disp_row["created_at"],
-            since_dt=since_dt,
-            as_of_dt=trusted_now_dt,
-        )
-        exclusion_reason: str | None = resolved["exclusion_reason"]
-        quality_outcome: str | None = resolved["quality_outcome"]
-        recorded_verdict: str = resolved["verdict"]
-        if resolved["category"] == "retry":
-            if verdict is not None:
-                recorded_verdict = verdict
-            elif contract_info is not None:
-                recorded_verdict = (
-                    "verified"
-                    if contract_info["kind"] == "verified"
-                    else ("refuted" if contract_info["kind"] in ("quality_refuted", "contract_violation") else "unverified")
-                )
-        pass_explicit_verdict_to_evidence = bool(
-            verdict is not None
-            and (
-                resolved["source"] == "explicit"
-                or (resolved["category"] == "retry" and contract_info is None)
-                or (
-                    resolved["category"] == "outside_window"
-                    and prior_resolved["source"] not in ("contract", "manual_quality_ledger")
-                )
-            )
+        recorded_verdict, quality_outcome, exclusion_reason = _outcome_probe_verdict_conn(
+            store, conn, disp_row, spec, trusted_now_dt,
         )
 
         is_duplicate_case = (
@@ -2139,10 +2109,6 @@ def record_probe_result(
             "notes": notes,
             "_allow_probe_mode": True,
         }
-        if pass_explicit_verdict_to_evidence:
-            ev_kwargs["verdict"] = verdict
-            ev_kwargs["verdict_source"] = verdict_source
-            ev_kwargs["verdict_at"] = verdict_at or trusted_now_iso
         drift_policy = _stored_drift_policy_conn(conn, probe_run_id, unit_id, resolved_effort, sv, sha)
         if drift_policy is None:
             drift_policy = {
@@ -2213,179 +2179,6 @@ def record_probe_result(
             "replayed": False,
             "drift": drift,
         }
-
-
-def reconcile_probe_receipt_conn(store: MaoStore, conn: sqlite3.Connection, dispatch_id: str) -> None:
-    probe = conn.execute("SELECT * FROM probe_results WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
-    if probe is None or probe["attribution_id"] is None:
-        return
-    attribution = conn.execute(
-        "SELECT * FROM dispatch_evidence WHERE attribution_id = ?", (probe["attribution_id"],)
-    ).fetchone()
-    assert attribution is not None
-    reconcile_probe_verdict_conn(
-        store, conn, attribution_row=attribution, probe_row=probe,
-        verdict=attribution["verdict"], verdict_source=attribution["verdict_source"],
-        verdict_at=attribution["verdict_at"], notes=attribution["notes"], record_verdict=False,
-    )
-
-
-def reconcile_probe_verdict_conn(
-    store: MaoStore,
-    conn: sqlite3.Connection,
-    *,
-    attribution_row: sqlite3.Row,
-    probe_row: sqlite3.Row | None,
-    verdict: str | None,
-    verdict_source: str | None,
-    verdict_at: str | None,
-    notes: str,
-    record_verdict: bool = True,
-) -> dict[str, Any]:
-    """Resolve a probe evidence update and reconcile its result within the caller's transaction."""
-    dispatch_id = str(attribution_row["dispatch_id"])
-    if probe_row is None:
-        raise ConflictError(
-            f"Probe attribution on dispatch {dispatch_id!r} has no corresponding probe_results record",
-            details={"reason": "orphan_probe_attribution", "dispatch_id": dispatch_id},
-        )
-    if (
-        probe_row["dispatch_id"] != dispatch_id
-        or attribution_row["legacy_probe_label"]
-        or probe_row["dimension"] != attribution_row["dimension"]
-        or probe_row["unit_id"] != attribution_row["unit_id"]
-        or probe_row["effort"] != attribution_row["effort"]
-        or probe_row["task_family"] != attribution_row["task_family"]
-        or probe_row["role"] != attribution_row["role"]
-        or probe_row["attribution_id"] != attribution_row["attribution_id"]
-    ):
-        raise ConflictError(
-            f"Probe attribution on dispatch {dispatch_id!r} disagrees with probe_results identity",
-            details={"reason": "probe_attribution_mismatch", "dispatch_id": dispatch_id},
-        )
-
-    trusted_now_dt = _trusted_now_utc()
-    trusted_now_iso = _iso_utc(trusted_now_dt)
-    since_dt = trusted_now_dt - timedelta(days=DEFAULT_WINDOW_DAYS)
-
-    disp_row = store._get_dispatch_row(conn, dispatch_id)
-    ledger_rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM failure_ledger WHERE dispatch_id = ? ORDER BY entry_id ASC",
-            (dispatch_id,),
-        ).fetchall()
-    ]
-    contract_map = _load_contract_verdicts_by_dispatch(conn, {disp_row["task_id"]})
-    contract_info = contract_map.get(dispatch_id)
-    receipt_row = conn.execute(
-        "SELECT outcome, verification_status, verified_at, created_at FROM receipts WHERE dispatch_id = ?",
-        (dispatch_id,),
-    ).fetchone()
-    _validate_receipt_verdict_source(
-        receipt_row,
-        dispatch_id=dispatch_id,
-        verdict=verdict,
-        verdict_source=verdict_source,
-    )
-
-    resolver_inputs = dict(
-        attempt=int(disp_row["attempt"]),
-        retry_of=disp_row["retry_of"],
-        ledger_entries=ledger_rows,
-        contract_info=contract_info,
-        attribution_created_at=attribution_row["created_at"],
-        receipt_outcome=receipt_row["outcome"] if receipt_row else None,
-        receipt_verification_status=receipt_row["verification_status"] if receipt_row else None,
-        receipt_verified_at=receipt_row["verified_at"] if receipt_row else None,
-        receipt_created_at=receipt_row["created_at"] if receipt_row else None,
-        dispatch_ended_at=disp_row["ended_at"],
-        dispatch_created_at=disp_row["created_at"],
-        since_dt=since_dt,
-        as_of_dt=trusted_now_dt,
-    )
-    if record_verdict:
-        prior = resolve_dispatch_quality_outcome(
-            explicit_verdict=None, explicit_verdict_at=None, **resolver_inputs
-        )
-        if prior["source"] in ("contract", "manual_quality_ledger") and verdict != prior["verdict"]:
-            raise ConflictError(
-                f"Late verdict {verdict!r} conflicts with the {prior['source']} verdict {prior['verdict']!r}",
-                details={"reason": "probe_verdict_conflict", "dispatch_id": dispatch_id},
-            )
-
-    resolved = resolve_dispatch_quality_outcome(
-        explicit_verdict=verdict, explicit_verdict_at=verdict_at, **resolver_inputs
-    )
-    new_quality_outcome = resolved["quality_outcome"]
-    old_quality_outcome = probe_row["quality_outcome"]
-    if old_quality_outcome is not None and new_quality_outcome != old_quality_outcome:
-        raise ConflictError(
-            f"Late evidence would change recorded probe quality for dispatch {dispatch_id!r}",
-            details={"reason": "probe_verdict_conflict", "dispatch_id": dispatch_id,
-                     "recorded_outcome": old_quality_outcome, "resolved_outcome": new_quality_outcome},
-        )
-
-    new_exclusion = resolved["exclusion_reason"]
-    new_verdict = verdict if resolved["category"] == "retry" and verdict is not None else resolved["verdict"]
-    probe_result_id = int(probe_row["probe_result_id"])
-    probe_run_id = str(probe_row["probe_run_id"])
-    unit_id = str(probe_row["unit_id"])
-    effort = str(probe_row["effort"])
-    sv = str(probe_row["suite_version"])
-    sha = str(probe_row["suite_sha256"])
-    case_id = str(probe_row["case_id"])
-    dimension = str(probe_row["dimension"])
-
-    is_dup = int(probe_row["is_duplicate_case"])
-    became_quality = old_quality_outcome is None and new_quality_outcome is not None
-    drift_policy = None
-    if became_quality:
-        is_dup = _probe_duplicate_flag_conn(conn, probe_run_id, unit_id, effort, sv, case_id)
-        drift_policy = _stored_drift_policy_conn(conn, probe_run_id, unit_id, effort, sv, sha)
-        assert drift_policy is not None
-
-    if record_verdict:
-        conn.execute(
-            "UPDATE dispatch_evidence SET verdict = ?, verdict_source = ?, verdict_at = ?, notes = ? "
-            "WHERE attribution_id = ?",
-            (verdict, verdict_source, verdict_at, notes, attribution_row["attribution_id"]),
-        )
-    if (
-        record_verdict or became_quality or new_verdict != probe_row["verdict"]
-        or new_exclusion != probe_row["exclusion_reason"]
-    ):
-        conn.execute(
-            "UPDATE probe_results SET verdict = ?, quality_outcome = ?, exclusion_reason = ?, "
-            "is_duplicate_case = ?, evaluated_at = ? "
-            "WHERE probe_result_id = ?",
-            (new_verdict, new_quality_outcome, new_exclusion, is_dup, trusted_now_iso, probe_result_id),
-        )
-
-    drift = None
-    if drift_policy is not None:
-        suite_row = conn.execute(
-            "SELECT suite_sha256, content_json FROM probe_suites WHERE suite_version = ?", (sv,)
-        ).fetchone()
-        verified_suite = _verify_stored_suite_row(
-            suite_row, expected_version=sv, expected_sha256=sha
-        )
-        drift = _evaluate_complete_set_drift_conn(
-            conn,
-            suite=verified_suite,
-            unit_id=unit_id,
-            effort=effort,
-            dimension=dimension,
-            probe_run_id=probe_run_id,
-            evaluated_at=trusted_now_iso,
-            **drift_policy,
-        )
-
-    updated = conn.execute(
-        "SELECT * FROM dispatch_evidence WHERE attribution_id = ?", (attribution_row["attribution_id"],)
-    ).fetchone()
-    assert updated is not None
-    return dict(_deserialize_attribution(updated), replayed=False, probe_reconciled=True, drift=drift)
 
 
 def list_probe_results(

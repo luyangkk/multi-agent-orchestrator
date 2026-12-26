@@ -17,6 +17,9 @@ from mao.db import MaoStore, _SCHEMA_STATEMENTS
 from mao.errors import ConflictError, MaoError, ValidationError
 from mao.models import SCHEMA_VERSION
 from mao.selector import beta_lower, plan
+from tests.dispatch_fixtures import (
+    archived_attribution, archived_dispatch, archived_receipt, finish_report, new_dispatch,
+)
 from tests.test_general_routing import RoutingTest
 from tests.test_selector import BUILD, EXECUTE, JUDGE, REVIEW, add, empty, requirement
 
@@ -53,14 +56,21 @@ class _EvidenceBase(RoutingTest):
     def _new_task(self, slug: str | None = None) -> str:
         self._seq += 1
         name = slug or f"t{self._seq}"
-        brief = self.root / f"{name}.md"
+        workspace = self.root / name
+        workspace.mkdir()
+        brief = workspace / "TASK.md"
         brief.write_text("# brief\n", encoding="utf-8")
         return self.store.create_task("run", name, str(brief))["task_id"]
 
     def _new_dispatch(self, task_id: str, disp_id: str | None = None, retry_of: str | None = None) -> str:
         self._seq += 1
         did = disp_id or f"disp-{self._seq:03d}"
-        return self.store.create_dispatch(task_id, dispatch_id=did, retry_of=retry_of)["dispatch_id"]
+        return archived_dispatch(self.store, task_id, dispatch_id=did, retry_of=retry_of)["dispatch_id"]
+
+    def _seed_truncated_dispatch(self, dispatch_id):
+        with self.store._connect(write=True) as conn:
+            conn.execute("UPDATE dispatches SET status = 'unverified' WHERE dispatch_id = ?", (dispatch_id,))
+        self.store.record_failure("TRUNCATION", "missing receipt", dispatch_id=dispatch_id)
 
     def _set_dispatch_times(
         self,
@@ -112,7 +122,7 @@ class EvidenceStatsTest(_EvidenceBase):
             accept.write_text("tampered", encoding="utf-8")
         elif pass_check:
             (work / "done").touch()
-        self.store.record_receipt(dispatch_id, "succeeded", "completed")
+        archived_receipt(self.store, dispatch_id, summary="completed")
         ev = self.cli("contract", "verify", cid, "--dispatch", dispatch_id)
         return cid, work, ev
 
@@ -125,10 +135,8 @@ class EvidenceStatsTest(_EvidenceBase):
             did = self._new_dispatch(tid, f"ok-{i}")
             _, _, ev = self._contract_verify(tid, did, pass_check=True)
             self.assertEqual(ev["verdict"], "verified")
-            self.cli(
-                "evidence", "record", "--dispatch", did, "--unit", "writer",
-                "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-            )
+            archived_attribution(self.store, did,
+                unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         # 2. 1 contract-refuted QUALITY first attempt -> quality n=3, s=2 (NOT double-counted with ledger!)
         tid_q = self._new_task("qual-fail")
@@ -136,20 +144,15 @@ class EvidenceStatsTest(_EvidenceBase):
         _, _, ev_q = self._contract_verify(tid_q, did_q, pass_check=False)
         self.assertEqual(ev_q["verdict"], "refuted")
         self.assertEqual(self.store.list_failures(dispatch_id=did_q)[0]["failure_class"], "QUALITY")
-        self.cli(
-            "evidence", "record", "--dispatch", did_q, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-        )
+        archived_attribution(self.store, did_q,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         # 3. Retry (attempt=2) on the same task that succeeds -> EXCLUDED from quality!
-        self.store.reopen_task(tid_q, notes="retry test")
-        did_retry = self._new_dispatch(tid_q, "qual-retry")
+        did_retry = self._new_dispatch(tid_q, "qual-retry", retry_of=did_q)
         self.assertEqual(self.store.get_dispatch(did_retry)["attempt"], 2)
         self._contract_verify(tid_q, did_retry, pass_check=True)
-        self.cli(
-            "evidence", "record", "--dispatch", did_retry, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-        )
+        archived_attribution(self.store, did_retry,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         # 4. CONTRACT_VIOLATION -> excluded from quality, counted in compliance_rate separately!
         tid_cv = self._new_task("tamper")
@@ -157,21 +160,16 @@ class EvidenceStatsTest(_EvidenceBase):
         _, _, ev_cv = self._contract_verify(tid_cv, did_cv, tamper=True)
         self.assertEqual(ev_cv["verdict"], "refuted")
         self.assertEqual(self.store.list_failures(dispatch_id=did_cv)[0]["failure_class"], "CONTRACT_VIOLATION")
-        self.cli(
-            "evidence", "record", "--dispatch", did_cv, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-        )
+        archived_attribution(self.store, did_cv,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         # 5. TRUNCATION, QUOTA, INFRA -> NEVER deduct quality! Separate in resource / node_health!
         for fclass in ("TRUNCATION", "QUOTA", "INFRA"):
             tid_op = self._new_task(f"op-{fclass.lower()}")
             did_op = self._new_dispatch(tid_op, f"op-{fclass.lower()}")
-            self.store.claim_dispatch_terminal(did_op, "failed", last_failure=fclass)
             self.store.record_failure(fclass, f"simulated {fclass}", dispatch_id=did_op)
-            self.cli(
-                "evidence", "record", "--dispatch", did_op, "--unit", "writer",
-                "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-            )
+            archived_attribution(self.store, did_op,
+                unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         # 6. Unverified contract (tree drift after verified) & internal-only receipt -> EXCLUDED from quality!
         tid_dr = self._new_task("drift")
@@ -179,19 +177,14 @@ class EvidenceStatsTest(_EvidenceBase):
         cid_dr, work_dr, _ = self._contract_verify(tid_dr, did_dr, pass_check=True)
         (work_dr / "extra.txt").write_text("mutated", encoding="utf-8")
         self.assertEqual(self.cli("contract", "recheck", cid_dr)["verdict"], "unverified")
-        self.cli(
-            "evidence", "record", "--dispatch", did_dr, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-        )
+        archived_attribution(self.store, did_dr,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         tid_int = self._new_task("internal")
         did_int = self._new_dispatch(tid_int, "internal")
-        self.store.record_receipt(did_int, "succeeded", "done")
-        self.store.verify_receipt(did_int, status="internal-only", notes="self check only")
-        self.cli(
-            "evidence", "record", "--dispatch", did_int, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-        )
+        archived_receipt(self.store, did_int, summary="done", status="internal-only")
+        archived_attribution(self.store, did_int,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         # 7. Refuted contract that later drifts -> previous_refuted still counts as QUALITY failure!
         tid_pr = self._new_task("prev-ref")
@@ -201,10 +194,8 @@ class EvidenceStatsTest(_EvidenceBase):
         drifted_ref = self.cli("contract", "recheck", cid_pr)
         self.assertEqual(drifted_ref["verdict"], "unverified")
         self.assertIn("previous_refuted", drifted_ref["reasons"])
-        self.cli(
-            "evidence", "record", "--dispatch", did_pr, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-        )
+        archived_attribution(self.store, did_pr,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE)
 
         stats = self.cli("evidence", "stats", "--unit", "writer", "--task-family", "mechanical")
         q, = stats["quality"]
@@ -254,12 +245,9 @@ class EvidenceStatsTest(_EvidenceBase):
         for name, ts, verdict in cases:
             tid = self._new_task(name)
             did = self._new_dispatch(tid, name)
-            self.cli(
-                "evidence", "record", "--dispatch", did, "--unit", "checker",
-                "--task-family", "review", "--role", "lead_reviewer", "--dimension", "defect_recall",
-                "--verdict", verdict, "--verdict-source", "independent_review",
-                "--verdict-at", _iso(ts),
-            )
+            archived_attribution(self.store, did,
+                unit='checker', family='review', role='lead_reviewer', dimension='defect_recall',
+                verdict=verdict, verdict_source='independent_review', verdict_at=_iso(ts))
 
         stats = self.cli(
             "evidence", "stats", "--unit", "checker", "--task-family", "review",
@@ -273,10 +261,7 @@ class EvidenceStatsTest(_EvidenceBase):
         tid_c = self._new_task("contract-win")
         did_c = self._new_dispatch(tid_c, "contract-win")
         _, _, ev = self._contract_verify(tid_c, did_c, pass_check=True)
-        self.cli(
-            "evidence", "record", "--dispatch", did_c, "--unit", "writer",
-            "--task-family", "build", "--role", "author", "--dimension", BUILD,
-        )
+        archived_attribution(self.store, did_c, unit='writer', family='build', role='author', dimension=BUILD)
         ver_dt = datetime.fromisoformat(ev["verified_at"].replace("Z", "+00:00"))
         in_win = self.cli(
             "evidence", "stats", "--unit", "writer", "--task-family", "build",
@@ -316,18 +301,12 @@ class EvidenceStatsTest(_EvidenceBase):
                     conn.commit()
 
                 if sample_kind == "receipt":
-                    self.store.record_receipt(did, "succeeded", "synthetic verified receipt")
-                    self.store.verify_receipt(did, status="verified", notes="synthetic independent check")
-                record_args = [
-                    "evidence", "record", "--dispatch", did, "--unit", "writer",
-                    "--task-family", name, "--role", "author", "--dimension", EXECUTE,
-                ]
-                if sample_kind == "verdict":
-                    record_args.extend([
-                        "--verdict", "verified", "--verdict-source", "independent_review",
-                        "--verdict-at", _iso(as_of - timedelta(hours=1)),
-                    ])
-                self.cli(*record_args)
+                    archived_receipt(self.store, did, summary="synthetic verified receipt", status="verified")
+                archived_attribution(
+                    self.store, did, unit="writer", family=name, role="author", dimension=EXECUTE,
+                    verdict="verified" if sample_kind == "verdict" else None,
+                    verdict_at=_iso(as_of - timedelta(hours=1)),
+                )
                 q, = self.cli(
                     "evidence", "stats", "--task-family", name, "--as-of", _iso(as_of)
                 )["quality"]
@@ -357,12 +336,9 @@ class EvidenceStatsTest(_EvidenceBase):
                         (recent_ts, did),
                     )
                     conn.commit()
-                self.cli(
-                    "evidence", "record", "--dispatch", did, "--unit", "writer",
-                    "--task-family", name, "--role", "author", "--dimension", EXECUTE,
-                    "--verdict", "verified", "--verdict-source", "independent_review",
-                    "--verdict-at", _iso(as_of - timedelta(hours=1)),
-                )
+                archived_attribution(self.store, did,
+                    unit='writer', family=name, role='author', dimension=EXECUTE,
+                    verdict='verified', verdict_source='independent_review', verdict_at=_iso(as_of - timedelta(hours=1)))
                 q, = self.cli(
                     "evidence", "stats", "--task-family", name, "--as-of", _iso(as_of)
                 )["quality"]
@@ -386,10 +362,8 @@ class EvidenceStatsTest(_EvidenceBase):
                         (_iso(as_of - ledger_age), did),
                     )
                     conn.commit()
-                self.cli(
-                    "evidence", "record", "--dispatch", did, "--unit", "writer",
-                    "--task-family", name, "--role", "author", "--dimension", EXECUTE,
-                )
+                archived_attribution(self.store, did,
+                    unit='writer', family=name, role='author', dimension=EXECUTE)
                 q, = self.cli(
                     "evidence", "stats", "--task-family", name, "--as-of", _iso(as_of)
                 )["quality"]
@@ -407,11 +381,9 @@ class EvidenceStatsTest(_EvidenceBase):
                 tid = self._new_task(f"{family}-{i}")
                 did = self._new_dispatch(tid, f"{family}-{i}")
                 verdict = "verified" if i < successes else "refuted"
-                self.cli(
-                    "evidence", "record", "--dispatch", did, "--unit", "u1",
-                    "--task-family", family, "--role", role, "--dimension", dim,
-                    "--verdict", verdict, "--verdict-at", _iso(as_of - timedelta(hours=i + 1)),
-                )
+                archived_attribution(self.store, did,
+                    unit='u1', family=family, role=role, dimension=dim,
+                    verdict=verdict, verdict_at=_iso(as_of - timedelta(hours=i + 1)))
             q, = self.cli("evidence", "stats", "--task-family", family, "--as-of", _iso(as_of))["quality"]
             self.assertEqual((q["n"], q["s"]), (total, successes))
             self.assertAlmostEqual(q["L"], expected_l, delta=0.0005)
@@ -427,46 +399,38 @@ class EvidenceStatsTest(_EvidenceBase):
         for i in range(1, 11):
             tid = self._new_task(f"d-{i}")
             did = self._new_dispatch(tid, f"d-{i}")
-            self.store.record_receipt(did, "succeeded", "ok")
+            archived_receipt(self.store, did, "succeeded", "ok")
             start = base + timedelta(minutes=i * 3)
             end = start + timedelta(seconds=i * 10)
             self._set_dispatch_times(did, started_at=_iso(start), ended_at=_iso(end), receipt_created_at=_iso(end))
-            self.cli(
-                "evidence", "record", "--dispatch", did, "--unit", "checker",
-                "--task-family", "rev", "--role", "lead_reviewer", "--dimension", "defect_recall",
-                "--deadline-seconds", "120",
-            )
+            archived_attribution(self.store, did,
+                unit='checker', family='rev', role='lead_reviewer', dimension='defect_recall',
+                deadline_seconds='120')
             # Second dimension on SAME dispatch must NOT double-count delivery!
-            self.cli(
-                "evidence", "record", "--dispatch", did, "--unit", "checker",
-                "--task-family", "rev", "--role", "lead_reviewer", "--dimension", "clean_pass",
-                "--deadline-seconds", "120",
-            )
+            archived_attribution(self.store, did,
+                unit='checker', family='rev', role='lead_reviewer', dimension='clean_pass',
+                deadline_seconds='120')
 
         # 1 late dispatch (150s > 120s deadline) -> delivery fails (late_count=1)
         tid_late = self._new_task("d-late")
         did_late = self._new_dispatch(tid_late, "d-late")
-        self.store.record_receipt(did_late, "succeeded", "late")
+        archived_receipt(self.store, did_late, "succeeded", "late")
         s_late = base + timedelta(minutes=40)
         e_late = s_late + timedelta(seconds=150)
         self._set_dispatch_times(did_late, started_at=_iso(s_late), ended_at=_iso(e_late), receipt_created_at=_iso(e_late))
-        self.cli(
-            "evidence", "record", "--dispatch", did_late, "--unit", "checker",
-            "--task-family", "rev", "--role", "lead_reviewer", "--dimension", "defect_recall",
-            "--deadline-seconds", "120",
-        )
+        archived_attribution(self.store, did_late,
+            unit='checker', family='rev', role='lead_reviewer', dimension='defect_recall',
+            deadline_seconds='120')
 
         # 1 missing-receipt TRUNCATION dispatch -> delivery fails (truncated_count=1, missing_receipt_count=1)
         tid_tr = self._new_task("d-trunc")
         did_tr = self._new_dispatch(tid_tr, "d-trunc")
-        self.store.claim_dispatch_terminal(did_tr, "unverified", last_failure="missing receipt")
+        self._seed_truncated_dispatch(did_tr)
         s_tr = base + timedelta(minutes=50)
         self._set_dispatch_times(did_tr, started_at=_iso(s_tr), ended_at=_iso(s_tr + timedelta(seconds=60)))
-        self.cli(
-            "evidence", "record", "--dispatch", did_tr, "--unit", "checker",
-            "--task-family", "rev", "--role", "lead_reviewer", "--dimension", "defect_recall",
-            "--deadline-seconds", "120",
-        )
+        archived_attribution(self.store, did_tr,
+            unit='checker', family='rev', role='lead_reviewer', dimension='defect_recall',
+            deadline_seconds='120')
 
         stats = self.cli(
             "evidence", "stats", "--unit", "checker", "--task-family", "rev",
@@ -486,7 +450,7 @@ class EvidenceStatsTest(_EvidenceBase):
 
     def test_idempotency_verdict_attachment_and_worker_guard(self):
         tid = self._new_task("guard")
-        did = self._new_dispatch(tid, "guard")
+        did = new_dispatch(self.store, tid, family="fam")["dispatch_id"]
         with mock.patch.dict(os.environ, {"MAO_DISPATCH_ID": did}):
             self.cli(
                 "evidence", "record", "--dispatch", did, "--unit", "u",
@@ -508,22 +472,12 @@ class EvidenceStatsTest(_EvidenceBase):
             "--task-family", "fam", "--role", "research", "--dimension", "verifiable_research",
             code=5,
         )
-        ver = self.cli(
-            "evidence", "verdict", "--dispatch", did, "--dimension", "verifiable_research",
-            "--verdict", "verified", "--verdict-source", "citation_check",
-        )
-        self.assertFalse(ver["replayed"])
-        self.assertEqual(ver["verdict"], "verified")
-        self.assertTrue(
-            self.cli(
-                "evidence", "verdict", "--dispatch", did, "--dimension", "verifiable_research",
-                "--verdict", "verified", "--verdict-source", "citation_check",
-            )["replayed"]
-        )
         self.cli(
             "evidence", "verdict", "--dispatch", did, "--dimension", "verifiable_research",
-            "--verdict", "refuted", code=5,
+            "--verdict", "verified", code=2,
         )
+        with self.assertRaisesRegex(ConflictError, "independent outcome"):
+            evidence_mod.record_verdict(self.store, dispatch_id=did, dimension="verifiable_research", verdict="verified")
         listed = self.cli("evidence", "list", "--dispatch", did)["attributions"]
         self.assertEqual(len(listed), 1)
 
@@ -541,7 +495,7 @@ class EvidenceStatsTest(_EvidenceBase):
             name = f"attr_{field}"
             with self.subTest(field=field):
                 tid = self._new_task(name)
-                did = self._new_dispatch(tid, name)
+                did = new_dispatch(self.store, tid, family="mechanical")["dispatch_id"]
                 common = {
                     "--unit": "writer",
                     "--effort": "default",
@@ -561,7 +515,10 @@ class EvidenceStatsTest(_EvidenceBase):
                 for key, value in common.items():
                     conflicting_args.extend([key, changed if key == flag else value])
                 conflicting_args.extend(["--dimension", "clean_pass"])
-                err = self.cli(*conflicting_args, code=5)
+                err = self.cli(*conflicting_args, code=2 if field == "task_family" else 5)
+                if field == "task_family":
+                    self.assertIn("frozen TaskSpec family", err["message"])
+                    continue
                 self.assertEqual(err["code"], "conflict")
                 self.assertEqual(err["details"]["reason"], "cross_dimension_attribution_mismatch")
                 self.assertEqual(err["details"]["conflicting_fields"], [field])
@@ -570,7 +527,7 @@ class EvidenceStatsTest(_EvidenceBase):
                 self.assertEqual([row["dimension"] for row in listed], [EXECUTE])
 
         tid = self._new_task("attr_allowed")
-        did = self._new_dispatch(tid, "attr_allowed")
+        did = new_dispatch(self.store, tid, family="mechanical")["dispatch_id"]
         shared_args = [
             "evidence", "record", "--dispatch", did, "--unit", "writer",
             "--effort", "default", "--task-family", "mechanical", "--role", "author",
@@ -586,7 +543,7 @@ class EvidenceStatsTest(_EvidenceBase):
 
     def test_evidence_notes_secret_hardening_and_benign_security_prose(self):
         tid = self._new_task("secret_notes")
-        did = self._new_dispatch(tid, "secret_notes")
+        did = new_dispatch(self.store, tid, family="security_notes")["dispatch_id"]
         rejected_notes = [
             "api_key = synthetic-example-value",
             "used Bearer synthetic-example-token for the synthetic check",
@@ -618,11 +575,6 @@ class EvidenceStatsTest(_EvidenceBase):
         )
         listed = self.cli("evidence", "list", "--dispatch", did)["attributions"]
         self.assertIsNone(listed[0]["verdict"])
-        verified = self.cli(
-            "evidence", "verdict", "--dispatch", did, "--dimension", EXECUTE,
-            "--verdict", "verified", "--notes", "authorization: verified; token rotation reviewed",
-        )
-        self.assertEqual(verified["verdict"], "verified")
 
     def test_bearer_prose_allowlist_and_credential_detection(self):
         benign_words = (
@@ -666,70 +618,28 @@ class EvidenceStatsTest(_EvidenceBase):
                 with self.assertRaises(ValidationError):
                     routing_data._reject_secret_text(notes, "notes")
 
-    def test_documented_multi_dimension_review_verdict_workflow(self):
+    def test_current_settlement_feeds_both_review_dimensions(self):
         self._import_two_unit_site()
         tid = self._new_task("rev-multi")
-        did = self._new_dispatch(tid, "rev-multi")
-        self.store.record_receipt(did, "succeeded", "independent review completed")
-
-        # 1. Record first review dimension with inline verdict (as documented in docs/general-routing.md)
-        rec_recall = self.cli(
-            "evidence", "record", "--dispatch", did, "--unit", "checker",
-            "--task-family", "mechanical", "--role", "lead_reviewer", "--dimension", "defect_recall",
-            "--verdict", "verified", "--verdict-source", "independent_review",
-        )
-        self.assertFalse(rec_recall["replayed"])
-        self.assertEqual(rec_recall["dimension"], "defect_recall")
-        self.assertEqual(rec_recall["verdict"], "verified")
-
-        # Calling `evidence verdict` for an unattributed second dimension fails closed with NotFoundError (exit 3)
-        missing_err = self.cli(
-            "evidence", "verdict", "--dispatch", did,
-            "--dimension", "clean_pass", "--verdict", "verified",
-            "--verdict-source", "independent_review",
-            code=3,
-        )
-        self.assertEqual(missing_err["code"], "not_found")
-
-        # 2. Explicitly record the second review dimension attribution, then attach its verdict
-        rec_clean = self.cli(
-            "evidence", "record", "--dispatch", did, "--unit", "checker",
-            "--task-family", "mechanical", "--role", "lead_reviewer", "--dimension", "clean_pass",
-        )
-        self.assertFalse(rec_clean["replayed"])
-        self.assertEqual(rec_clean["dimension"], "clean_pass")
-        self.assertIsNone(rec_clean["verdict"])
-
-        ver_clean = self.cli(
-            "evidence", "verdict", "--dispatch", did,
-            "--dimension", "clean_pass", "--verdict", "verified",
-            "--verdict-source", "independent_review",
-        )
-        self.assertFalse(ver_clean["replayed"])
-        self.assertEqual(ver_clean["dimension"], "clean_pass")
-        self.assertEqual(ver_clean["verdict"], "verified")
-        self.assertEqual(ver_clean["verdict_source"], "independent_review")
-
-        listed = self.cli("evidence", "list", "--dispatch", did)["attributions"]
-        self.assertEqual({r["dimension"]: r["verdict"] for r in listed}, {
-            "defect_recall": "verified",
-            "clean_pass": "verified",
-        })
-
+        dispatch = new_dispatch(self.store, tid, family="mechanical")
+        did = dispatch["dispatch_id"]
+        for dimension in ("defect_recall", "clean_pass"):
+            self.cli(
+                "evidence", "record", "--dispatch", did, "--unit", "checker", "--task-family", "mechanical",
+                "--role", "lead_reviewer", "--dimension", dimension,
+            )
+        finish_report(self.store, dispatch)
         stats = self.cli("evidence", "stats", "--unit", "checker", "--task-family", "mechanical")
         by_dim = {q["dimension"]: (q["n"], q["s"]) for q in stats["quality"]}
         self.assertEqual(by_dim, {"defect_recall": (1, 1), "clean_pass": (1, 1)})
-        deliv, = stats["delivery"]
-        self.assertEqual((deliv["n"], deliv["s"]), (1, 1))
+        delivery, = stats["delivery"]
+        self.assertEqual((delivery["n"], delivery["s"]), (1, 1))
 
     def test_tampered_contract_evidence_fails_closed_in_stats(self):
         tid = self._new_task("tamper-db")
         did = self._new_dispatch(tid, "tamper-db")
         self._contract_verify(tid, did, pass_check=True)
-        self.cli(
-            "evidence", "record", "--dispatch", did, "--unit", "writer",
-            "--task-family", "build", "--role", "author", "--dimension", BUILD,
-        )
+        archived_attribution(self.store, did, unit='writer', family='build', role='author', dimension=BUILD)
         with closing(sqlite3.connect(self.store.db_path)) as conn:
             conn.execute("UPDATE contract_evidence SET evidence_json = '{}'")
             conn.commit()
@@ -752,20 +662,17 @@ class EvidenceExportE2ETest(_EvidenceBase):
             did = self._new_dispatch(tid, f"w-{i}")
             start = as_of - timedelta(hours=i + 2)
             end = start + timedelta(seconds=30 + i * 5)
-            self.store.record_receipt(did, "succeeded", "done")
-            self.store.verify_receipt(did, status="verified", notes="checked")
+            archived_receipt(self.store, did, summary="done", status="verified")
             self._set_dispatch_times(
                 did, started_at=_iso(start), ended_at=_iso(end),
                 receipt_created_at=_iso(end), receipt_verified_at=_iso(end),
             )
-            self.cli(
-                "evidence", "record", "--dispatch", did, "--unit", "writer",
-                "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-                "--deadline-seconds", "120",
-            )
+            archived_attribution(self.store, did,
+                unit='writer', family='mechanical', role='author', dimension=EXECUTE,
+                deadline_seconds='120')
         tid_noise = self._new_task("w-trunc")
         did_noise = self._new_dispatch(tid_noise, "w-trunc")
-        self.store.claim_dispatch_terminal(did_noise, "unverified", last_failure="missing receipt")
+        self._seed_truncated_dispatch(did_noise)
         noise_ts = _iso(as_of - timedelta(minutes=55))
         self._set_dispatch_times(
             did_noise, started_at=_iso(as_of - timedelta(hours=1)), ended_at=noise_ts,
@@ -773,11 +680,9 @@ class EvidenceExportE2ETest(_EvidenceBase):
         with closing(sqlite3.connect(self.store.db_path)) as conn:
             conn.execute("UPDATE failure_ledger SET created_at = ? WHERE dispatch_id = ?", (noise_ts, did_noise))
             conn.commit()
-        self.cli(
-            "evidence", "record", "--dispatch", did_noise, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-            "--deadline-seconds", "120",
-        )
+        archived_attribution(self.store, did_noise,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE,
+            deadline_seconds='120')
 
         # 6 verified lead_reviewer dispatches covering BOTH defect_recall and clean_pass
         for i in range(6):
@@ -785,15 +690,12 @@ class EvidenceExportE2ETest(_EvidenceBase):
             did = self._new_dispatch(tid, f"c-{i}")
             start = as_of - timedelta(hours=i + 2)
             end = start + timedelta(seconds=20 + i * 2)
-            self.store.record_receipt(did, "succeeded", "reviewed")
+            archived_receipt(self.store, did, "succeeded", "reviewed")
             self._set_dispatch_times(did, started_at=_iso(start), ended_at=_iso(end), receipt_created_at=_iso(end))
             for dim in ("defect_recall", "clean_pass"):
-                self.cli(
-                    "evidence", "record", "--dispatch", did, "--unit", "checker",
-                    "--task-family", "mechanical", "--role", "lead_reviewer", "--dimension", dim,
-                    "--deadline-seconds", "120", "--verdict", "verified",
-                    "--verdict-source", "independent_review", "--verdict-at", _iso(end),
-                )
+                archived_attribution(self.store, did,
+                    unit='checker', family='mechanical', role='lead_reviewer', dimension=dim,
+                    deadline_seconds='120', verdict='verified', verdict_source='independent_review', verdict_at=_iso(end))
 
         # Path A: export with --measurements -> registry snapshot --inputs -> mao plan
         meas_path = self._file({"measurements": data["measurements"]}, "meas.json")
@@ -851,17 +753,14 @@ class EvidenceExportE2ETest(_EvidenceBase):
         # Stratum collision guard: adding a second acceptance_version refuses silent merge
         tid_v2 = self._new_task("w-v2")
         did_v2 = self._new_dispatch(tid_v2, "w-v2")
-        self.store.record_receipt(did_v2, "succeeded", "done")
-        self.store.verify_receipt(did_v2, status="verified")
+        archived_receipt(self.store, did_v2, summary="done", status="verified")
         self._set_dispatch_times(
             did_v2, started_at=_iso(as_of - timedelta(minutes=10)), ended_at=_iso(as_of - timedelta(minutes=9)),
             receipt_created_at=_iso(as_of - timedelta(minutes=9)), receipt_verified_at=_iso(as_of - timedelta(minutes=9)),
         )
-        self.cli(
-            "evidence", "record", "--dispatch", did_v2, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-            "--acceptance-version", "v2",
-        )
+        archived_attribution(self.store, did_v2,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE,
+            acceptance_version='v2')
         self.cli("evidence", "export", "--task-family", "mechanical", "--as-of", _iso(as_of), code=5)
         filtered = self.cli(
             "evidence", "export", "--task-family", "mechanical",
@@ -884,17 +783,14 @@ class EvidenceExportE2ETest(_EvidenceBase):
             did = self._new_dispatch(tid, f"late60-{i}")
             start = as_of - timedelta(hours=10 - i)
             end = start + timedelta(seconds=70 + i * 10)
-            self.store.record_receipt(did, "succeeded", "completed late")
-            self.store.verify_receipt(did, status="verified", notes="checked")
+            archived_receipt(self.store, did, summary="completed late", status="verified")
             self._set_dispatch_times(
                 did, started_at=_iso(start), ended_at=_iso(end),
                 receipt_created_at=_iso(end), receipt_verified_at=_iso(end),
             )
-            self.cli(
-                "evidence", "record", "--dispatch", did, "--unit", "writer",
-                "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-                "--deadline-seconds", "60",
-            )
+            archived_attribution(self.store, did,
+                unit='writer', family='mechanical', role='author', dimension=EXECUTE,
+                deadline_seconds='60')
 
         # Regime 2: 5 on-time dispatches under a 3600s deadline (durations 30..50s -> 5/5 on-time, P90=50.0s)
         for i in range(5):
@@ -902,17 +798,14 @@ class EvidenceExportE2ETest(_EvidenceBase):
             did = self._new_dispatch(tid, f"ok3600-{i}")
             start = as_of - timedelta(hours=5 - i)
             end = start + timedelta(seconds=30 + i * 5)
-            self.store.record_receipt(did, "succeeded", "completed on time")
-            self.store.verify_receipt(did, status="verified", notes="checked")
+            archived_receipt(self.store, did, summary="completed on time", status="verified")
             self._set_dispatch_times(
                 did, started_at=_iso(start), ended_at=_iso(end),
                 receipt_created_at=_iso(end), receipt_verified_at=_iso(end),
             )
-            self.cli(
-                "evidence", "record", "--dispatch", did, "--unit", "writer",
-                "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-                "--deadline-seconds", "3600",
-            )
+            archived_attribution(self.store, did,
+                unit='writer', family='mechanical', role='author', dimension=EXECUTE,
+                deadline_seconds='3600')
 
         # `evidence stats` preserves both deadline regimes separately
         stats = self.cli("evidence", "stats", "--task-family", "mechanical", "--as-of", _iso(as_of))
@@ -951,16 +844,13 @@ class EvidenceExportE2ETest(_EvidenceBase):
         did_none = self._new_dispatch(tid_none, "no-dl")
         start_n = as_of - timedelta(minutes=30)
         end_n = start_n + timedelta(seconds=20)
-        self.store.record_receipt(did_none, "succeeded", "ok")
-        self.store.verify_receipt(did_none, status="verified")
+        archived_receipt(self.store, did_none, summary="ok", status="verified")
         self._set_dispatch_times(
             did_none, started_at=_iso(start_n), ended_at=_iso(end_n),
             receipt_created_at=_iso(end_n), receipt_verified_at=_iso(end_n),
         )
-        self.cli(
-            "evidence", "record", "--dispatch", did_none, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-        )
+        archived_attribution(self.store, did_none,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE)
         err_none = self.cli("evidence", "export", "--task-family", "mechanical", "--as-of", _iso(as_of), code=5)
         self.assertEqual(err_none["details"]["deadline_seconds"], [60.0, 3600.0, None])
 
@@ -969,17 +859,14 @@ class EvidenceExportE2ETest(_EvidenceBase):
         did_mode = self._new_dispatch(tid_mode, "patch-mode")
         start_m = as_of - timedelta(minutes=20)
         end_m = start_m + timedelta(seconds=25)
-        self.store.record_receipt(did_mode, "succeeded", "ok")
-        self.store.verify_receipt(did_mode, status="verified")
+        archived_receipt(self.store, did_mode, summary="ok", status="verified")
         self._set_dispatch_times(
             did_mode, started_at=_iso(start_m), ended_at=_iso(end_m),
             receipt_created_at=_iso(end_m), receipt_verified_at=_iso(end_m),
         )
-        self.cli(
-            "evidence", "record", "--dispatch", did_mode, "--unit", "writer",
-            "--task-family", "mechanical", "--role", "author", "--dimension", EXECUTE,
-            "--mode", "patch", "--deadline-seconds", "3600",
-        )
+        archived_attribution(self.store, did_mode,
+            unit='writer', family='mechanical', role='author', dimension=EXECUTE,
+            mode='patch', deadline_seconds='3600')
         err_mode = self.cli(
             "evidence", "export", "--task-family", "mechanical",
             "--deadline-seconds", "3600", "--as-of", _iso(as_of),
@@ -1166,8 +1053,8 @@ class EvidenceMigrationTest(RoutingTest):
         store = MaoStore(self.state)
         store.create_run("v9-legacy", run_id="run")
         task = store.create_task("run", "legacy", str(self.root / "TASK.md"))
-        store.create_dispatch(task["task_id"], dispatch_id="existing")
-        store.record_receipt("existing", "succeeded", "legacy receipt")
+        archived_dispatch(store, task["task_id"], dispatch_id="existing")
+        archived_receipt(store, "existing", summary="legacy receipt")
         store.record_failure("INFRA", "legacy infra", dispatch_id="existing")
         store.create_pool("shared", 2, per_wave_cap=4, scarcity="medium", reserve_floor=1)
         store.reserve_pool("shared", "plan-1")

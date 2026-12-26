@@ -16,11 +16,13 @@ import tempfile
 import time
 import unittest
 
-from mao._supervisor import is_pid_alive, settle_exited_worker, terminate_process_group
+from mao._supervisor import is_pid_alive, terminate_process_group
 from mao.db import MaoStore
-from mao.errors import BlockedError, ConflictError, ValidationError
+from mao.errors import ConflictError
 from mao.models import ACTIVE_WORKER_STATUSES
 from mao.worker import WorkerManager
+from tests.dispatch_fixtures import claim_receipt, finish_report, freeze_report, new_dispatch
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -54,144 +56,27 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
     # 1. Dispatch Circuit Breaker & task reopen
     # ------------------------------------------------------------------
 
-    def test_circuit_breaker_trips_at_3_infra_failures_and_reopen_resets_series(self) -> None:
-        task_dir, brief = self._brief("flaky")
-        task = self.store.create_task(self.run["run_id"], "flaky", str(brief), task_dir=str(task_dir))
-
-        # Attempt 1 -> infra failure 1
-        d1 = self.store.create_dispatch(task["task_id"])
-        _, d1_after = self.store.claim_dispatch_terminal(
-            d1["dispatch_id"], "unverified", last_failure="crash 1", increment_failure=True
-        )
-        self.assertEqual(d1_after["status"], "unverified")
-        self.assertEqual(d1_after["failure_count"], 1)
-
-        # Attempt 2 -> inherits failure_count=1, fails -> 2
-        d2 = self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
-        self.assertEqual(d2["failure_count"], 1)
-        _, d2_after = self.store.claim_dispatch_terminal(
-            d2["dispatch_id"], "failed", last_failure="timeout 2", increment_failure=True
-        )
-        self.assertEqual(d2_after["status"], "failed")
-        self.assertEqual(d2_after["failure_count"], 2)
-
-        # Attempt 3 -> inherits 2, fails -> 3 -> circuit_broken!
-        d3 = self.store.create_dispatch(task["task_id"], retry_of=d2["dispatch_id"])
-        self.assertEqual(d3["failure_count"], 2)
-        _, d3_after = self.store.claim_dispatch_terminal(
-            d3["dispatch_id"], "unverified", last_failure="crash 3", increment_failure=True
-        )
-        self.assertEqual(d3_after["status"], "circuit_broken")
-        self.assertEqual(d3_after["failure_count"], 3)
-        self.store.mark_task_failed_if_current(task["task_id"], d3["dispatch_id"])
-
-        # Both explicit --retry-of and implicit retry are refused with BlockedError
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(task["task_id"], retry_of=d3["dispatch_id"])
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(task["task_id"])
-
-        # Explicit reopen starts a fresh series at failure_count=0
-        reopened = self.store.reopen_task(task["task_id"], notes="Fixed root cause")
-        self.assertEqual(reopened["status"], "ready")
-        self.assertIsNone(reopened["current_dispatch_id"])
-
-        # Retrying the old circuit-broken dispatch STILL remains refused
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(task["task_id"], retry_of=d3["dispatch_id"])
-
-        # Fresh dispatch without retry_of succeeds at failure_count=0
-        d4 = self.store.create_dispatch(task["task_id"])
-        self.assertIsNone(d4["retry_of"])
-        self.assertEqual(d4["failure_count"], 0)
-        self.assertEqual(d4["attempt"], 4)
-
-        # Completing task then reopening demotes unstarted 'ready' downstream dependent to 'pending'
-        down_dir, down_brief = self._brief("down")
-        down = self.store.create_task(
-            self.run["run_id"], "down", str(down_brief), task_dir=str(down_dir), depends_on=[task["task_id"]]
-        )
-        self.assertEqual(down["status"], "pending")
-        self.store.record_receipt(d4["dispatch_id"], "succeeded", "Done")
-        self.assertEqual(self.store.get_task(down["task_id"])["status"], "ready")
-        self.store.reopen_task(task["task_id"], notes="Redo completed task")
-        self.assertEqual(self.store.get_task(down["task_id"])["status"], "pending")
-
-    def test_explicit_worker_failed_receipt_does_not_trip_circuit_breaker(self) -> None:
-        task_dir, brief = self._brief("reported-fail")
-        task = self.store.create_task(
-            self.run["run_id"], "reported-fail", str(brief), task_dir=str(task_dir)
-        )
-        prev_id = None
-        for i in range(4):
-            d = self.store.create_dispatch(task["task_id"], retry_of=prev_id)
-            self.store.record_receipt(d["dispatch_id"], "failed", f"Explicit report {i + 1}")
-            after = self.store.get_dispatch(d["dispatch_id"])
-            self.assertEqual(after["status"], "failed")
-            self.assertEqual(after["failure_count"], 0)
-            prev_id = d["dispatch_id"]
-
-    def test_retry_of_enforces_current_head_breaker_and_post_reopen_reset(self) -> None:
-        task_dir, brief = self._brief("retry-head")
-        task = self.store.create_task(
-            self.run["run_id"], "retry-head", str(brief), task_dir=str(task_dir)
-        )
-
-        # d0 superseded before start -> failure_count=0
-        d0 = self.store.create_dispatch(task["task_id"])
-        # d1 supersedes d0 -> fails once (failure_count=1)
-        d1 = self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
-        self.store.claim_dispatch_terminal(
-            d1["dispatch_id"], "failed", last_failure="err 1", increment_failure=True
-        )
-
-        # Retrying superseded d0 (which has failure_count=0) must raise ConflictError
+    def test_worker_failed_receipt_does_not_advance_failure_count(self):
+        _, brief = self._brief("worker-claim")
+        task = self.store.create_task(self.run["run_id"], "worker-claim", str(brief))
+        dispatch = new_dispatch(self.store, task["task_id"])
+        key = dispatch["dispatch_id"]
+        claim_receipt(self.store, key, "failed", "Worker-reported failure")
+        self.assertEqual(self.store.get_dispatch(key)["failure_count"], 0)
+        self.assertEqual(self.store.get_dispatch(key)["status"], "created")
+        self._reject_and_release(dispatch)
+        retry = self.store.create_dispatch(task["task_id"], retry_of=key)
         with self.assertRaises(ConflictError):
-            self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
-
-        # d2 retries current head d1 -> fails (failure_count=2)
-        d2 = self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
-        self.assertEqual(d2["failure_count"], 1)
-        self.store.claim_dispatch_terminal(
-            d2["dispatch_id"], "failed", last_failure="err 2", increment_failure=True
-        )
-
-        # Retrying superseded d1 while current head is d2 must raise ConflictError
+            self.store.create_dispatch(task["task_id"], retry_of=key)
+        self._reject_and_release(retry)
+        self.store.reopen_task(task["task_id"], notes="Reassess the task")
         with self.assertRaises(ConflictError):
-            self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
+            self.store.create_dispatch(task["task_id"], retry_of=retry["dispatch_id"])
 
-        # d3 retries current head d2 -> trips circuit_broken (failure_count=3)
-        d3 = self.store.create_dispatch(task["task_id"], retry_of=d2["dispatch_id"])
-        self.assertEqual(d3["failure_count"], 2)
-        _, d3_after = self.store.claim_dispatch_terminal(
-            d3["dispatch_id"], "unverified", last_failure="err 3", increment_failure=True
-        )
-        self.assertEqual(d3_after["status"], "circuit_broken")
-        self.store.mark_task_failed_if_current(task["task_id"], d3["dispatch_id"])
-
-        # Passing an older non-broken ancestor while current head is circuit_broken MUST raise BlockedError
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(task["task_id"], retry_of=d2["dispatch_id"])
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
-
-        # Reopen clears current_dispatch_id so a fresh series starts at 0
-        self.store.reopen_task(task["task_id"], notes="Fresh retry series")
-        # Retrying the old circuit-broken dispatch still raises BlockedError
-        with self.assertRaises(BlockedError):
-            self.store.create_dispatch(task["task_id"], retry_of=d3["dispatch_id"])
-        # Retrying any pre-reopen non-broken dispatch raises ConflictError (cannot inherit stale count)
-        with self.assertRaises(ConflictError):
-            self.store.create_dispatch(task["task_id"], retry_of=d1["dispatch_id"])
-        with self.assertRaises(ConflictError):
-            self.store.create_dispatch(task["task_id"], retry_of=d0["dispatch_id"])
-
-        # Fresh dispatch without retry_of succeeds at failure_count=0
-        d4 = self.store.create_dispatch(task["task_id"])
-        self.assertIsNone(d4["retry_of"])
-        self.assertEqual(d4["failure_count"], 0)
+    def _reject_and_release(self, dispatch):
+        key = dispatch["dispatch_id"]
+        self.store.reject_dispatch(key, reason="Close test attempt")
+        self.store.release_workspace(dispatch["workspace_id"], key, dispatch["generation"])
 
     def test_reopen_task_guards_active_and_completed_downstream_dependents(self) -> None:
         # Build DAG: A -> B -> C and A -> D
@@ -211,13 +96,12 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         )
 
         # Complete RA -> RB and RD become ready, RC stays pending
-        da = self.store.create_dispatch("RA")
-        self.store.record_receipt(da["dispatch_id"], "succeeded", "RA done")
+        finish_report(self.store, new_dispatch(self.store, "RA"))
         self.assertEqual(self.store.get_task("RB")["status"], "ready")
         self.assertEqual(self.store.get_task("RD")["status"], "ready")
 
         # 1. Direct dispatched dependent (no worker yet) -> reopen MUST raise ConflictError
-        db = self.store.create_dispatch("RB")
+        db = new_dispatch(self.store, "RB", read=True)
         with self.assertRaises(ConflictError) as ctx_disp:
             self.store.reopen_task("RA")
         self.assertIn("RB", ctx_disp.exception.details.get("active_dependents", []))
@@ -241,13 +125,11 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
             self.store.reopen_task("RA", cascade=True)
 
         # Settle RB to completed -> RC becomes ready
-        self.store.claim_worker_terminal(wb["worker_id"], "exited", exit_code=0, termination_reason="normal_exit")
-        self.store.record_receipt(db["dispatch_id"], "succeeded", "RB done")
-        self.store.verify_task("RB", "verified", notes="Checked RB")
+        finish_report(self.store, self.store.get_dispatch(db["dispatch_id"]))
         self.assertEqual(self.store.get_task("RC")["status"], "ready")
 
         # 3. Transitive active dependent RC -> reopen(RA) MUST raise ConflictError (even with cascade=True)
-        dc = self.store.create_dispatch("RC")
+        dc = new_dispatch(self.store, "RC", read=True)
         wc = self.store.register_worker(
             dc["dispatch_id"],
             adapter="generic",
@@ -264,6 +146,7 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
 
         # Stop RC's worker -> RC becomes failed, RB is completed, RD is ready
         self.wm.stop_worker(wc["worker_id"], reason="Halt downstream")
+        self._reject_and_release(dc)
         self.assertEqual(self.store.get_task("RC")["status"], "failed")
 
         # 4. Already-completed dependent RB -> reopen(RA) without cascade raises ConflictError
@@ -300,10 +183,10 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
 
         # 6. Complete RA -> RB -> RC is ready, RD is ready; cascade reopens RB and demotes transitive ready RC & RD
         da2 = self.store.create_dispatch("RA")
-        self.store.record_receipt(da2["dispatch_id"], "succeeded", "RA v2")
+        finish_report(self.store, da2)
         db2 = self.store.create_dispatch("RB")
         self.assertIsNone(db2["retry_of"])
-        self.store.record_receipt(db2["dispatch_id"], "succeeded", "RB v2")
+        finish_report(self.store, db2)
         self.assertEqual(self.store.get_task("RC")["status"], "ready")
         self.assertEqual(self.store.get_task("RD")["status"], "ready")
 
@@ -328,6 +211,7 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         task = self.store.create_task(
             self.run["run_id"], "abandon-me", str(brief), task_dir=str(task_dir)
         )
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
 
         # Spawn a real detached sleeper process
@@ -380,8 +264,8 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         self.assertFalse(ab["already_settled"])
         self.assertEqual(ab["worker"]["status"], "abandoned")
         self.assertEqual(ab["worker"]["termination_reason"], "abandoned")
-        self.assertEqual(self.store.get_dispatch(disp["dispatch_id"])["status"], "failed")
-        self.assertEqual(self.store.get_task(task["task_id"])["status"], "failed")
+        self.assertEqual(self.store.get_dispatch(disp["dispatch_id"])["status"], "unverified")
+        self.assertEqual(self.store.get_task(task["task_id"])["status"], "running")
         self.assertEqual(self.store.get_question(q["question"]["question_id"])["status"], "closed")
         self.assertTrue(is_pid_alive(live_pid), "abandon must NOT kill the underlying process")
 
@@ -394,162 +278,13 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         terminate_process_group(live_pid, live_pid, grace_sec=1.0)
         st_ab_dead = self.wm.refresh_worker(wrk["worker_id"])
         self.assertEqual(st_ab_dead["liveness"], "exited")
-        self.assertEqual(st_ab_dead["next_action"], ["mao", "worker", "release", wrk["worker_id"]])
-
-        # Remote abandoned worker reports unverifiable liveness
-        t2_dir, t2_brief = self._brief("remote-ab")
-        t2 = self.store.create_task(self.run["run_id"], "remote-ab", str(t2_brief), task_dir=str(t2_dir))
-        d2 = self.store.create_dispatch(t2["task_id"])
-        w2 = self.store.register_worker(
-            d2["dispatch_id"],
-            adapter="generic",
-            host="gpu-box",
-            workdir="/remote",
-            command=["ssh", "gpu-box", "true"],
-            log_file=str(t2_dir / "w2.log"),
-            pid=os.getpid(),
-            pgid=os.getpgrp(),
-            status="running",
-        )
-        self.wm.abandon_worker(w2["worker_id"], reason="SSH unreachable")
-        st_remote = self.wm.refresh_worker(w2["worker_id"])
-        self.assertEqual(st_remote["liveness"], "unverifiable")
-        self.assertIsNone(st_remote["next_action"])
-
-    def test_remote_ssh_liveness_unverifiable_local_only_stop_and_release_force_guard(self) -> None:
-        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        dead_proc.wait(timeout=5)
-        dead_pid = dead_proc.pid
-
-        def _make_remote_worker(slug: str, *, pid: int | None = None, status: str = "running") -> tuple[dict, dict, dict]:
-            t_dir, brief = self._brief(slug)
-            t = self.store.create_task(self.run["run_id"], slug, str(brief), task_dir=str(t_dir))
-            d = self.store.create_dispatch(t["task_id"])
-            w = self.store.register_worker(
-                d["dispatch_id"],
-                adapter="generic",
-                host="macbook",
-                workdir="/remote/work",
-                command=["ssh", "macbook", "true"],
-                log_file=str(t_dir / f"{slug}.log"),
-                pid=pid,
-                pgid=pid,
-                status=status,
-            )
-            return t, d, w
-
-        # 1. Remote stopped worker: local-only warning, unverifiable liveness, no release next_action,
-        #    plain release refused, --force release succeeds and stays idempotent.
-        _, d_stop, w_stop = _make_remote_worker("rem-stop", pid=dead_pid, status="running")
-        stopped = self.wm.stop_worker(w_stop["worker_id"], reason="Operator stop")
-        self.assertEqual(stopped["status"], "stopped")
-        self.assertTrue(stopped.get("local_only"))
-        self.assertIn("local SSH", stopped.get("warning", ""))
-        stop_infos = [
-            m
-            for m in self.store.list_messages(run_id=self.run["run_id"], kinds=["info"])
-            if m["dispatch_id"] == d_stop["dispatch_id"]
-        ]
-        self.assertEqual(len(stop_infos), 1)
-        self.assertTrue(stop_infos[0]["payload"].get("local_only"))
-        self.assertIn("unverifiable", stop_infos[0]["body"].lower())
-
-        st_stop = self.wm.refresh_worker(w_stop["worker_id"])
-        self.assertEqual(st_stop["liveness"], "unverifiable")
-        self.assertIsNone(st_stop["next_action"])
-        with self.assertRaises(ConflictError):
-            self.wm.release_worker(w_stop["worker_id"])
-        rel_stop = self.wm.release_worker(w_stop["worker_id"], force=True)
-        self.assertEqual(rel_stop["status"], "released")
-        # Already-released worker stays idempotent even without force=True
-        rel_stop2 = self.wm.release_worker(w_stop["worker_id"])
-        self.assertEqual(rel_stop2["released_at"], rel_stop["released_at"])
-
-        # 2. Remote timed_out worker: unverifiable liveness, next_action=None, release needs force=True
-        _, d_to, w_to = _make_remote_worker("rem-to", pid=dead_pid, status="running")
-        self.store.settle_worker_and_dispatch(
-            w_to["worker_id"],
-            "timed_out",
-            dispatch_status="failed",
-            termination_reason="timeout",
-            last_failure="Timed out",
-            increment_failure=True,
-        )
-        st_to = self.wm.refresh_worker(w_to["worker_id"])
-        self.assertEqual(st_to["liveness"], "unverifiable")
-        self.assertIsNone(st_to["next_action"])
-        with self.assertRaises(ConflictError):
-            self.wm.release_worker(w_to["worker_id"])
-        self.assertEqual(self.wm.release_worker(w_to["worker_id"], force=True)["status"], "released")
-
-        # 3. Remote process_lost worker (local SSH died without supervisor): unverifiable, next_action=None
-        _, _, w_lost = _make_remote_worker("rem-lost", pid=dead_pid, status="running")
-        st_lost = self.wm.refresh_worker(w_lost["worker_id"])
-        self.assertEqual(st_lost["worker"]["status"], "exited")
-        self.assertEqual(st_lost["worker"]["termination_reason"], "process_lost")
-        self.assertEqual(st_lost["liveness"], "unverifiable")
-        self.assertIsNone(st_lost["next_action"])
-        with self.assertRaises(ConflictError):
-            self.wm.release_worker(w_lost["worker_id"])
-
-        # 4. Remote normal_exit with SSH transport error (255), remote timeout (124), or signal exit (-15 / 137) -> unverifiable
-        for idx, rc_val in enumerate((255, 124, -15, 137)):
-            _, _, w_sig = _make_remote_worker(f"rem-sig-{idx}", pid=dead_pid, status="running")
-            self.store.settle_worker_and_dispatch(
-                w_sig["worker_id"],
-                "exited",
-                dispatch_status="unverified",
-                exit_code=rc_val,
-                termination_reason="normal_exit",
-                last_failure="SSH dropped",
-                increment_failure=True,
-            )
-            st_sig = self.wm.refresh_worker(w_sig["worker_id"])
-            self.assertEqual(st_sig["liveness"], "unverifiable", f"rc={rc_val} must be unverifiable")
-            self.assertIsNone(st_sig["next_action"])
-
-        # 5. Remote normal_exit with clean non-signal, non-timeout exit code (0, 1) -> exited + release allowed
-        for idx, rc_val in enumerate((0, 1)):
-            _, _, w_ok = _make_remote_worker(f"rem-ok-{idx}", pid=dead_pid, status="running")
-            self.store.settle_worker_and_dispatch(
-                w_ok["worker_id"],
-                "exited",
-                dispatch_status="unverified",
-                exit_code=rc_val,
-                termination_reason="normal_exit",
-                last_failure="No local receipt",
-                increment_failure=True,
-            )
-            st_ok = self.wm.refresh_worker(w_ok["worker_id"])
-            self.assertEqual(st_ok["liveness"], "exited", f"rc={rc_val} should be exited")
-            self.assertEqual(st_ok["next_action"], ["mao", "worker", "release", w_ok["worker_id"]])
-            rel_ok = self.wm.release_worker(w_ok["worker_id"])
-            self.assertEqual(rel_ok["status"], "released")
-
-        # 6. Remote spawn_failed (SSH never launched) -> exited + release allowed without force
-        _, _, w_sf = _make_remote_worker("rem-sf", pid=None, status="starting")
-        self.store.settle_worker_and_dispatch(
-            w_sf["worker_id"],
-            "exited",
-            dispatch_status="failed",
-            allowed_from=("starting",),
-            exit_code=127,
-            termination_reason="spawn_failed",
-            last_failure="ssh not found",
-            increment_failure=True,
-        )
-        st_sf = self.wm.refresh_worker(w_sf["worker_id"])
-        self.assertEqual(st_sf["liveness"], "exited")
-        self.assertEqual(st_sf["next_action"], ["mao", "worker", "release", w_sf["worker_id"]])
-        self.assertEqual(self.wm.release_worker(w_sf["worker_id"])["status"], "released")
-
-    # ------------------------------------------------------------------
-    # 3. Passive progress notes
-    # ------------------------------------------------------------------
+        self._reject_and_release(disp)
+        self.assertEqual(self.store.get_worker(wrk["worker_id"])["status"], "released")
 
     def test_passive_progress_note_refreshes_stall_and_clears_on_settlement(self) -> None:
         task_dir, brief = self._brief("prog")
         task = self.store.create_task(self.run["run_id"], "prog", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         wrk = self.store.register_worker(
             disp["dispatch_id"],
@@ -576,7 +311,9 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         self.assertEqual(len(self.store.list_messages(run_id=self.run["run_id"])), msg_count_before)
 
         # Settlement clears progress note and forbids further notes
-        self.store.record_receipt(disp["dispatch_id"], "succeeded", "All sections done")
+        claim_receipt(self.store, disp["dispatch_id"], "succeeded", "All sections done")
+        self.assertEqual(self.store.get_dispatch(disp["dispatch_id"])["progress_note"], "Finished section 2/4")
+        self.store.settle_worker_and_dispatch(wrk["worker_id"], "exited", exit_code=0, termination_reason="normal_exit")
         settled_disp = self.store.get_dispatch(disp["dispatch_id"])
         self.assertIsNone(settled_disp["progress_note"])
         self.assertIsNone(settled_disp["progress_updated_at"])
@@ -590,6 +327,7 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
     def test_question_reply_threading_idempotency_conflict_and_auto_close(self) -> None:
         task_dir, brief = self._brief("qa")
         task = self.store.create_task(self.run["run_id"], "qa", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
 
         asked = self.store.ask_question(
@@ -626,14 +364,16 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         with self.assertRaises(ConflictError):
             self.store.answer_question(q["question_id"], "Actually Postgres", answered_by="human")
 
-        # Second pending question auto-closes when dispatch settles via receipt
+        # A pending question closes on settlement.
         q2 = self.store.ask_question(
             self.run["run_id"],
             "Should I add docs?",
             asker=disp["dispatch_id"],
             dispatch_id=disp["dispatch_id"],
         )["question"]
-        self.store.record_receipt(disp["dispatch_id"], "succeeded", "Done")
+        claim_receipt(self.store, disp["dispatch_id"])
+        self.assertEqual(self.store.get_question(q2["question_id"])["status"], "pending")
+        self._reject_and_release(disp)
         q2_after = self.store.get_question(q2["question_id"])
         self.assertEqual(q2_after["status"], "closed")
         self.assertIsNotNone(q2_after["closed_at"])
@@ -647,6 +387,7 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
     def test_cursor_based_worker_read_pagination(self) -> None:
         task_dir, brief = self._brief("logs")
         task = self.store.create_task(self.run["run_id"], "logs", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         log_file = task_dir / "worker.log"
         log_text = "line-1\nline-2\nline-3\nline-4\nline-5\n"
@@ -684,6 +425,7 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
     def test_cursor_based_worker_read_utf8_multibyte_lossless_pagination(self) -> None:
         task_dir, brief = self._brief("utf8-logs")
         task = self.store.create_task(self.run["run_id"], "utf8-logs", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         log_file = task_dir / "utf8.log"
         log_text = "Alpha — 中文测试 🚀🔥 Beta — 结束\n"
@@ -721,6 +463,7 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         bin_log.write_bytes(b"\xff\xfe\x80\x80ok")
         t2_dir, b2 = self._brief("bin-logs")
         t2 = self.store.create_task(self.run["run_id"], "bin-logs", str(b2), task_dir=str(t2_dir))
+        freeze_report(self.store, t2["task_id"], read=True)
         d2 = self.store.create_dispatch(t2["task_id"])
         w2 = self.store.register_worker(
             d2["dispatch_id"],
@@ -741,36 +484,16 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
                 break
         self.assertTrue(out_str.endswith("ok"))
 
-    def test_question_auto_closed_on_retired_created_dispatch_and_rejected_on_settled_dispatch(
-        self,
-    ) -> None:
-        task_dir, brief = self._brief("q-retire")
-        task = self.store.create_task(self.run["run_id"], "q-retire", str(brief), task_dir=str(task_dir))
-
-        # 1. Reopening a task retires its 'created' dispatch AND closes pending questions on it
-        d1 = self.store.create_dispatch(task["task_id"])
-        q1 = self.store.ask_question(
-            self.run["run_id"], "Question before reopen?", dispatch_id=d1["dispatch_id"]
-        )["question"]
-        self.store.reopen_task(task["task_id"], notes="Retire created dispatch")
-        self.assertEqual(self.store.get_dispatch(d1["dispatch_id"])["status"], "stopped")
-        self.assertEqual(self.store.get_question(q1["question_id"])["status"], "closed")
-
-        # 2. Superseding a 'created' dispatch with a newer dispatch also closes pending questions
-        d2 = self.store.create_dispatch(task["task_id"])
-        q2 = self.store.ask_question(
-            self.run["run_id"], "Question before supersede?", dispatch_id=d2["dispatch_id"]
-        )["question"]
-        d3 = self.store.create_dispatch(task["task_id"], retry_of=d2["dispatch_id"])
-        self.assertEqual(self.store.get_dispatch(d2["dispatch_id"])["status"], "stopped")
-        self.assertEqual(self.store.get_question(q2["question_id"])["status"], "closed")
-
-        # 3. Settling d3 then attempting to ask a question on settled dispatch raises ConflictError
-        self.store.record_receipt(d3["dispatch_id"], "succeeded", "Done")
+    def test_question_rejected_after_attempt_is_closed(self):
+        _, brief = self._brief("late-question")
+        task = self.store.create_task(self.run["run_id"], "late-question", str(brief))
+        dispatch = new_dispatch(self.store, task["task_id"])
+        key = dispatch["dispatch_id"]
+        pending = self.store.ask_question(self.run["run_id"], "Pending question", dispatch_id=key)["question"]
+        self._reject_and_release(dispatch)
+        self.assertEqual(self.store.get_question(pending["question_id"])["status"], "closed")
         with self.assertRaises(ConflictError):
-            self.store.ask_question(
-                self.run["run_id"], "Late question?", dispatch_id=d3["dispatch_id"]
-            )
+            self.store.ask_question(self.run["run_id"], "Late question", dispatch_id=key)
 
     def test_dead_pending_mutation_receipt_reclaim_and_worker_checkpoint_recovery(self) -> None:
         dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -799,6 +522,7 @@ class TestOrcaSemanticsUnit(unittest.TestCase):
         # 2. Dead owner AFTER worker checkpoint -> recovers existing worker without spawning duplicate
         task_dir, brief = self._brief("rec-wrk")
         task = self.store.create_task(self.run["run_id"], "rec-wrk", str(brief), task_dir=str(task_dir))
+        freeze_report(self.store, task["task_id"], read=True)
         disp = self.store.create_dispatch(task["task_id"])
         wrk = self.store.register_worker(
             disp["dispatch_id"],
@@ -932,6 +656,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
             "task", "create", "--run", run_id, "--slug", "erg", "--brief", str(brief)
         )
         assert task is not None
+        freeze_report(MaoStore(self.state_dir), task["task_id"], read=True)
         _, disp, _, _ = self._run_mao("dispatch", "create", "--task", task["task_id"])
         assert disp is not None
         disp_id = disp["dispatch_id"]
@@ -940,6 +665,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
             "MAO_RUN_ID": run_id,
             "MAO_TASK_ID": task["task_id"],
             "MAO_DISPATCH_ID": disp_id,
+            "MAO_LAUNCH_TOKEN": disp["launch_token"],
         }
 
         # Worker calls `dispatch note` and `msg ask` using ONLY MAO_* env fallbacks + file inputs
@@ -1014,106 +740,25 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         self.assertEqual(rcpt_res["receipt"]["dispatch_id"], disp_id)
         self.assertEqual(rcpt_res["receipt"]["summary"], "Finished all work cleanly.")
 
-        # Complete run cleanly via CLI
-        _, comp_run, _, _ = self._run_mao("run", "complete", run_id)
-        assert comp_run is not None
-        self.assertEqual(comp_run["status"], "completed")
+        code, _, _, _ = self._run_mao("run", "complete", run_id, expect_ok=False)
+        self.assertEqual(code, 5)
 
-    def test_e2e_circuit_breaker_reopen_and_worker_start_idempotency_and_cursor_read(self) -> None:
-        _, run, _, _ = self._run_mao("run", "create", "--name", "E2E Breaker")
-        assert run is not None
-        run_id = run["run_id"]
-        task_dir = self.tasks_dir / "cb"
-        task_dir.mkdir(parents=True, exist_ok=True)
-        brief = task_dir / "TASK.md"
-        brief.write_text("# Breaker task\n", encoding="utf-8")
-        _, task, _, _ = self._run_mao(
-            "task", "create", "--run", run_id, "--slug", "cb", "--brief", str(brief),
-            "--task-dir", str(task_dir),
-        )
-        assert task is not None
-        task_id = task["task_id"]
-
-        bad_script = self.tmp_dir / "no_rcpt.sh"
-        bad_script.write_text("#!/bin/sh\necho 'attempt-line-1'\necho 'attempt-line-2'\nexit 0\n", encoding="utf-8")
-        bad_script.chmod(bad_script.stat().st_mode | stat.S_IXUSR)
-
-        # 3 consecutive unverified exits along a retry chain -> 3rd trips circuit_broken
-        last_disp_id = None
-        for attempt_idx in range(3):
-            extra = ["--retry-of", last_disp_id] if last_disp_id else []
-            _, st, _, _ = self._run_mao(
-                "worker", "start", "--task", task_id, "--agent", "generic",
-                "--timeout", "10", "--wait", *extra, "--", "/bin/sh", str(bad_script),
-            )
-            assert st is not None
-            last_disp_id = st["dispatch"]["dispatch_id"]
-            expected_status = "circuit_broken" if attempt_idx == 2 else "unverified"
-            self.assertEqual(st["dispatch"]["status"], expected_status)
-            self.assertEqual(st["dispatch"]["failure_count"], attempt_idx + 1)
-
-        # 4th worker start is blocked by circuit breaker (exit code 6 = blocked)
-        rc_blk, err_blk, _, _ = self._run_mao(
-            "worker", "start", "--task", task_id, "--agent", "generic",
-            "--", "/bin/sh", str(bad_script), expect_ok=False,
-        )
-        self.assertEqual(rc_blk, 6)
-        assert err_blk is not None
-        self.assertEqual(err_blk["error"]["code"], "blocked")
-
-        # Reopen task explicitly -> fresh start succeeds and --request-id replays idempotently
-        _, reopened, _, _ = self._run_mao("task", "reopen", task_id, "--notes", "Fixed script")
-        assert reopened is not None
-        self.assertEqual(reopened["status"], "ready")
-
-        ok_script = self.tmp_dir / "ok.sh"
-        ok_script.write_text(
-            "#!/bin/sh\n"
-            "echo 'hello-cursor-1'\n"
-            "echo 'hello-cursor-2'\n"
-            "printf '{\"dispatch_id\":\"%s\",\"outcome\":\"succeeded\",\"summary\":\"Recovered\",\"files_changed\":[],\"remaining_work\":\"\"}\\n' \"$MAO_DISPATCH_ID\" > \"$MAO_RECEIPT_FILE\"\n",
-            encoding="utf-8",
-        )
-        ok_script.chmod(ok_script.stat().st_mode | stat.S_IXUSR)
-
-        _, w_first, _, _ = self._run_mao(
-            "worker", "start", "--task", task_id, "--agent", "generic",
-            "--timeout", "10", "--wait", "--request-id", "req-wrk-ok",
-            "--", "/bin/sh", str(ok_script),
-        )
-        assert w_first is not None
-        self.assertEqual(w_first["dispatch"]["status"], "completed")
-        self.assertEqual(w_first["dispatch"]["failure_count"], 0)
-        wid = w_first["worker"]["worker_id"]
-
-        # Replay identical worker start with same --request-id -> no duplicate worker launched!
-        _, w_replay, _, _ = self._run_mao(
-            "worker", "start", "--task", task_id, "--agent", "generic",
-            "--timeout", "10", "--wait", "--request-id", "req-wrk-ok",
-            "--", "/bin/sh", str(ok_script),
-        )
-        assert w_replay is not None
-        self.assertTrue(w_replay.get("replayed"))
-        self.assertEqual(w_replay["worker"]["worker_id"], wid)
-
-        # CLI worker list includes liveness & next_action
-        _, w_list, _, _ = self._run_mao("worker", "list", "--run", run_id)
-        assert w_list is not None
-        self.assertEqual(len(w_list["workers"]), 4)
-        for item in w_list["workers"]:
-            self.assertEqual(item["liveness"], "exited")
-            self.assertEqual(item["next_action"], ["mao", "worker", "release", item["worker_id"]])
-
-        # CLI cursor-based worker read
-        _, r_p1, _, _ = self._run_mao("worker", "read", wid, "--cursor", "0", "--max-bytes", "10")
-        assert r_p1 is not None
-        self.assertTrue(r_p1["truncated"])
-        self.assertEqual(r_p1["next_cursor"], 10)
-        _, r_p2, _, _ = self._run_mao("worker", "read", wid, "--cursor", "10", "--max-bytes", "1024")
-        assert r_p2 is not None
-        self.assertFalse(r_p2["truncated"])
-        self.assertIn("hello-cursor-1", r_p1["log_tail"] + r_p2["log_tail"])
-        self.assertIn("hello-cursor-2", r_p1["log_tail"] + r_p2["log_tail"])
+    def test_worker_replay_keeps_one_log_stream(self):
+        store = MaoStore(self.state_dir)
+        run = store.create_run("Replay")
+        brief = self.tasks_dir / "TASK.md"
+        brief.write_text("Fixture brief", encoding="utf-8")
+        task = store.create_task(run["run_id"], "replay", str(brief))
+        freeze_report(store, task["task_id"], read=True)
+        args = ("worker", "start", "--task", task["task_id"], "--agent", "generic",
+                "--wait", "--request-id", "worker-replay", "--", "/bin/echo", "fixture process")
+        _, started, _, _ = self._run_mao(*args)
+        _, replayed, _, _ = self._run_mao(*args)
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(started["worker"]["worker_id"], replayed["worker"]["worker_id"])
+        self.assertEqual(len(store.list_workers(run_id=run["run_id"])), 1)
+        _, read, _, _ = self._run_mao("worker", "read", started["worker"]["worker_id"], "--cursor", "0")
+        self.assertIn("fixture process", read["log_tail"])
 
     def test_e2e_worker_abandon_cli_survives_supervisor_timeout_and_blocks_release_until_exit(self) -> None:
         _, run, _, _ = self._run_mao("run", "create", "--name", "E2E Abandon")
@@ -1127,6 +772,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
             "--brief", str(brief), "--task-dir", str(task_dir),
         )
         assert task is not None
+        freeze_report(MaoStore(self.state_dir), task["task_id"], read=True)
 
         # Start a detached sleeper with a short 2s hard timeout
         _, started, _, _ = self._run_mao(
@@ -1174,7 +820,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         _, st_dead, _, _ = self._run_mao("worker", "status", wid)
         assert st_dead is not None
         self.assertEqual(st_dead["liveness"], "exited")
-        self.assertEqual(st_dead["next_action"], ["mao", "worker", "release", wid])
+        self._run_mao("dispatch", "reject", started["dispatch"]["dispatch_id"], "--reason", "Abandoned")
         _, rel_ok, _, _ = self._run_mao("worker", "release", wid)
         assert rel_ok is not None
         self.assertEqual(rel_ok["status"], "released")
@@ -1192,14 +838,10 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
             "--brief", str(brief), "--task-dir", str(task_dir),
         )
         assert task is not None
+        freeze_report(MaoStore(self.state_dir), task["task_id"], read=True)
 
         slow_ok = self.tmp_dir / "slow_ok.sh"
-        slow_ok.write_text(
-            "#!/bin/sh\n"
-            "sleep 2.0\n"
-            "printf '{\"dispatch_id\":\"%s\",\"outcome\":\"succeeded\",\"summary\":\"Finished after SIGINT\",\"files_changed\":[],\"remaining_work\":\"\"}\\n' \"$MAO_DISPATCH_ID\" > \"$MAO_RECEIPT_FILE\"\n",
-            encoding="utf-8",
-        )
+        slow_ok.write_text("#!/bin/sh\nsleep 3\n", encoding="utf-8")
         slow_ok.chmod(slow_ok.stat().st_mode | stat.S_IXUSR)
 
         env = os.environ.copy()
@@ -1260,7 +902,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         assert replayed is not None
         self.assertTrue(replayed.get("replayed"))
         self.assertEqual(replayed["worker"]["worker_id"], launched_wid)
-        self.assertEqual(replayed["dispatch"]["status"], "completed")
+        self.assertEqual(replayed["dispatch"]["status"], "unverified")
         self.assertEqual(len(MaoStore(self.state_dir).list_workers(run_id=run_id)), 1)
 
     def test_cli_env_isolation_strict_receipt_ingest_wait_validation_and_human_outputs(self) -> None:
@@ -1276,6 +918,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
             "--brief", str(brief), "--task-dir", str(task_dir),
         )
         assert task is not None
+        freeze_report(MaoStore(self.state_dir), task["task_id"], read=True)
         _, disp, _, _ = self._run_mao("dispatch", "create", "--task", task["task_id"])
         assert disp is not None
 
@@ -1367,6 +1010,10 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         self.assertIn("liveness=", _run_human("worker", "status", wrk["worker_id"]))
         self.assertIn("LIVENESS", _run_human("worker", "list", "--run", run_id))
         self.assertIn("cursor=0..", _run_human("worker", "read", wrk["worker_id"], "--cursor", "0", "--max-bytes", "64"))
+        store.confirm_worker_exit(wrk["worker_id"])
+        _run_human("dispatch", "reject", disp["dispatch_id"], "--reason", "Abandoned")
+        _run_human("workspace", "release", disp["workspace_id"], "--dispatch", disp["dispatch_id"],
+                   "--generation", str(disp["generation"]))
         self.assertIn("Reopened task", _run_human("task", "reopen", task["task_id"], "--notes", "again"))
         self.assertIn("Created run", _run_human("run", "create", "--name", "Req Human", "--request-id", "req-hum-1"))
         self.assertIn("Replayed run", _run_human("run", "create", "--name", "Req Human", "--request-id", "req-hum-1"))
@@ -1396,9 +1043,12 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         )
         assert t_up is not None and t_down is not None
 
+        store = MaoStore(self.state_dir)
+        freeze_report(store, "CLI-UP")
+        freeze_report(store, "CLI-DOWN")
         _, d_up, _, _ = self._run_mao("dispatch", "create", "--task", "CLI-UP")
         assert d_up is not None
-        self._run_mao("receipt", "record", "--dispatch", d_up["dispatch_id"], "--outcome", "succeeded", "--summary", "Up ok")
+        finish_report(store, d_up)
 
         _, d_down, _, _ = self._run_mao("dispatch", "create", "--task", "CLI-DOWN")
         assert d_down is not None
@@ -1409,7 +1059,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         self.assertEqual(err_act["error"]["code"], "conflict")
 
         # Complete downstream -> plain reopen rejected (exit 5), --cascade succeeds and resets downstream
-        self._run_mao("receipt", "record", "--dispatch", d_down["dispatch_id"], "--outcome", "succeeded", "--summary", "Down ok")
+        finish_report(store, d_down)
         rc_comp, err_comp, _, _ = self._run_mao("task", "reopen", "CLI-UP", expect_ok=False)
         self.assertEqual(rc_comp, 5)
         assert err_comp is not None
@@ -1422,175 +1072,6 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         assert down_after is not None
         self.assertEqual(down_after["status"], "pending")
         self.assertIsNone(down_after["current_dispatch_id"])
-
-    def test_cli_remote_worker_stop_warning_and_release_force(self) -> None:
-        _, run, _, _ = self._run_mao("run", "create", "--name", "Remote Release CLI")
-        assert run is not None
-        run_id = run["run_id"]
-        tdir = self.tasks_dir / "rem-cli"
-        tdir.mkdir(parents=True, exist_ok=True)
-        brief = tdir / "TASK.md"
-        brief.write_text("# Remote CLI\n", encoding="utf-8")
-        _, task, _, _ = self._run_mao(
-            "task", "create", "--run", run_id, "--slug", "rem-cli",
-            "--brief", str(brief), "--task-dir", str(tdir),
-        )
-        assert task is not None
-
-        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        dead_proc.wait(timeout=5)
-        store = MaoStore(self.state_dir)
-        disp = store.create_dispatch(task["task_id"])
-        wrk = store.register_worker(
-            disp["dispatch_id"],
-            adapter="generic",
-            host="macbook",
-            workdir="/remote/work",
-            command=["ssh", "macbook", "true"],
-            log_file=str(tdir / "rem.log"),
-            pid=dead_proc.pid,
-            pgid=dead_proc.pid,
-            status="running",
-        )
-
-        # CLI worker stop warns about local-only SSH stop
-        _, stopped, _, _ = self._run_mao("worker", "stop", wrk["worker_id"], "--reason", "Stop remote")
-        assert stopped is not None
-        self.assertEqual(stopped["status"], "stopped")
-        self.assertTrue(stopped.get("local_only"))
-        self.assertIn("local SSH", stopped.get("warning", ""))
-
-        # CLI worker status shows unverifiable liveness and no release recommendation
-        _, st, _, _ = self._run_mao("worker", "status", wrk["worker_id"])
-        assert st is not None
-        self.assertEqual(st["liveness"], "unverifiable")
-        self.assertIsNone(st["next_action"])
-
-        # CLI worker release without --force fails with exit 5 (conflict)
-        rc_no_force, err_no_force, _, _ = self._run_mao(
-            "worker", "release", wrk["worker_id"], expect_ok=False
-        )
-        self.assertEqual(rc_no_force, 5)
-        assert err_no_force is not None
-        self.assertEqual(err_no_force["error"]["code"], "conflict")
-
-        # CLI worker release --force succeeds
-        _, forced, _, _ = self._run_mao("worker", "release", wrk["worker_id"], "--force")
-        assert forced is not None
-        self.assertEqual(forced["status"], "released")
-
-        # --force MUST still refuse releasing a live/active local worker
-        t2dir = self.tasks_dir / "live-local"
-        t2dir.mkdir(parents=True, exist_ok=True)
-        b2 = t2dir / "TASK.md"
-        b2.write_text("# Live local\n", encoding="utf-8")
-        _, t2, _, _ = self._run_mao(
-            "task", "create", "--run", run_id, "--slug", "live-local",
-            "--brief", str(b2), "--task-dir", str(t2dir),
-        )
-        assert t2 is not None
-        d2 = store.create_dispatch(t2["task_id"])
-        w2 = store.register_worker(
-            d2["dispatch_id"],
-            adapter="generic",
-            host="local",
-            workdir=str(t2dir),
-            command=["/bin/true"],
-            log_file=str(t2dir / "live.log"),
-            pid=os.getpid(),
-            pgid=os.getpgrp(),
-            status="running",
-        )
-        rc_live, err_live, _, _ = self._run_mao(
-            "worker", "release", w2["worker_id"], "--force", expect_ok=False
-        )
-        self.assertEqual(rc_live, 5)
-        assert err_live is not None
-        self.assertEqual(err_live["error"]["code"], "conflict")
-
-    def test_cli_remote_third_attempt_receipt_ingest_succeeded_and_failed(self) -> None:
-        _, run, _, _ = self._run_mao("run", "create", "--name", "Remote Ingest CLI")
-        assert run is not None
-        run_id = run["run_id"]
-        store = MaoStore(self.state_dir)
-
-        for slug, outcome, expected_status, expected_fc in (
-            ("rem-ing-ok", "succeeded", "completed", 0),
-            ("rem-ing-fail", "failed", "failed", 2),
-        ):
-            with self.subTest(slug=slug, outcome=outcome):
-                tdir = self.tasks_dir / slug
-                tdir.mkdir(parents=True, exist_ok=True)
-                brief = tdir / "TASK.md"
-                brief.write_text(f"# {slug}\n", encoding="utf-8")
-                _, task, _, _ = self._run_mao(
-                    "task", "create", "--run", run_id, "--slug", slug,
-                    "--brief", str(brief), "--task-dir", str(tdir),
-                )
-                assert task is not None
-                prev = None
-                for idx in range(1, 4):
-                    d = store.create_dispatch(task["task_id"], retry_of=prev)
-                    w = store.register_worker(
-                        d["dispatch_id"],
-                        adapter="generic",
-                        host="macbook",
-                        workdir="/remote/work",
-                        command=["ssh", "macbook", "true"],
-                        log_file=str(tdir / f"{idx}.log"),
-                        status="running",
-                    )
-                    settle_exited_worker(
-                        store,
-                        worker_id=w["worker_id"],
-                        exit_code=0,
-                        termination_reason="normal_exit",
-                        receipt_file=None,
-                    )
-                    prev = d["dispatch_id"]
-                assert prev is not None
-
-                # Retry via CLI is blocked (exit 6) while unverified at 3 failures
-                rc_blk, err_blk, _, _ = self._run_mao(
-                    "dispatch", "create", "--task", task["task_id"], expect_ok=False
-                )
-                self.assertEqual(rc_blk, 6)
-                assert err_blk is not None
-                self.assertEqual(err_blk["error"]["code"], "blocked")
-
-                # Manual CLI `mao receipt ingest` succeeds!
-                rcpt_file = tdir / f"{prev}.receipt.json"
-                summary_text = f"Remote {outcome} summary for {slug}"
-                rcpt_file.write_text(
-                    json.dumps(
-                        {
-                            "dispatch_id": prev,
-                            "outcome": outcome,
-                            "summary": summary_text,
-                            "files_changed": [],
-                            "remaining_work": "",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                _, ingested, _, _ = self._run_mao(
-                    "receipt", "ingest", "--dispatch", prev, "--file", str(rcpt_file)
-                )
-                assert ingested is not None
-                self.assertEqual(ingested["receipt"]["outcome"], outcome)
-
-                _, disp_after, _, _ = self._run_mao("dispatch", "show", prev)
-                assert disp_after is not None
-                self.assertEqual(disp_after["status"], expected_status)
-                self.assertEqual(disp_after["failure_count"], expected_fc)
-                if outcome == "failed":
-                    self.assertEqual(disp_after["last_failure"], summary_text)
-                    # Retry via CLI now succeeds because explicit failed receipt did not trip breaker
-                    _, d4, _, _ = self._run_mao("dispatch", "create", "--task", task["task_id"])
-                    assert d4 is not None
-                    self.assertEqual(d4["failure_count"], 2)
-                else:
-                    self.assertIsNone(disp_after["last_failure"])
 
     def test_f12_json_error_envelopes_for_argparse_io_and_sqlite_errors(self) -> None:
         env = os.environ.copy()
@@ -1680,6 +1161,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
             str(t_dir),
         )
         assert task is not None
+        freeze_report(MaoStore(self.state_dir), task["task_id"], read=True)
         specs_blocker = self.state_dir / "specs"
         if specs_blocker.is_dir():
             import shutil
@@ -1703,6 +1185,11 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         assert err_io is not None, f"Expected JSON io_error on stderr, got: {raw_io_err!r}"
         self.assertEqual(err_io["error"]["code"], "io_error")
         self.assertEqual(err_io["error"]["details"]["exception"], "FileExistsError")
+
+        store = MaoStore(self.state_dir)
+        failed, = store.list_dispatches(task_id=task["task_id"])
+        store.reject_dispatch(failed["dispatch_id"], reason="Retry for debug output")
+        store.release_workspace(failed["workspace_id"], failed["dispatch_id"], failed["generation"])
 
         # Passing --debug re-raises with traceback for troubleshooting
         debug_proc = subprocess.run(

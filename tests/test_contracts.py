@@ -20,6 +20,7 @@ from mao.contracts import _in_window
 from mao.db import MaoStore, _SCHEMA_STATEMENTS
 from mao.errors import MaoError
 from mao.models import SCHEMA_VERSION
+from tests.dispatch_fixtures import archived_dispatch, archived_receipt, new_dispatch
 from tests.test_general_routing import RoutingTest
 
 
@@ -46,6 +47,7 @@ class ContractTest(RoutingTest):
         self.done = self.work / "done"
         self.store = MaoStore(self.state)
         self.store.create_run("test", run_id="run")
+        (self.root / "TASK.md").write_text("Fixture brief")
         self.task = self.store.create_task("run", "task", str(self.root / "TASK.md"))["task_id"]
 
     def create(self, *args, name="first", code=0, **options):
@@ -130,7 +132,7 @@ class ContractTest(RoutingTest):
     def test_pre_dispatch_edit_in_same_second_is_not_attributable(self):
         self.create()
         self.protected.write_text("before launch")
-        created = self.store.create_dispatch(self.task, dispatch_id="author")
+        created = new_dispatch(self.store, self.task, dispatch_id="author")
         running = self.store.update_dispatch_status("author", "running")
         for stamp in (created["created_at"], running["started_at"]):
             self.assertRegex(stamp, r"\.\d{6}Z$")
@@ -171,7 +173,7 @@ class ContractTest(RoutingTest):
         nested.mkdir(parents=True)
         (nested / "accept").touch()
         self.create(protected_paths=["tests/unit/accept"])
-        self.store.create_dispatch(self.task, dispatch_id="author")
+        archived_dispatch(self.store, self.task, dispatch_id="author")
         time.sleep(0.02)
         shutil.rmtree(nested.parent)
         for expected in ("missing", "not_directory"):
@@ -211,11 +213,11 @@ class ContractTest(RoutingTest):
         time.sleep(.6)
         self.assertFalse((self.work / "escaped").exists())
 
-    def test_protected_tamper_between_dispatch_and_receipt_is_a_violation(self):
+    def test_protected_tamper_during_archived_dispatch_is_a_violation(self):
         self.create()
-        self.store.create_dispatch(self.task, dispatch_id="author")
+        archived_dispatch(self.store, self.task, dispatch_id="author")
         self.protected.write_text("changed")
-        self.store.record_receipt("author", "succeeded", "work")
+        archived_receipt(self.store, "author", "succeeded", "work")
         evidence = self.verify("--dispatch", "author")
         self.assertEqual(evidence["verdict"], "refuted")
         self.assertTrue(evidence["protected_paths"][0]["attributable"])
@@ -225,7 +227,7 @@ class ContractTest(RoutingTest):
         self.assertIn(evidence["evidence_hash"], ledger[0]["reason"])
 
     def test_protected_deletion_in_open_window(self):
-        self.store.create_dispatch(self.task, dispatch_id="bound")
+        archived_dispatch(self.store, self.task, dispatch_id="bound")
         self.create("--dispatch", "bound")
         self.protected.unlink()
         result = self.verify()
@@ -234,10 +236,10 @@ class ContractTest(RoutingTest):
         self.assertEqual(self.store.list_failures()[0]["failure_class"], "CONTRACT_VIOLATION")
 
     def test_post_dispatch_change_is_not_a_violation(self):
-        self.store.create_dispatch(self.task, dispatch_id="bound")
+        archived_dispatch(self.store, self.task, dispatch_id="bound")
         self.create("--dispatch", "bound")
         self.verify("--dispatch", "other", code=2)
-        self.store.record_receipt("bound", "succeeded", "work")
+        archived_receipt(self.store, "bound", "succeeded", "work")
         time.sleep(0.02)
         self.protected.write_text("edited by reviewer")
         result = self.verify()
@@ -260,9 +262,9 @@ class ContractTest(RoutingTest):
     def test_non_vacuous_failure_and_ledger_are_atomic(self):
         self.create()
         other = self.store.create_task("run", "other", "TASK.md")["task_id"]
-        self.store.create_dispatch(other, dispatch_id="wrong")
+        archived_dispatch(self.store, other, dispatch_id="wrong")
         self.verify("--dispatch", "wrong", code=2)
-        self.store.create_dispatch(self.task, dispatch_id="bound")
+        archived_dispatch(self.store, self.task, dispatch_id="bound")
         with mock.patch.object(MaoStore, "_insert_failure_conn", side_effect=sqlite3.OperationalError):
             self.verify("--dispatch", "bound", code=1)
         self.assertIsNone(self.cli("contract", "show", "first")["evidence"])
@@ -403,7 +405,7 @@ class ContractTest(RoutingTest):
             "Path('done').exists() or sys.exit(1); Path('accept.py').write_text('check edit')"
         )
         self.create(checks=[edit, check()])
-        self.store.create_dispatch(self.task, dispatch_id="author")
+        archived_dispatch(self.store, self.task, dispatch_id="author")
         self.done.touch()
         result = self.verify("--dispatch", "author")
         self.assertEqual(result["verdict"], "unverified")
@@ -432,8 +434,8 @@ class ContractMigrationTest(RoutingTest):
         store = MaoStore(self.state)
         store.create_run("legacy", run_id="run")
         task = store.create_task("run", "task", "TASK.md")
-        store.create_dispatch(task["task_id"], dispatch_id="old")
-        store.record_receipt("old", "succeeded", "existing receipt")
+        archived_dispatch(store, task["task_id"], dispatch_id="old")
+        archived_receipt(store, "old", "succeeded", "existing receipt")
         store.record_failure("INFRA", "legacy", dispatch_id="old")
         store.create_pool("existing", 1)
         store.reserve_pool("existing", "reserved")

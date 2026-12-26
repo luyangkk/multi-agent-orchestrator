@@ -16,23 +16,21 @@ import sys
 import time
 from typing import Any
 
+from mao import outcome, outcome_git
 from mao.adapters import assert_distinct_launch_paths, launch_paths
 from mao.db import MaoStore
 from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
-    DEFAULT_CIRCUIT_BREAK_FAILURES,
     DEFAULT_COORDINATOR_RECIPIENT,
     MAX_RECEIPT_FILE_BYTES,
     RECEIPT_OUTCOMES,
     TERMINAL_DISPATCH_STATUSES,
     TERMINAL_WORKER_STATUSES,
-    _is_proc_stat_dead,
     canonicalize_local_path,
     ensure_private_dir,
     get_process_start_token,
     inspect_worker_process,
-    is_confirmed_remote_exit,
     is_pgid_alive,
     is_pid_alive,
     list_live_pgid_pids,
@@ -273,32 +271,10 @@ def terminate_process_group(
     return proc.returncode if proc is not None else None
 
 
-def mark_task_failed_if_current(
-    store: MaoStore,
-    *,
-    task_id: str,
-    dispatch_id: str,
-    only_if_statuses: tuple[str, ...] | None = None,
-    respect_open_gates: bool = True,
-) -> bool:
-    """Delegate atomic current-dispatch failure update to MaoStore."""
-    return store.mark_task_failed_if_current(
-        task_id,
-        dispatch_id,
-        only_if_statuses=only_if_statuses,
-        respect_open_gates=respect_open_gates,
-    )
-
-
 def local_worker_receipt_file(store: MaoStore, worker: dict[str, Any], dispatch: dict[str, Any]) -> str | None:
-    if worker["host"] != "local":
-        return None
-    if dispatch.get("protocol") == "outcome-v2":
-        launch = store.get_worker_launch_spec(worker["worker_id"])
-        if launch is not None:
-            return launch["receipt_file"]
-    task_dir = Path(canonicalize_local_path(dispatch["task_dir"], "task_dir"))
-    return str(task_dir / f"{dispatch['dispatch_id']}.receipt.json")
+    outcome.require_current_protocol(dispatch["protocol"])
+    launch = store.get_worker_launch_spec(worker["worker_id"])
+    return launch["receipt_file"] if launch is not None else None
 
 
 def ingest_receipt_file_if_present(
@@ -523,73 +499,6 @@ def _write_log_line(log_fh: Any, text: str) -> None:
         pass
 
 
-def _build_unverified_escalation_kwargs(
-    *,
-    worker_id: str,
-    dispatch_id: str,
-    task_id: str,
-    disp_after: dict[str, Any],
-    log_file: str,
-    exit_code: int | None = None,
-    receipt_file: str | None = None,
-    process_lost: bool = False,
-    host: str = "local",
-) -> dict[str, Any]:
-    awaiting_remote_receipt = host != "local" and disp_after["status"] == "unverified"
-    if disp_after["status"] == "circuit_broken":
-        cb_note = (
-            f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
-        )
-    elif awaiting_remote_receipt and int(disp_after["failure_count"]) >= DEFAULT_CIRCUIT_BREAK_FAILURES:
-        cb_note = (
-            " Remote receipt was not auto-ingested; run 'mao receipt ingest' to settle "
-            "(further retries are blocked at "
-            f"{disp_after['failure_count']} consecutive failures until receipt ingestion or 'mao task reopen')."
-        )
-    elif awaiting_remote_receipt:
-        cb_note = (
-            " Remote receipt was not auto-ingested; run 'mao receipt ingest' "
-            "if the worker wrote a receipt on the remote host."
-        )
-    else:
-        cb_note = ""
-    if process_lost and exit_code is None:
-        body = (
-            f"Worker {worker_id} (dispatch {dispatch_id}) is no longer alive "
-            f"and exited without recording a completion receipt. Dispatch marked "
-            f"{disp_after['status']} and task marked failed.{cb_note} Log: {log_file}"
-        )
-    else:
-        body = (
-            f"Worker {worker_id} (dispatch {dispatch_id}) exited with code {exit_code} "
-            f"without recording a completion receipt. Dispatch marked {disp_after['status']} "
-            f"and task marked failed.{cb_note} Log: {log_file}"
-        )
-    payload: dict[str, Any] = {
-        "worker_id": worker_id,
-        "dispatch_id": dispatch_id,
-        "log_file": log_file,
-        "failure_count": disp_after["failure_count"],
-        "circuit_broken": disp_after["status"] == "circuit_broken",
-    }
-    if awaiting_remote_receipt:
-        payload["awaiting_remote_receipt"] = True
-    if exit_code is not None:
-        payload["exit_code"] = exit_code
-    if receipt_file is not None:
-        payload["receipt_file"] = receipt_file
-    return {
-        "kind": "escalation",
-        "recipient": DEFAULT_COORDINATOR_RECIPIENT,
-        "sender": worker_id,
-        "task_id": task_id,
-        "dispatch_id": dispatch_id,
-        "subject": "Worker exited without completion receipt (unverified)",
-        "body": body,
-        "payload": payload,
-    }
-
-
 def settle_exited_worker(
     store: MaoStore,
     *,
@@ -651,36 +560,7 @@ def settle_exited_worker(
             )
         except Exception:
             has_rcpt = store.has_receipt(dispatch_id)
-        if store.get_dispatch(dispatch_id).get("protocol") == "outcome-v2":
-            store.mark_outcome_worker_ended(dispatch_id, now)
-        elif not has_rcpt:
-            process_lost = termination_reason == "process_lost"
-            last_fail = (
-                "Worker process exited without completion receipt"
-                if process_lost and exit_code is None
-                else f"Exited (code {exit_code}) without completion receipt"
-            )
-            claimed_disp, disp_after = store.claim_dispatch_terminal(
-                dispatch_id,
-                "unverified",
-                ended_at=now,
-                last_failure=last_fail,
-                increment_failure=True,
-            )
-            if claimed_disp:
-                mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
-                msg_kwargs = _build_unverified_escalation_kwargs(
-                    worker_id=worker_id,
-                    dispatch_id=dispatch_id,
-                    task_id=task_id,
-                    disp_after=disp_after,
-                    log_file=worker_after["log_file"],
-                    exit_code=exit_code,
-                    receipt_file=receipt_file,
-                    process_lost=process_lost,
-                    host=worker_after["host"],
-                )
-                store._send_message_conn(conn, run_id, **msg_kwargs)
+        store.mark_outcome_worker_ended(dispatch_id, now)
 
         return {
             "claimed_exit": True,
@@ -716,251 +596,23 @@ def reconcile_stranded_worker(
         ):
             return {"reconciled": False, "worker": worker, "dispatch": disp}
 
-        worker_id = worker["worker_id"]
-        task_id = worker["task_id"]
-        run_id = worker["run_id"]
-        now = worker.get("ended_at") or utc_now_iso()
-        status = worker["status"]
-        term_reason = worker.get("termination_reason")
-        is_outcome_v2 = disp.get("protocol") == "outcome-v2"
-
-        startup_failed = term_reason in ("spawn_failed", "supervisor_crashed", "startup_timeout")
-        if is_outcome_v2 and (status != "exited" or startup_failed):
-            store.mark_outcome_worker_ended(dispatch_id, now)
-            return {"reconciled": True, "worker": worker, "dispatch": store.get_dispatch(dispatch_id)}
-
-        effective_status = status
-        if status == "released":
-            if term_reason in ("stopped_by_coordinator", "stopped_by_signal", "dispatch_settled"):
-                effective_status = "stopped"
-            elif term_reason == "abandoned":
-                effective_status = "abandoned"
-            elif term_reason == "timeout":
-                effective_status = "timed_out"
-            else:
-                effective_status = "exited"
-
-        if effective_status == "stopped":
-            reason = stop_reason or (
-                "Stopped by signal"
-                if term_reason == "stopped_by_signal"
-                else "Stopped by coordinator"
-            )
-            claimed_disp, _ = store.claim_dispatch_terminal(
-                dispatch_id,
-                "stopped",
-                ended_at=now,
-                last_failure=reason,
-            )
-            if claimed_disp:
-                mark_task_failed_if_current(
-                    store,
-                    task_id=task_id,
-                    dispatch_id=dispatch_id,
-                    only_if_statuses=("running", "dispatched"),
-                    respect_open_gates=True,
-                )
-                if term_reason != "stopped_by_signal":
-                    remote_warning = (
-                        f"Stopped local SSH session for remote host {worker['host']!r}; "
-                        "remote process exit is unverifiable unless confirmed on the remote host."
-                        if worker["host"] != "local"
-                        else None
-                    )
-                    msg_body = f"{reason}\nWarning: {remote_warning}" if remote_warning else reason
-                    msg_payload: dict[str, Any] = {
-                        "worker_id": worker_id,
-                        "dispatch_id": dispatch_id,
-                        "reason": reason,
-                    }
-                    if remote_warning:
-                        msg_payload["local_only"] = True
-                        msg_payload["warning"] = remote_warning
-                    store._send_message_conn(
-                        conn,
-                        run_id,
-                        "info",
-                        recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                        sender="coordinator",
-                        task_id=task_id,
-                        dispatch_id=dispatch_id,
-                        subject=f"Worker {worker_id} stopped",
-                        body=msg_body,
-                        payload=msg_payload,
-                    )
-        elif effective_status == "abandoned":
-            reason = abandon_reason or "Abandoned by coordinator"
-            warning = (
-                "Dispatch fenced and settled as abandoned without terminating the underlying "
-                "process; the OS or remote process may still be running."
-            )
-            claimed_disp, _ = store.claim_dispatch_terminal(
-                dispatch_id,
-                "failed",
-                ended_at=now,
-                last_failure=f"Abandoned: {reason}",
-                increment_failure=False,
-            )
-            if claimed_disp:
-                mark_task_failed_if_current(
-                    store,
-                    task_id=task_id,
-                    dispatch_id=dispatch_id,
-                    only_if_statuses=("running", "dispatched"),
-                    respect_open_gates=True,
-                )
-                store._send_message_conn(
-                    conn,
-                    run_id,
-                    "info",
-                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                    sender="coordinator",
-                    task_id=task_id,
-                    dispatch_id=dispatch_id,
-                    subject=f"Worker {worker_id} abandoned",
-                    body=f"{reason}\nWarning: {warning}",
-                    payload={
-                        "worker_id": worker_id,
-                        "dispatch_id": dispatch_id,
-                        "reason": reason,
-                        "warning": warning,
-                    },
-                )
-        elif effective_status == "timed_out":
-            claimed_disp, disp_after = store.claim_dispatch_terminal(
-                dispatch_id,
-                "failed",
-                ended_at=now,
-                last_failure=f"Worker exceeded timeout of {worker['timeout_sec']}s",
-                increment_failure=True,
-            )
-            if claimed_disp:
-                mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
-                cb_note = (
-                    f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
-                    if disp_after["status"] == "circuit_broken"
-                    else ""
-                )
-                store._send_message_conn(
-                    conn,
-                    run_id,
-                    "escalation",
-                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                    sender=worker_id,
-                    task_id=task_id,
-                    dispatch_id=dispatch_id,
-                    subject="Worker timed out",
-                    body=(
-                        f"Worker {worker_id} (dispatch {dispatch_id}) exceeded timeout of "
-                        f"{worker['timeout_sec']}s.{cb_note} Log: {worker['log_file']}"
-                    ),
-                    payload={
-                        "worker_id": worker_id,
-                        "dispatch_id": dispatch_id,
-                        "timeout_sec": int(worker["timeout_sec"]),
-                        "log_file": worker["log_file"],
-                        "failure_count": disp_after["failure_count"],
-                        "circuit_broken": disp_after["status"] == "circuit_broken",
-                    },
-                )
-        elif startup_failed:
-            reason_meta = {
-                "spawn_failed": ("Worker failed to spawn", "Worker failed to start"),
-                "supervisor_crashed": (
-                    "Worker supervisor crashed before child started",
-                    "Worker supervisor crashed before start",
-                ),
-                "startup_timeout": (
-                    "Worker timed out before supervisor started child",
-                    "Worker failed to start (startup timeout)",
-                ),
-            }
-            last_fail, subject = reason_meta[term_reason]
-            claimed_disp, disp_after = store.claim_dispatch_terminal(
-                dispatch_id,
-                "failed",
-                ended_at=now,
-                last_failure=last_fail,
-                increment_failure=True,
-            )
-            if claimed_disp:
-                mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
-                cb_note = (
-                    f" Circuit breaker tripped after {disp_after['failure_count']} consecutive failures."
-                    if disp_after["status"] == "circuit_broken"
-                    else ""
-                )
-                store._send_message_conn(
-                    conn,
-                    run_id,
-                    "escalation",
-                    recipient=DEFAULT_COORDINATOR_RECIPIENT,
-                    sender=worker_id,
-                    task_id=task_id,
-                    dispatch_id=dispatch_id,
-                    subject=subject,
-                    body=(
-                        f"Worker {worker_id} (dispatch {dispatch_id}): {last_fail}.{cb_note} "
-                        f"Log: {worker['log_file']}"
-                    ),
-                    payload={
-                        "worker_id": worker_id,
-                        "dispatch_id": dispatch_id,
-                        "termination_reason": term_reason,
-                        "log_file": worker["log_file"],
-                        "failure_count": disp_after["failure_count"],
-                        "circuit_broken": disp_after["status"] == "circuit_broken",
-                    },
-                )
-        else:
-            receipt_file = None
+        outcome.require_current_protocol(disp["protocol"])
+        if worker["status"] == "exited" and worker["termination_reason"] not in (
+            "spawn_failed", "startup_timeout", "supervisor_crashed",
+        ):
             try:
-                receipt_file = local_worker_receipt_file(store, worker, disp)
-                has_rcpt = ingest_receipt_file_if_present(
-                    store,
-                    worker_id=worker_id,
-                    dispatch_id=dispatch_id,
-                    task_id=task_id,
-                    run_id=run_id,
-                    receipt_file=receipt_file,
+                ingest_receipt_file_if_present(
+                    store, worker_id=worker["worker_id"], dispatch_id=dispatch_id,
+                    task_id=worker["task_id"], run_id=worker["run_id"],
+                    receipt_file=local_worker_receipt_file(store, worker, disp),
                 )
-            except Exception:
-                has_rcpt = store.has_receipt(dispatch_id)
-            if is_outcome_v2:
-                store.mark_outcome_worker_ended(dispatch_id, now)
-            elif not has_rcpt:
-                rc = worker.get("exit_code")
-                process_lost = term_reason == "process_lost"
-                last_fail = (
-                    "Worker process exited without completion receipt"
-                    if process_lost and rc is None
-                    else f"Exited (code {rc}) without completion receipt"
-                )
-                claimed_disp, disp_after = store.claim_dispatch_terminal(
-                    dispatch_id,
-                    "unverified",
-                    ended_at=now,
-                    last_failure=last_fail,
-                    increment_failure=True,
-                )
-                if claimed_disp:
-                    mark_task_failed_if_current(store, task_id=task_id, dispatch_id=dispatch_id)
-                    msg_kwargs = _build_unverified_escalation_kwargs(
-                        worker_id=worker_id,
-                        dispatch_id=dispatch_id,
-                        task_id=task_id,
-                        disp_after=disp_after,
-                        log_file=worker["log_file"],
-                        exit_code=rc,
-                        receipt_file=receipt_file,
-                        process_lost=process_lost,
-                        host=worker["host"],
-                    )
-                    store._send_message_conn(conn, run_id, **msg_kwargs)
+            except (MaoError, OSError):
+                pass
+        store.mark_outcome_worker_ended(dispatch_id, worker["ended_at"] or utc_now_iso())
 
         return {
             "reconciled": True,
-            "worker": store.get_worker(worker_id),
+            "worker": worker,
             "dispatch": store.get_dispatch(dispatch_id),
         }
 
@@ -968,24 +620,25 @@ def reconcile_stranded_worker(
 def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     """Load the launch spec, run and supervise the worker process, and settle state on exit."""
     store = MaoStore(state_dir)
+    dispatch = store.get_dispatch(store.get_worker(worker_id)["dispatch_id"])
+    outcome.require_current_protocol(dispatch["protocol"])
     try:
         spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
         with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
             raw_spec = json.load(spec_fh)
         frozen = store.get_worker_launch_spec(worker_id)
-        if frozen is not None:
-            if raw_spec != frozen or str(spec_file.absolute()) != frozen["manifest_file"]:
-                raise ConflictError("Supervisor manifest does not match the frozen LaunchSpec")
-            assert_distinct_launch_paths(launch_paths(frozen))
-        elif store.get_worker(worker_id)["adapter"] == "codex":
-            raise ConflictError("Codex worker has no frozen LaunchSpec")
+        if frozen is None:
+            raise ConflictError("Worker has no frozen LaunchSpec")
+        if raw_spec != frozen or str(spec_file.absolute()) != frozen["manifest_file"]:
+            raise ConflictError("Supervisor manifest does not match the frozen LaunchSpec")
+        assert_distinct_launch_paths(launch_paths(frozen))
     except (MaoError, OSError, ValueError) as exc:
         now = utc_now_iso()
         store.settle_worker_and_dispatch(
-            worker_id, "exited", dispatch_status="failed", allowed_from=("starting",),
+            worker_id, "exited", allowed_from=("starting",),
             exit_code=126, ended_at=now, termination_reason="spawn_failed",
             exit_confirmed_at=now, last_failure=f"Refused launch manifest: {exc}",
-            increment_failure=True, release_worktree_reason="worker_spawn_failed",
+
         )
         return 1
     try:
@@ -999,7 +652,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     dispatch_id = str(raw_spec["dispatch_id"])
     task_id = str(raw_spec["task_id"])
     run_id = str(raw_spec["run_id"])
-    host = str(raw_spec.get("host", "local"))
     workdir = str(raw_spec["workdir"])
     exec_command = [str(arg) for arg in raw_spec["exec_command"]]
     spec_env = {str(k): str(v) for k, v in (raw_spec.get("env") or {}).items()}
@@ -1008,7 +660,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     receipt_file = raw_spec.get("receipt_file")
     last_message_file = raw_spec.get("last_message_file")
     timeout_sec = int(raw_spec["timeout_sec"])
-    worktree_spec = raw_spec.get("worktree") if isinstance(raw_spec.get("worktree"), dict) else None
 
     log_path = Path(log_file)
 
@@ -1025,7 +676,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     signal.signal(signal.SIGINT, _handle_stop_signal)
 
     def _local_result_size() -> int:
-        return _stat_size(result_file) if host == "local" else 0
+        return _stat_size(result_file)
 
     def _backfill_worker_meta(rc_val: int | None) -> None:
         cur = store.get_worker(worker_id)
@@ -1092,7 +743,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         store.settle_worker_and_dispatch(
             worker_id,
             "exited",
-            dispatch_status="failed",
             allowed_from=("starting",),
             exit_code=126,
             ended_at=now,
@@ -1102,14 +752,12 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             last_log_size=0,
             last_result_size=_local_result_size(),
             last_failure=f"Refused unsafe or unopenable log file {log_file}: {exc}",
-            increment_failure=True,
-            release_worktree_reason="worker_spawn_failed",
             message_builder=_log_open_fail_msg,
         )
         return 1
 
     with os.fdopen(log_fd, "ab") as log_fh:
-        if host == "local" and receipt_file and os.path.lexists(receipt_file):
+        if receipt_file and os.path.lexists(receipt_file):
             _write_log_line(
                 log_fh,
                 f"[mao supervisor] refused launch: pre-existing receipt file at {receipt_file}\n",
@@ -1150,7 +798,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             store.settle_worker_and_dispatch(
                 worker_id,
                 "exited",
-                dispatch_status="failed",
                 allowed_from=("starting",),
                 exit_code=126,
                 ended_at=now,
@@ -1160,8 +807,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 last_log_size=_stat_size(log_file, follow_symlinks=False),
                 last_result_size=_local_result_size(),
                 last_failure=f"Refused pre-existing receipt file {receipt_file}",
-                increment_failure=True,
-                release_worktree_reason="worker_spawn_failed",
                 message_builder=_preexisting_rcpt_msg,
             )
             return 1
@@ -1204,7 +849,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             store.settle_worker_and_dispatch(
                 worker_id,
                 "exited",
-                dispatch_status="failed",
                 allowed_from=allowed_from,
                 exit_code=rc_val,
                 ended_at=now_sf,
@@ -1214,8 +858,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 last_log_size=_stat_size(log_file, follow_symlinks=False),
                 last_result_size=_local_result_size(),
                 last_failure=f"Worker failed to spawn: {err_text}",
-                increment_failure=True,
-                release_worktree_reason="worker_spawn_failed",
                 message_builder=_spawn_fail_msg,
             )
 
@@ -1225,38 +867,30 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         err_w: int | None = None
         cwd_fd: int | None = None
         try:
-            # W3: For worktree-bound local workers, revalidate checkout identity and pin the verified directory FD across launch.
-            if host == "local" and worktree_spec is not None:
-                from mao.worktrees import verify_worktree_identity
-
-                ident = verify_worktree_identity(worktree_spec, require_branch_match=True)
-                open_flags = (
-                    os.O_RDONLY
-                    | getattr(os, "O_DIRECTORY", 0)
-                    | getattr(os, "O_NOFOLLOW", 0)
-                )
-                cwd_fd = os.open(workdir, open_flags)
-                st_fd = os.fstat(cwd_fd)
-                expected_dev = worktree_spec.get("dev")
-                expected_ino = worktree_spec.get("ino")
-                if not stat.S_ISDIR(st_fd.st_mode) or (
-                    int(st_fd.st_dev),
-                    int(st_fd.st_ino),
-                ) != (int(ident["dev"]), int(ident["ino"])) or (
-                    expected_dev is not None
-                    and expected_ino is not None
-                    and (int(st_fd.st_dev), int(st_fd.st_ino))
-                    != (int(expected_dev), int(expected_ino))
-                ):
-                    raise SafetyError(
-                        f"Worktree directory identity changed before worker launch: {workdir}",
-                        details={"reason": "worktree_identity_changed", "workdir": workdir},
-                    )
-            _preflight_exec_target(
-                exec_command, cwd=workdir if host == "local" else None, env=merged_env
-            )
-            if frozen is not None:
-                assert_distinct_launch_paths(launch_paths(frozen))
+            with store._connect() as conn:
+                dispatch_row, workspace = store._active_outcome_dispatch(conn, dispatch_id)
+                store._assert_workspace_identity(workspace)
+                store._assert_outcome_launch_binding(conn, dispatch_row, workspace)
+                if (workspace["host"], workspace["root"]) != ("local", workdir):
+                    raise ConflictError("Supervisor workspace does not match the frozen dispatch")
+                identity = json.loads(workspace["identity_json"])["filesystem"]
+                baseline = store._collector_baseline_conn(conn, dispatch_id)
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            cwd_fd = os.open(workdir, flags)
+            pinned = os.fstat(cwd_fd)
+            if not stat.S_ISDIR(pinned.st_mode) or (
+                pinned.st_dev, pinned.st_ino
+            ) != (identity["device"], identity["inode"]):
+                raise ConflictError("Workspace directory identity changed before worker launch")
+            if baseline and "git" in baseline:
+                saved = baseline["git"]
+                git = outcome_git.Git(workdir)
+                if outcome_git.git_identity(git) != saved["identity"] or outcome_git._checkout(git) != {
+                    key: saved[key] for key in ("head", "symbolic_head")
+                }:
+                    raise ConflictError("Git checkout changed before worker launch")
+            _preflight_exec_target(exec_command, cwd=workdir, env=merged_env)
+            assert_distinct_launch_paths(launch_paths(frozen))
             if last_message_file is not None:
                 os.close(open_regular_nofollow(
                     Path(last_message_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
@@ -1270,21 +904,17 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 _EXEC_ACK_HELPER,
                 str(ack_r),
                 str(err_w),
-                str(cwd_fd if cwd_fd is not None else -1),
+                str(cwd_fd),
                 *exec_command,
             ]
-            pass_fds: tuple[int, ...] = (
-                (ack_r, err_w, cwd_fd) if cwd_fd is not None else (ack_r, err_w)
-            )
             proc = subprocess.Popen(
                 helper_cmd,
-                cwd=None if cwd_fd is not None else (workdir if host == "local" else None),
                 env=merged_env,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                pass_fds=pass_fds,
+                pass_fds=(ack_r, err_w, cwd_fd),
             )
         except (OSError, MaoError) as exc:
             _close_fd(ack_r)
@@ -1355,7 +985,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 store.confirm_worker_exit(
                     worker_id,
                     clear_termination_pending=True,
-                    mark_exit_confirmed=(host == "local"),
+                    mark_exit_confirmed=True,
                 )
             reconcile_stranded_worker(store, worker_id)
             return 0
@@ -1401,14 +1031,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 store.settle_worker_and_dispatch(
                     worker_id,
                     "stopped",
-                    dispatch_status="stopped",
                     allowed_from=ACTIVE_WORKER_STATUSES,
                     ended_at=utc_now_iso(),
                     termination_reason="stopped_by_signal",
                     termination_pending=True,
                     last_failure="Stopped by signal",
-                    task_only_if_statuses=("running", "dispatched"),
-                    respect_open_gates=True,
                 )
                 _write_log_line(
                     log_fh,
@@ -1434,7 +1061,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                         dispatch_id=dispatch_id,
                         task_id=task_id,
                         run_id=run_id,
-                        receipt_file=receipt_file if host == "local" else None,
+                        receipt_file=receipt_file,
                     )
                 except Exception as exc:
                     _write_log_line(
@@ -1504,14 +1131,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 settled_to = store.settle_worker_and_dispatch(
                     worker_id,
                     "timed_out",
-                    dispatch_status="failed",
                     allowed_from=("running", "stalled"),
                     ended_at=utc_now_iso(),
                     termination_reason="timeout",
                     termination_pending=True,
                     last_failure=f"Worker exceeded timeout of {timeout_sec}s",
-                    increment_failure=True,
-                    skip_dispatch_if_receipt=True,
                     message_builder=_timeout_msg,
                 )
                 claimed_timeout = bool(settled_to["claimed_worker"])
@@ -1547,7 +1171,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 worker_id,
                 confirmed_at=end_now,
                 clear_termination_pending=True,
-                mark_exit_confirmed=(host == "local"),
+                mark_exit_confirmed=True,
             )
         if not claimed_timeout:
             reconcile_stranded_worker(store, worker_id)
@@ -1570,9 +1194,9 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     worker_id,
                     confirmed_at=end_now,
                     clear_termination_pending=True,
-                    mark_exit_confirmed=(host == "local"),
+                    mark_exit_confirmed=True,
                 )
-        elif current_worker["status"] == "abandoned" and host == "local" and not child_group_alive:
+        elif current_worker["status"] == "abandoned" and not child_group_alive:
             store.confirm_worker_exit(
                 worker_id,
                 confirmed_at=end_now,
@@ -1583,16 +1207,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         return 0
 
     # Normal child exit before timeout: atomically claim 'exited' + ingest receipt or settle unverified.
-    if host == "local":
-        exit_conf: str | None = end_now if not child_group_alive else None
-    else:
-        exit_conf = (
-            end_now
-            if is_confirmed_remote_exit(
-                {"termination_reason": "normal_exit", "exit_code": rc}
-            )
-            else None
-        )
+    exit_conf = end_now if not child_group_alive else None
     res = settle_exited_worker(
         store,
         worker_id=worker_id,
@@ -1601,7 +1216,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         termination_reason="normal_exit",
         last_log_size=final_log_size,
         last_result_size=final_result_size,
-        receipt_file=receipt_file if host == "local" else None,
+        receipt_file=receipt_file,
         allowed_from=ACTIVE_WORKER_STATUSES,
         backfill_on_miss=True,
         exit_confirmed_at=exit_conf,

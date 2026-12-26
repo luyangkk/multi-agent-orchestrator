@@ -7,32 +7,25 @@ import secrets
 import shlex
 import shutil
 import sqlite3
-import stat
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-from mao._supervisor import is_pid_alive
 from mao import outcome, task_profiles
 from mao.adapters import render_launch_spec, validate_launch_requirements
-from mao.contract_runner import _directory
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, NotFoundError, ValidationError
 from mao.models import (
-    ACTIVE_WORKER_STATUSES,
     TERMINAL_DISPATCH_STATUSES,
-    canonicalize_local_path,
-    compute_worker_liveness,
     ensure_private_dir,
     utc_today_str,
     validate_safe_id,
 )
-from mao.worker import WorkerManager, _inspect_worker_for_status
+from mao.worker import WorkerManager
 
-CAPABILITIES = ("one-v1", "one-v2", "workflow-v1", "workflow-live-v1", "workflow-auto-v1")
-FINISH_STATUSES = ("verified", "internal-only")
+CAPABILITIES = ("one-v2", "workflow-v1", "workflow-live-v1", "workflow-auto-v1")
 _FINISH_NOTES_PLACEHOLDER = "<describe your independent verification>"
 
 
@@ -71,8 +64,9 @@ def _receipt_path(task_dir: Path, dispatch_id: str) -> Path:
 
 def _write_brief(
     brief: Path, text: str, result: Path, dispatch_id: str, receipt: str, spec: dict[str, Any] | None,
+    *, destination: Path | None = None,
 ) -> None:
-    with brief.open("x", encoding="utf-8") as file:
+    with (destination or brief).open("x", encoding="utf-8") as file:
         file.write(
             f"# Task\n\n{text.rstrip()}\n\n"
             f"## Deliverable\n\nWrite your result to `{result}`.\n\n"
@@ -116,8 +110,7 @@ def dispatch_one(
     profile: str | None = None,
 ) -> dict[str, Any]:
     slug = validate_safe_id(slug, "slug")
-    if protocol != "outcome-v2":
-        raise ValidationError("Dispatch one only supports outcome-v2")
+    outcome.require_current_protocol(protocol)
     if demo and (agent != "generic" or any(value is not None for value in (profile, binary, model, effort))):
         raise ValidationError("--demo uses a fixed outcome-v2 report worker and accepts no launch overrides")
     if command is not None or (not demo and agent not in ("claude", "agy", "codex")):
@@ -265,59 +258,6 @@ def dispatch_one(
     return result
 
 
-def _require_result(result_file: str | None, task_dir: str, state_dir: Path) -> None:
-    message = "Finish requires an accessible, non-empty regular result file"
-    details = {"result_file": result_file}
-    if not result_file:
-        raise ValidationError(message, details=details)
-    path = Path(canonicalize_local_path(result_file, "result_file"))
-    task_path = Path(canonicalize_local_path(task_dir, "task_dir"))
-    managed = task_path.parent == Path(canonicalize_local_path(str(state_dir), "state_dir")) / "one"
-    if managed and path != task_path / "result.md":
-        raise ValidationError("Finish requires the result in its dispatch task directory", details=details)
-    try:
-        # Walk the stored path without resolving links. Use the same parent fd
-        # for the file type check and open, even if a directory is renamed.
-        with _directory(path.parent) as parent_fd:
-            if managed and os.fstat(parent_fd).st_uid != os.getuid():
-                raise OSError("The dispatch task directory must be owned by the current user")
-            before = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-            if not stat.S_ISREG(before.st_mode):
-                raise OSError("The result must be a regular file")
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
-            try:
-                opened = os.fstat(fd)
-                if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
-                    raise OSError("The result changed while opening it")
-            finally:
-                os.close(fd)
-    except OSError as exc:
-        raise ValidationError(f"{message}: {exc}", details=details) from exc
-    if opened.st_size <= 0:
-        raise ValidationError(message, details=details)
-
-
-def _require_dispatch_exit(dispatch: dict[str, Any]) -> None:
-    worker = dispatch["worker"]
-    if worker:
-        process = _inspect_worker_for_status(worker)
-        liveness = compute_worker_liveness(
-            worker, pid_alive=process["leader_alive"], pgid_alive=process["pgid_alive"],
-            sup_alive=is_pid_alive(worker["supervisor_pid"]),
-        )
-        if (
-            liveness != "exited" or worker["status"] in ACTIVE_WORKER_STATUSES
-            or worker["termination_pending"]
-        ):
-            raise ConflictError(
-                "Finish requires a settled worker with confirmed exit",
-                details={"worker_id": worker["worker_id"], "liveness": liveness, "status": worker["status"]},
-            )
-    elif dispatch["status"] != "completed" or not dispatch["ended_at"]:
-        # A succeeded receipt normally supplies both values for a manual dispatch.
-        raise ConflictError("Finish requires a completed dispatch with an end time when there is no worker record")
-
-
 def _complete_single_task_run(store: MaoStore, run_id: str) -> bool:
     if store.get_run(run_id)["status"] == "completed":
         return True
@@ -331,64 +271,30 @@ def _complete_single_task_run(store: MaoStore, run_id: str) -> bool:
 
 
 def finish_dispatch(
-    state_dir: Path, dispatch_id: str, *, status: str, notes: str, seal: str | None = None,
+    state_dir: Path, dispatch_id: str, *, notes: str, seal: str | None = None, status: str = "verified",
 ) -> dict[str, Any]:
     _coordinator_only("Dispatch finish requires a coordinator process")
-    if status not in FINISH_STATUSES:
-        raise ValidationError("Finish status must be verified or internal-only")
+    if status != "verified":
+        raise ValidationError("dispatch finish requires verified status")
     if not notes.strip():
         raise ValidationError("Provide non-empty --notes with your verification evidence")
     if notes.strip() == _FINISH_NOTES_PLACEHOLDER:
         raise ValidationError("Replace the --notes placeholder with your independent verification evidence")
 
     store = _open_store(state_dir)
-    wm = WorkerManager(store)
-    # Keep sign-off checks, receipt/task verification, and release in one write transaction.
+    dispatch = store.get_dispatch(dispatch_id)
+    outcome.require_current_protocol(dispatch["protocol"])
+    if seal is None:
+        raise ValidationError("dispatch finish requires --seal from outcome show")
+    outcome.require_digest(seal, "seal")
+
+    ssh_link = store.get_ssh_dispatch_link(dispatch_id)
+    if ssh_link is not None:
+        from mao.ssh_dispatch import ssh_dispatch_operation
+
+        finished = ssh_dispatch_operation(store, ssh_link, "finish", seal=seal, notes=notes)
+        return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
+
     with store._connect(write=True):
-        dispatch = store.get_dispatch(dispatch_id)
-        if dispatch.get("protocol") == "outcome-v2":
-            if status != "verified":
-                raise ValidationError("outcome-v2 finish requires verified status")
-            if seal is None:
-                raise ValidationError("outcome-v2 finish requires --seal from outcome show")
-            finished = store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
-            return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
-        if seal is not None:
-            raise ValidationError("--seal applies to outcome-v2 dispatches")
-        task_id, run_id = dispatch["task_id"], dispatch["run_id"]
-        task = store.get_task(task_id)
-        receipt = dispatch["receipt"]
-        if receipt is None or receipt["outcome"] != "succeeded":
-            raise ConflictError("Finish requires a succeeded receipt already recorded for the dispatch")
-        if task["current_dispatch_id"] != dispatch_id:
-            raise ConflictError("Finish requires the current dispatch of the task")
-
-        worker = dispatch["worker"]
-        raw_result = (worker or {}).get("result_file") or task["result_file"]
-        result_file = (
-            canonicalize_local_path(raw_result, "result_file") if raw_result and raw_result.strip() else None
-        )
-        verification_status = receipt["verification_status"]
-        worker_needs_release = worker is not None and worker["status"] != "released"
-        # Reserve a key CLI callers cannot supply as --request-id. The marker commits
-        # with sign-off so separate receipt verify / worker release calls cannot imply finish.
-        finish_key = f"\x00dispatch.finish:{dispatch_id}"
-        finish_state, _ = store.begin_mutation_receipt(finish_key, "dispatch.finish", {"dispatch_id": dispatch_id})
-        if finish_state != "completed" or verification_status not in FINISH_STATUSES or worker_needs_release:
-            _require_dispatch_exit(dispatch)
-            _require_result(result_file, dispatch["task_dir"], state_dir)
-            if verification_status not in FINISH_STATUSES:
-                # The store verifies both the receipt and its current task in one operation.
-                receipt = store.verify_receipt(dispatch_id, status=status, notes=notes)
-                verification_status = receipt["verification_status"]
-            if worker_needs_release:
-                wm.release_worker(worker["worker_id"])
-            store.complete_mutation_receipt(finish_key, {"dispatch_id": dispatch_id})
-
-        run_completed = _complete_single_task_run(store, run_id)
-
-    return {
-        "dispatch_id": dispatch_id, "task_id": task_id, "run_id": run_id,
-        "verification_status": verification_status, "worker_released": worker is not None,
-        "run_completed": run_completed, "result_file": result_file,
-    }
+        finished = store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
+        return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}

@@ -55,6 +55,10 @@ npx skills add luyangkk/multi-agent-orchestrator@v0.3.1 --skill mao
 
 `npx` installs the skill. Agents must ask for explicit approval before installing or upgrading the CLI. If an existing entry point lacks `one-v2`, use a matching source checkout or a separately approved upgrade. To use the skill for the quickstart below, copy `skills/mao` from the same source checkout into your agent's skills directory.
 
+### Upgrading dispatch state
+
+All new dispatches use `outcome-v2`. Existing v2 attempts can continue and replay with their frozen TaskSpec. For runs that contain an earlier `one-v1` attempt, keep the existing state directory for inspecting its dispatches and receipts. Create a fresh run with a new `--state-dir` for further execution. Historical receipts retain their recorded status.
+
 ## Quickstart (5 Minutes)
 
 ### 1. Run the offline demo (no API key or model call)
@@ -112,16 +116,16 @@ See [Workflows](docs/workflows.md) for Git delivery, effects, and running on a r
 | **Run** | Named orchestration session tracking status and DAG convergence. |
 | **Task & DAG** | Written brief (`TASK.md`), isolated task directory, deliverable path, and cycle-checked dependencies. |
 | **Dispatch** | Immutable execution attempt with `retry_of` chains and circuit breaker; always read the returned `dispatch_id` (the `one` path and explicit `--dispatch-id` use different ID shapes). |
-| **Worker** | Supervised headless process (`claude`, `agy`, `codex`, `generic`) running locally, or over SSH for the adapters that support remote hosts (built-in `codex` is local-only). |
+| **Worker** | Headless process supervised by MAO on its execution host. Local launches support `claude`, `agy`, `codex`, and `generic`. Managed SSH report launches support `claude`, `agy`, and `codex`. |
 | **Decision Gate** | Explicit approval checkpoint for `spending`, `sending`, `deleting`, `permissions`, or `direction` choices. |
 | **Receipt** | Worker-side completion claim (`outcome`, `summary`, `files_changed`); missing receipt = `unverified`. |
 | **Settlement (`finish`)** | Coordinator-only acceptance that verifies evidence, releases workers, and unlocks downstream tasks. |
 
-The portable `report` TaskSpec handles local written deliverables. For a Git worktree, structured output, or controlled effects, use the relevant [TaskSpec profile and workspace](docs/workflows.md). The lower-level receipt-only dispatch workflow has not yet been removed.
+The portable `report` TaskSpec handles local written deliverables. For a Git worktree, structured output, or controlled effects, use the relevant [TaskSpec profile and workspace](docs/workflows.md).
 
 ## Key Capabilities
 
-- **First-class adapters & least-privilege defaults**: Built-in `claude`, `agy`, `codex`, and caller-owned `generic` adapters; per-adapter safe defaults (`claude` runs with interactive/shell tools disallowed, `agy` and `codex` run sandboxed), `--prompt-prefix` for slash commands, and explicit opt-in for permission bypasses (`generic` uses caller OS permissions).
+- **First-class adapters & least-privilege defaults.** Claude runs with interactive and shell tools disallowed by default. agy and Codex run with a sandbox. The `generic` adapter runs caller-supplied commands with the caller's OS permissions and requires a read-access TaskSpec. Use `--prompt-prefix` for supported slash commands.
 - **Independent verification & acceptance contracts**: Strict boundary between claim, observation, review, and settlement; no worker self-signing; hash-sealed immutable contracts with three-state verdicts and post-check drift detection.
 - **DAG orchestration, decision gates & recovery**: Cycle-rejected task DAGs, explicit approval gates for high-impact actions, retry chains with 3-strike circuit breaking, detached crash/stall recovery, passive progress notes, and `--request-id` idempotency.
 - **Adaptive workflow suggestions (`workflow-v1`, source checkout)**: Contract-preserving model intake, five bounded collaboration patterns, validated model-proposed DAGs, role-local context manifests, and budgeted local replanning. Generates task bundles without launching models, changing state, or bypassing independent acceptance. See [Adaptive Workflows](docs/adaptive-workflows.md).
@@ -135,7 +139,7 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 
 | Command | Purpose |
 | :--- | :--- |
-| `mao --version --json` | Report version and capabilities (`one-v1`, `one-v2`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`) without opening state DB |
+| `mao --version --json` | Report version and capabilities (`one-v2`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`) without opening state DB |
 | `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows and context packages without launching workers |
 | `mao workflow register\|observe\|advance\|reconcile\|watch` | Opt-in atomic registration/replanning, database-derived status, and bounded monitoring; no automatic launch |
 | `mao workflow run --execute` | Explicit contract-bound automatic planning, routed workers, independent checks and bounded repairs; see [authorized automatic workflows](docs/autonomous-workflows.md) |
@@ -145,7 +149,8 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 | `mao dispatch one --agent <adapter> --text ... --wait --json` | Run one local task with a frozen TaskSpec (`report` by default) |
 | `mao dispatch finish <dispatch_id> --seal <sha> --notes "..." --json` | Coordinator-only sealed acceptance |
 | `mao run create` / `mao task create` / `mao task ready` | Create a multi-task DAG run and list dependency-ready tasks |
-| `mao worker start\|status\|read\|stop\|abandon\|release` | Launch, inspect, tail logs, stop/fence, or release workers (SSH for supported adapters; built-in `codex` is local-only) |
+| `mao worker start\|status\|read\|stop\|abandon\|release` | Launch local workers, inspect status and logs, stop or fence attempts, and release workers |
+| `mao dispatch ssh` / `mao dispatch report` | Launch or replay a managed SSH report attempt and retrieve its observed report |
 | `mao gate create` / `mao gate resolve` | Pause a task on a decision gate and unblock it after explicit approval |
 | `mao check --run <run_id> --wait --json` | Refresh worker liveness/stalls and read unacked inbox events |
 
@@ -154,7 +159,7 @@ See [`docs/cli-reference.md`](docs/cli-reference.md) for all 24 top-level comman
 ## Documentation
 
 - **Workflows & CLI**
-  - [Workflows (`docs/workflows.md`)](docs/workflows.md) — `outcome-v2` 6-step settlement, `coding` worktrees, Codex `read-only` exception, effects, and the 9-step advanced `one-v1` DAG/SSH/recovery workflow.
+  - [Workflows (`docs/workflows.md`)](docs/workflows.md) — `outcome-v2` 6-step settlement, `coding` worktrees, Codex `read-only` exception, effects, and multi-task DAG coordination and managed SSH recovery.
   - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 24 top-level commands, global options, idempotency, and environment fallbacks.
   - [Adaptive Workflows (`docs/adaptive-workflows.md`)](docs/adaptive-workflows.md) — Model-proposed plans, bounded replanning, context packages, and existing-DAG integration.
   - [Live Workflows (`docs/live-workflows.md`)](docs/live-workflows.md) — Database-derived snapshots, transactional revisions, and bounded foreground monitoring.

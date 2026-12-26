@@ -18,9 +18,10 @@ from unittest import mock
 from mao import probes
 from mao.db import MaoStore
 from mao.errors import ConflictError, SafetyError
-from mao.models import SCHEMA_VERSION
-from mao.selector import beta_lower, plan
+from mao.selector import plan
+from tests.dispatch_fixtures import finish_report
 from tests.test_general_routing import RoutingTest
+from tests.test_outcome_routing import FIXTURE
 from tests.test_selector import EXECUTE, REVIEW, add, empty
 
 
@@ -34,15 +35,6 @@ def _clean_coordinator_env() -> dict[str, str]:
         env.pop(key, None)
     return env
 
-
-def _check_done():
-    return {
-        "argv": [
-            sys.executable,
-            "-c",
-            "from pathlib import Path; raise SystemExit(not Path('done').exists())",
-        ]
-    }
 
 
 class ProbeSuiteAndPolicyTest(RoutingTest):
@@ -74,34 +66,6 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
             item["harness"] = "codex"
         self.site_data = data
         self.cli("registry", "import", "--file", self._file(data["site"], "site.json"))
-
-    def _new_task(self, slug: str | None = None) -> str:
-        self._seq += 1
-        name = slug or f"pt-{self._seq}"
-        brief = self.root / f"{name}.md"
-        brief.write_text("# probe brief\n", encoding="utf-8")
-        return self.store.create_task("run", name, str(brief))["task_id"]
-
-    def _new_dispatch(self, task_id: str, disp_id: str | None = None, retry_of: str | None = None) -> str:
-        self._seq += 1
-        did = disp_id or f"pdisp-{self._seq:03d}"
-        return self.store.create_dispatch(task_id, dispatch_id=did, retry_of=retry_of)["dispatch_id"]
-
-    def _contract_verify(self, task_id: str, dispatch_id: str, *, pass_check: bool = True) -> dict:
-        work = self.root / f"cwork-{dispatch_id}"
-        work.mkdir()
-        accept = work / "accept.py"
-        accept.write_text("sealed", encoding="utf-8")
-        spec_path = self._file(
-            {"risk": "low", "protected_paths": ["accept.py"], "checks": [_check_done()]},
-            f"cspec-{dispatch_id}.json",
-        )
-        cid = f"c-{dispatch_id}"
-        self.cli("contract", "create", "--id", cid, "--task", task_id, "--root", str(work), "--spec-file", spec_path)
-        if pass_check:
-            (work / "done").touch()
-        self.store.record_receipt(dispatch_id, "succeeded", "probe done")
-        return self.cli("contract", "verify", cid, "--dispatch", dispatch_id)
 
     def test_shipped_suite_hash_and_tamper_fails_closed(self):
         # Offline suite verification creates no DB in a fresh state dir.
@@ -238,13 +202,7 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertEqual(err_floor["details"]["reason"], "reserve_floor")
 
     def test_frequency_cap_and_max_cases(self):
-        tid = self._new_task("freq-1")
-        did = self._new_dispatch(tid, "freq-1")
-        rec = self.cli(
-            "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "prun-freq-1",
-            "--verdict", "verified", "--verdict-source", "independent_review",
-        )
+        rec = self._round2_record("prun-freq-1", 0, "verified")
         t0 = datetime.fromisoformat(rec["probe_result"]["evaluated_at"].replace("Z", "+00:00"))
 
         # 3 days later (< default 7 days) -> not due with next_eligible_at == t0 + 7d.
@@ -253,7 +211,8 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertFalse(too_soon["due"])
         self.assertEqual(too_soon["cases"], [])
         self.assertIn("frequency_cap", too_soon["reasons"])
-        self.assertEqual(too_soon["next_eligible_at"], _iso(t0 + timedelta(days=7)))
+        self.assertEqual(datetime.fromisoformat(too_soon["next_eligible_at"].replace("Z", "+00:00")),
+                         t0 + timedelta(days=7))
         # Real write --reserve right now (inside interval) fails with frequency_cap.
         self.cli(
             "probe", "plan", "--unit", "cheap-writer",
@@ -264,136 +223,43 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         # At exactly 7 days -> due again; --max-cases caps case list.
         due = self.cli(
             "probe", "plan", "--unit", "cheap-writer",
-            "--as-of", _iso(t0 + timedelta(days=7)), "--max-cases", "2",
+            "--as-of", too_soon["next_eligible_at"], "--max-cases", "2",
         )
         self.assertTrue(due["due"])
         self.assertEqual(len(due["cases"]), 2)
 
         # Explicitly requesting more cases than --max-cases fails validation.
         self.cli(
-            "probe", "plan", "--unit", "cheap-writer", "--as-of", _iso(t0 + timedelta(days=7)),
+            "probe", "plan", "--unit", "cheap-writer", "--as-of", too_soon["next_eligible_at"],
             "--max-cases", "1",
             "--case", "mech-csv-normalize-01", "--case", "mech-json-patch-02", code=2,
         )
 
-    def test_duplicate_case_no_sample_increment_evidence_integration_and_no_manual_bypass(self):
-        mech_cases = ["mech-csv-normalize-01", "mech-json-patch-02", "mech-interval-merge-03"]
-
-        # Run 1: contract-backed first attempts -> quality n=3, s=3.
-        run1_disps = []
-        for idx, cid in enumerate(mech_cases):
-            tid = self._new_task(f"r1-{idx}")
-            did = self._new_dispatch(tid, f"r1-{idx}")
-            run1_disps.append(did)
-            ev = self._contract_verify(tid, did, pass_check=True)
-            self.assertEqual(ev["verdict"], "verified")
-            rec = self.cli(
-                "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
-                "--case", cid, "--probe-run", "prun-1",
-            )
-            self.assertFalse(rec["replayed"])
-            self.assertFalse(rec["probe_result"]["is_duplicate_case"])
-            self.assertIsNotNone(rec["probe_result"]["attribution_id"])
-
-        stats1 = self.cli("evidence", "stats", "--unit", "cheap-writer", "--task-family", "probe_mechanical")
-        q1, = stats1["quality"]
-        self.assertEqual((q1["n"], q1["s"]), (3, 3))
-
-        exported = self.cli("evidence", "export", "--task-family", "probe_mechanical")
-        self.assertEqual(
-            exported["evidence"]["cheap-writer"]["default"]["stats"][EXECUTE],
-            {"n": 3, "s": 3},
-        )
-
-        # Run 2: repeat SAME 3 cases -> recorded & auditable, but MUST NOT increment quality n!
-        run2_disps = []
-        for idx, cid in enumerate(mech_cases):
-            tid = self._new_task(f"r2-{idx}")
-            did = self._new_dispatch(tid, f"r2-{idx}")
-            run2_disps.append(did)
-            self._contract_verify(tid, did, pass_check=True)
-            rec = self.cli(
-                "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
-                "--case", cid, "--probe-run", "prun-2",
-            )
-            self.assertTrue(rec["probe_result"]["is_duplicate_case"])
-
-        # Quality sample n remains 3, with 3 duplicate probes audited in excluded!
-        stats2 = self.cli("evidence", "stats", "--unit", "cheap-writer", "--task-family", "probe_mechanical")
-        q2, = stats2["quality"]
-        self.assertEqual((q2["n"], q2["s"]), (3, 3))
-        self.assertEqual(q2["excluded"]["duplicate_probe"], 3)
-
-        # All 6 probe results remain auditable in `probe list`.
-        listed = self.cli("probe", "list", "--unit", "cheap-writer")["results"]
-        self.assertEqual(len(listed), 6)
-
-        # Manual `evidence record` cannot alter or add extra dimensions on a probe dispatch to bypass dedupe.
-        self.cli(
-            "evidence", "record", "--dispatch", run2_disps[0], "--unit", "cheap-writer",
-            "--task-family", "probe_mechanical", "--role", "author", "--dimension", EXECUTE,
-            "--acceptance-version", "manual-bypass-v99", code=5,
-        )
-        self.cli(
-            "evidence", "record", "--dispatch", run2_disps[0], "--unit", "cheap-writer",
-            "--task-family", "probe_mechanical", "--role", "author", "--dimension", "coupled_implementation",
-            code=5,
-        )
-
     def test_operational_failures_and_retries_never_deduct_quality(self):
-        for idx, fclass in enumerate(("INFRA", "QUOTA", "TRUNCATION")):
-            tid = self._new_task(f"op-{fclass.lower()}")
-            did = self._new_dispatch(tid, f"op-{fclass.lower()}")
-            self.store.claim_dispatch_terminal(did, "failed", last_failure=fclass)
-            self.store.record_failure(fclass, f"simulated {fclass}", dispatch_id=did)
-            rec = self.cli(
-                "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
-                "--case", "mech-csv-normalize-01", "--probe-run", f"prun-op-{idx}",
-            )
-            self.assertIsNone(rec["probe_result"]["quality_outcome"])
-            self.assertEqual(rec["probe_result"]["exclusion_reason"], fclass.lower())
-
-        # Retry dispatch (attempt=2) excluded from quality.
-        tid_r = self._new_task("retry-probe")
-        did_1 = self._new_dispatch(tid_r, "retry-p1")
-        self.store.claim_dispatch_terminal(did_1, "failed", last_failure="first fail")
-        did_2 = self._new_dispatch(tid_r, "retry-p2", retry_of=did_1)
-        rec_r = self.cli(
-            "probe", "record", "--dispatch", did_2, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "prun-retry",
-            "--verdict", "verified", "--verdict-source", "independent_review",
-        )
-        self.assertIsNone(rec_r["probe_result"]["quality_outcome"])
-        self.assertEqual(rec_r["probe_result"]["exclusion_reason"], "retry")
-
-        stats = self.cli("evidence", "stats", "--unit", "cheap-writer", "--task-family", "probe_mechanical")
-        q, = stats["quality"]
-        self.assertEqual((q["n"], q["s"]), (0, 0))
-        self.assertEqual(q["excluded"]["infra"], 1)
-        self.assertEqual(q["excluded"]["quota"], 1)
-        self.assertEqual(q["excluded"]["truncation"], 1)
-        self.assertEqual(q["excluded"]["retries"], 1)
-        # No baseline established from operational/retry runs.
-        self.assertEqual(self.cli("probe", "status", "--unit", "cheap-writer")["baselines"], [])
+        name, case = "operational", "mech-csv-normalize-01"
+        for failure in ("INFRA", "QUOTA", "TRUNCATION", "CONTRACT_VIOLATION"):
+            run_id = f"{name}-{failure.lower()}"
+            dispatch = self._probe_attempt(run_id, case, run_id)
+            key = dispatch["dispatch_id"]
+            self.store.record_failure(failure, "Fixture operational failure", dispatch_id=key)
+            finish_report(self.store, dispatch, verdict="fail")
+            result = self._round2_record(run_id, 0, dispatch_id=key)["probe_result"]
+            self.assertIsNone(result["quality_outcome"])
+            self.assertEqual(result["exclusion_reason"], failure.lower())
+            self.store.release_workspace(dispatch["workspace_id"], key, dispatch["generation"])
+            retry = self.store.create_dispatch(dispatch["task_id"], retry_of=key)
+            finish_report(self.store, retry)
+            self.assertEqual(self._round2_record(run_id, 0, dispatch_id=retry["dispatch_id"])["probe_result"][
+                "exclusion_reason"], "retry")
 
     def test_drift_freeze_snapshot_selector_hard_skip_recovery_and_reset(self):
-        mech_cases = ["mech-csv-normalize-01", "mech-json-patch-02", "mech-interval-merge-03"]
-
-        def run_set(run_id: str, outcomes: list[str], extra_args: list[str] | None = None):
-            last = None
-            for idx, (cid, verdict) in enumerate(zip(mech_cases, outcomes)):
-                tid = self._new_task(f"{run_id}-{idx}")
-                did = self._new_dispatch(tid, f"{run_id}-{idx}")
-                last = self.cli(
-                    "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
-                    "--case", cid, "--probe-run", run_id,
-                    "--verdict", verdict, "--verdict-source", "independent_review",
-                    *(extra_args or []),
-                )
-            return last
+        def run_set(run_id, outcomes, *, min_drift_n=3):
+            for index, verdict in enumerate(outcomes):
+                result = self._round2_record(run_id, index, verdict, min_drift_n=min_drift_n)
+            return result
 
         # Minimum-n guard: min_drift_n=4 on 3-case set does NOT establish/freeze.
-        guard_res = run_set("prun-guard", ["verified", "verified", "verified"], ["--min-drift-n", "4"])
+        guard_res = run_set("prun-guard", ["verified", "verified", "verified"], min_drift_n=4)
         self.assertEqual(guard_res["drift"]["status"], "insufficient_n")
         self.assertEqual(self.cli("probe", "status", "--unit", "cheap-writer")["baselines"], [])
 
@@ -493,8 +359,7 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertIn("baseline_reset", event_types)
 
     def test_worker_env_guard_blocks_probe_writes(self):
-        tid = self._new_task("guard-t")
-        did = self._new_dispatch(tid, "guard-d")
+        did = "current-fixture-dispatch"
         with mock.patch.dict(os.environ, {"MAO_DISPATCH_ID": did}):
             self.cli(
                 "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
@@ -510,16 +375,8 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
             )
 
     def test_p1_persisted_suite_tamper_rejected_on_reset_and_record(self):
-        mech_cases = ["mech-csv-normalize-01", "mech-json-patch-02", "mech-interval-merge-03"]
-        for run_id, verdict in (("p1-base", "verified"), ("p1-deg", "refuted")):
-            for idx, cid in enumerate(mech_cases):
-                tid = self._new_task(f"{run_id}-{idx}")
-                did = self._new_dispatch(tid, f"{run_id}-{idx}")
-                self.cli(
-                    "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
-                    "--case", cid, "--probe-run", run_id,
-                    "--verdict", verdict, "--verdict-source", "independent_review",
-                )
+        self._round2_set("p1-base", "verified")
+        self._round2_set("p1-deg", "refuted")
         events_before = self.cli("probe", "events", "--unit", "cheap-writer")["events"]
 
         # Tamper only probe_suites.content_json to retain 1 case while leaving suite_sha256 unchanged.
@@ -543,78 +400,33 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertEqual(len(self.cli("probe", "events", "--unit", "cheap-writer")["events"]), len(events_before))
 
         # Recording against a tampered persisted seal also fails closed (exit 7).
-        tid_extra = self._new_task("p1-extra")
-        did_extra = self._new_dispatch(tid_extra, "p1-extra")
+        dispatch = self._probe_attempt("p1-extra", "mech-csv-normalize-01", "p1-after")
+        finish_report(self.store, dispatch)
+        did_extra = dispatch["dispatch_id"]
         err_rec = self.cli(
             "probe", "record", "--dispatch", did_extra, "--unit", "cheap-writer",
             "--case", "mech-csv-normalize-01", "--probe-run", "p1-after",
-            "--verdict", "verified", "--verdict-source", "independent_review", code=7,
+            code=7,
         )
         self.assertEqual(err_rec["details"]["reason"], "sealed_suite_tampered")
 
-    def test_q1_trusted_clock_on_writes_and_separate_verdict_at(self):
-        # --as-of is rejected on --reserve (write path).
-        err_asof_res = self.cli(
-            "probe", "plan", "--unit", "team-reviewer",
-            "--as-of", "2000-01-01T00:00:00Z",
-            "--approver", "lu", "--approval-reason", "expired backdate attempt",
-            "--approval-expiry", "2000-02-01T00:00:00Z",
-            "--reserve", "--plan-id", "q1-backdate", code=2,
-        )
-        self.assertEqual(err_asof_res["details"]["reason"], "as_of_not_allowed_on_write")
-        self.assertEqual(self.store.get_pool("team")["active_units"], 0)
-
-        # --as-of is rejected on probe record (CLI rejects unknown arg -> exit 2; Python API rejects too).
-        tid1 = self._new_task("q1-t1")
-        did1 = self._new_dispatch(tid1, "q1-d1")
-        self.cli(
-            "probe", "record", "--dispatch", did1, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "q1-r1",
-            "--as-of", "2000-01-01T00:00:00Z", code=2,
-        )
-        with self.assertRaises(probes.ValidationError):
-            probes.record_probe_result(
-                self.store,
-                dispatch_id=did1,
-                unit_id="cheap-writer",
-                case_id="mech-csv-normalize-01",
-                probe_run_id="q1-r1",
-                as_of="2000-01-01T00:00:00Z",
-            )
-
-        # Historical --verdict-at cannot authorize an expired scarce-pool approval!
-        tid2 = self._new_task("q1-t2")
-        did2 = self._new_dispatch(tid2, "q1-d2")
-        err_exp = self.cli(
-            "probe", "record", "--dispatch", did2, "--unit", "team-reviewer",
-            "--case", "rev-defect-offbyone-01", "--probe-run", "q1-r2",
-            "--verdict", "verified", "--verdict-source", "independent_review",
-            "--verdict-at", "2000-01-01T00:00:00Z",
-            "--approver", "lu", "--approval-reason", "expired approval",
-            "--approval-expiry", "2000-02-01T00:00:00Z", code=6,
-        )
-        self.assertEqual(err_exp["details"]["reason"], "approval_expired")
-
-        # Valid approval + historical --verdict-at keeps historical verdict_at on dispatch_evidence
-        # while using trusted wall-clock for probe_results (so frequency cap is NOT bypassed).
-        now = datetime.now(timezone.utc).replace(microsecond=0)
-        hist_verdict_at = _iso(now - timedelta(days=10))
-        rec = self.cli(
-            "probe", "record", "--dispatch", did1, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "q1-r3",
-            "--verdict", "verified", "--verdict-source", "independent_review",
-            "--verdict-at", hist_verdict_at,
-        )
-        ev_list = self.cli("evidence", "list", "--dispatch", did1)["attributions"]
-        self.assertEqual(ev_list[0]["verdict_at"], hist_verdict_at)
-        eval_dt = datetime.fromisoformat(rec["probe_result"]["evaluated_at"].replace("Z", "+00:00"))
-        self.assertGreaterEqual(eval_dt, now - timedelta(seconds=5))
-        # Immediate --reserve must still be blocked by 7-day frequency cap despite 10-day-old verdict_at.
-        err_freq = self.cli(
-            "probe", "plan", "--unit", "cheap-writer",
-            "--reserve", "--plan-id", "q1-freq-block", code=6,
-        )
-        self.assertEqual(err_freq["details"]["reason"], "frequency_cap")
+    def test_q1_record_uses_trusted_clock_and_rejects_manual_verdict_time(self):
+        self.cli("probe", "plan", "--unit", "team-reviewer", "--reserve", "--plan-id", "backdate",
+                 "--as-of", "2000-01-01T00:00:00Z", code=2)
+        run_id, case = "clock-run", "rev-defect-offbyone-01"
+        dispatch = self._probe_attempt("clock-case", case, run_id, unit="team-reviewer")
+        finish_report(self.store, dispatch)
+        args = ("probe", "record", "--dispatch", dispatch["dispatch_id"], "--unit", "team-reviewer",
+                "--case", case, "--probe-run", run_id)
+        approval = ("--approver", "fixture", "--approval-reason", "One blind case approved")
+        expired = self.cli(*args, *approval, "--approval-expiry", "2000-02-01T00:00:00Z", code=6)
+        self.assertEqual(expired["details"]["reason"], "approval_expired")
+        self.cli(*args, "--verdict-at", "2000-01-01T00:00:00Z", code=2)
+        self.cli(*args, "--as-of", "2000-01-01T00:00:00Z", code=2)
+        now = datetime.now(timezone.utc)
+        rec = self.cli(*args, *approval, "--approval-expiry", _iso(now + timedelta(hours=1)))
+        recorded = datetime.fromisoformat(rec["probe_result"]["evaluated_at"].replace("Z", "+00:00"))
+        self.assertGreaterEqual(recorded, now)
 
     def test_q2_reservation_binding_rejects_released_unrelated_and_unplanned_cases(self):
         # 1. Pre-existing unrelated (and released) pool reservation cannot be reused for a probe run.
@@ -656,23 +468,24 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertEqual(err_mis["details"]["reason"], "probe_run_reservation_mismatch")
 
         # Recording unplanned case 2 under 1-case run prun-one is rejected!
-        tid_unp = self._new_task("q2-unplanned")
-        did_unp = self._new_dispatch(tid_unp, "q2-unplanned")
+        dispatch = self._probe_attempt("q2-unplanned", "mech-json-patch-02", "prun-one")
+        finish_report(self.store, dispatch)
+        did_unp = dispatch["dispatch_id"]
         err_case = self.cli(
             "probe", "record", "--dispatch", did_unp, "--unit", "cheap-writer",
             "--case", "mech-json-patch-02", "--probe-run", "prun-one",
-            "--verdict", "verified", "--verdict-source", "independent_review", code=5,
+            code=5,
         )
         self.assertEqual(err_case["details"]["reason"], "probe_run_mismatch")
         self.assertIn("case_id", err_case["details"]["mismatches"])
 
         # Recording planned case 1 under prun-one succeeds.
-        tid_ok = self._new_task("q2-ok")
-        did_ok = self._new_dispatch(tid_ok, "q2-ok")
+        dispatch = self._probe_attempt("q2-ok", "mech-csv-normalize-01", "prun-one")
+        finish_report(self.store, dispatch)
+        did_ok = dispatch["dispatch_id"]
         self.cli(
             "probe", "record", "--dispatch", did_ok, "--unit", "cheap-writer",
             "--case", "mech-csv-normalize-01", "--probe-run", "prun-one",
-            "--verdict", "verified", "--verdict-source", "independent_review",
         )
 
         # Exact replay still works after the run has results and is inside the frequency cap.
@@ -693,12 +506,12 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertEqual(err_rel["details"]["reason"], "reservation_already_released")
 
         # Unreserved operation (no probe_runs row) still works!
-        tid_unres = self._new_task("q2-unres")
-        did_unres = self._new_dispatch(tid_unres, "q2-unres")
+        dispatch = self._probe_attempt("q2-unres", "mech-json-patch-02", "prun-unreserved")
+        finish_report(self.store, dispatch)
+        did_unres = dispatch["dispatch_id"]
         rec_unres = self.cli(
             "probe", "record", "--dispatch", did_unres, "--unit", "cheap-writer",
             "--case", "mech-json-patch-02", "--probe-run", "prun-unreserved",
-            "--verdict", "verified", "--verdict-source", "independent_review",
         )
         self.assertFalse(rec_unres["replayed"])
 
@@ -743,147 +556,26 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         finally:
             self.state = saved_state
 
-    def test_e1_distinct_dispatch_per_case_supported_dim_and_real_receipt_source(self):
-        # 1. One dispatch cannot stand in for multiple cases.
-        tid1 = self._new_task("e1-same-disp")
-        did1 = self._new_dispatch(tid1, "e1-same-disp")
-        self._contract_verify(tid1, did1, pass_check=True)
-        self.cli(
-            "probe", "record", "--dispatch", did1, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "e1-r1",
+    def test_probe_reuses_only_exact_case_and_unit_binding(self):
+        rec = self._round2_record("bound", 0, "verified")["probe_result"]
+        key = rec["dispatch_id"]
+        with self.assertRaises(ConflictError):
+            self._round2_record("bound", 1, dispatch_id=key)
+        with self.assertRaises(ConflictError):
+            self._round2_record("unrelated", 0, dispatch_id=key)
+        err = self.cli(
+            "probe", "record", "--dispatch", key, "--unit", "team-reviewer",
+            "--case", "mech-csv-normalize-01", "--probe-run", "bound", code=2,
         )
-        err_dup_disp = self.cli(
-            "probe", "record", "--dispatch", did1, "--unit", "cheap-writer",
-            "--case", "mech-json-patch-02", "--probe-run", "e1-r1", code=5,
-        )
-        self.assertEqual(err_dup_disp["details"]["reason"], "dispatch_already_bound_to_case")
-
-        # 2. Adding a different refuted case onto a duplicate dispatch is rejected; stats stay n=1, s=1.
-        tid2 = self._new_task("e1-dup-case")
-        did2 = self._new_dispatch(tid2, "e1-dup-case")
-        self._contract_verify(tid2, did2, pass_check=True)
-        dup_rec = self.cli(
-            "probe", "record", "--dispatch", did2, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "e1-r2",
-        )
-        self.assertTrue(dup_rec["probe_result"]["is_duplicate_case"])
-        self.cli(
-            "probe", "record", "--dispatch", did2, "--unit", "cheap-writer",
-            "--case", "mech-json-patch-02", "--probe-run", "e1-r2",
-            "--verdict", "refuted", "--verdict-source", "independent_review", code=5,
-        )
-        q, = self.cli("evidence", "stats", "--unit", "cheap-writer", "--task-family", "probe_mechanical")["quality"]
-        self.assertEqual((q["n"], q["s"]), (1, 1))
-
-        # 3. Mechanical-only unit rejects clean-review case.
-        tid3 = self._new_task("e1-wrong-dim")
-        did3 = self._new_dispatch(tid3, "e1-wrong-dim")
-        self.cli(
-            "probe", "record", "--dispatch", did3, "--unit", "cheap-writer",
-            "--case", "rev-clean-parse-01", "--probe-run", "e1-r3",
-            "--verdict", "verified", "--verdict-source", "independent_review", code=2,
-        )
-
-        # 4. --verdict-source receipt requires an actual independently verified receipt.
-        tid4 = self._new_task("e1-receipt")
-        did4 = self._new_dispatch(tid4, "e1-receipt")
-        err_no_rcpt = self.cli(
-            "probe", "record", "--dispatch", did4, "--unit", "cheap-writer",
-            "--case", "mech-json-patch-02", "--probe-run", "e1-r4",
-            "--verdict", "verified", "--verdict-source", "receipt", code=5,
-        )
-        self.assertEqual(err_no_rcpt["details"]["reason"], "missing_receipt")
-        self.store.record_receipt(did4, "succeeded", "unverified receipt")
-        err_unver = self.cli(
-            "probe", "record", "--dispatch", did4, "--unit", "cheap-writer",
-            "--case", "mech-json-patch-02", "--probe-run", "e1-r4",
-            "--verdict", "verified", "--verdict-source", "receipt", code=5,
-        )
-        self.assertEqual(err_unver["details"]["reason"], "unverified_receipt")
-        self.store.verify_receipt(did4, status="verified", notes="independently checked")
-        rec_ok = self.cli(
-            "probe", "record", "--dispatch", did4, "--unit", "cheap-writer",
-            "--case", "mech-json-patch-02", "--probe-run", "e1-r4",
-            "--verdict", "verified", "--verdict-source", "receipt",
-        )
-        self.assertEqual(rec_ok["probe_result"]["quality_outcome"], "verified")
-
-    def test_e2_probe_attribution_reserved_and_late_verdict_reconciles(self):
-        # 1. Manual evidence record cannot claim mode=probe or probe-* acceptance_version.
-        tid1 = self._new_task("e2-manual-probe")
-        did1 = self._new_dispatch(tid1, "e2-manual-probe")
-        err_mode = self.cli(
-            "evidence", "record", "--dispatch", did1, "--unit", "cheap-writer",
-            "--task-family", "probe_mechanical", "--role", "author", "--dimension", EXECUTE,
-            "--mode", "probe", "--verdict", "verified", "--verdict-source", "independent_review",
-            code=5,
-        )
-        self.assertEqual(err_mode["details"]["reason"], "probe_mode_reserved")
-
-        # 2. Pre-existing manual attribution blocks subsequent probe record on same dispatch.
-        self.cli(
-            "evidence", "record", "--dispatch", did1, "--unit", "cheap-writer",
-            "--task-family", "probe_mechanical", "--role", "author", "--dimension", EXECUTE,
-            "--verdict", "verified", "--verdict-source", "independent_review",
-        )
-        err_pre = self.cli(
-            "probe", "record", "--dispatch", did1, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "e2-r1",
-            "--verdict", "refuted", "--verdict-source", "independent_review", code=5,
-        )
-        self.assertEqual(err_pre["details"]["reason"], "existing_manual_attribution")
-
-        # 3. Late verdict on an initially unverified probe dispatch reconciles probe_results & dedupe.
-        tid2 = self._new_task("e2-late-1")
-        did2 = self._new_dispatch(tid2, "e2-late-1")
-        unver = self.cli(
-            "probe", "record", "--dispatch", did2, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "e2-r2",
-        )
-        self.assertIsNone(unver["probe_result"]["quality_outcome"])
-        reconciled = self.cli(
-            "evidence", "verdict", "--dispatch", did2, "--dimension", EXECUTE,
-            "--verdict", "verified", "--verdict-source", "independent_review",
-        )
-        self.assertTrue(reconciled["probe_reconciled"])
-        listed = [r for r in self.cli("probe", "list", "--unit", "cheap-writer")["results"] if r["dispatch_id"] == did2]
-        self.assertEqual(listed[0]["quality_outcome"], "verified")
-        self.assertFalse(listed[0]["is_duplicate_case"])
-
-        # Duplicate late verdict reconciles with is_duplicate_case=True so quality n does not inflate!
-        tid3 = self._new_task("e2-late-2")
-        did3 = self._new_dispatch(tid3, "e2-late-2")
-        self.cli(
-            "probe", "record", "--dispatch", did3, "--unit", "cheap-writer",
-            "--case", "mech-csv-normalize-01", "--probe-run", "e2-r3",
-        )
-        self.cli(
-            "evidence", "verdict", "--dispatch", did3, "--dimension", EXECUTE,
-            "--verdict", "verified", "--verdict-source", "independent_review",
-        )
-        listed_dup = [r for r in self.cli("probe", "list", "--unit", "cheap-writer")["results"] if r["dispatch_id"] == did3]
-        self.assertTrue(listed_dup[0]["is_duplicate_case"])
-        # Conflicting late verdict on an already-refuted probe dispatch (contract-backed) is rejected!
-        tid4 = self._new_task("e2-conflict")
-        did4 = self._new_dispatch(tid4, "e2-conflict")
-        self._contract_verify(tid4, did4, pass_check=False)
-        self.cli(
-            "probe", "record", "--dispatch", did4, "--unit", "cheap-writer",
-            "--case", "mech-json-patch-02", "--probe-run", "e2-r4",
-        )
-        err_conf = self.cli(
-            "evidence", "verdict", "--dispatch", did4, "--dimension", EXECUTE,
-            "--verdict", "verified", "--verdict-source", "independent_review", code=5,
-        )
-        self.assertEqual(err_conf["details"]["reason"], "probe_verdict_conflict")
+        self.assertIn("does not declare dimension", err["message"])
 
     def test_e3_probe_scoring_matches_phase_a_window_on_old_failures(self):
         old_ts = _iso(datetime.now(timezone.utc) - timedelta(days=90))
         mech_cases = ["mech-csv-normalize-01", "mech-json-patch-02", "mech-interval-merge-03"]
         for idx, cid in enumerate(mech_cases):
-            tid = self._new_task(f"e3-{idx}")
-            did = self._new_dispatch(tid, f"e3-{idx}")
-            self._contract_verify(tid, did, pass_check=True)
+            dispatch = self._probe_attempt(f"e3-{idx}", cid, "e3-r1")
+            finish_report(self.store, dispatch)
+            did = dispatch["dispatch_id"]
             if idx == 0:
                 self.store.record_failure("QUALITY", "expired manual quality row", dispatch_id=did)
             elif idx == 1:
@@ -907,18 +599,10 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertEqual((q["n"], q["s"]), (3, 3))
 
     def test_d1_drift_eval_once_no_excluded_clear_delayed_older_set_and_post_reset(self):
-        mech_cases = ["mech-csv-normalize-01", "mech-json-patch-02", "mech-interval-merge-03"]
+        mech_cases = ("mech-csv-normalize-01", "mech-json-patch-02", "mech-interval-merge-03")
 
-        def record_case(run_id: str, cid: str, verdict: str | None, tag: str):
-            tid = self._new_task(tag)
-            did = self._new_dispatch(tid, tag)
-            args = [
-                "probe", "record", "--dispatch", did, "--unit", "cheap-writer",
-                "--case", cid, "--probe-run", run_id,
-            ]
-            if verdict is not None:
-                args.extend(["--verdict", verdict, "--verdict-source", "independent_review"])
-            return self.cli(*args)
+        def record_case(run_id: str, case_id: str, verdict: str | None, tag: str):
+            return self._round2_record(run_id, mech_cases.index(case_id), verdict)
 
         # Start a delayed older set ("prun-old") BEFORE baseline & freeze.
         record_case("prun-old", mech_cases[0], "verified", "d1-old-0")
@@ -1000,14 +684,33 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         err_dup = self.cli("probe", "suite", "--suite-file", str(dup_path), code=7)
         self.assertEqual(err_dup["details"]["reason"], "duplicate_json_key")
 
+    def _probe_attempt(self, name, case_id, probe_run_id, *, unit="cheap-writer", **suite):
+        root = self.root / name
+        root.mkdir()
+        brief = root / "TASK.md"
+        brief.write_text("Evaluate the probe fixture.\n", encoding="utf-8")
+        task = self.store.create_task("run", name, str(brief))
+        spec = probes.render_probe_spec(
+            workspace_id=name, unit_id=unit, effort="default", case_id=case_id,
+            probe_run_id=probe_run_id, **suite,
+        )
+        self.store.register_workspace(name, "task_dir", str(root))
+        self.store.set_task_spec(task["task_id"], spec)
+        return self.store.create_dispatch(task["task_id"])
+
     def _round2_record(self, run_id, index, verdict=None, **kwargs):
         cases = ("mech-csv-normalize-01", "mech-json-patch-02", "mech-interval-merge-03")
-        did = kwargs.pop("dispatch_id", None) or self._new_dispatch(self._new_task())
-        if verdict is not None:
-            kwargs.setdefault("verdict_source", "independent_review")
+        case_id = cases[index]
+        did = kwargs.pop("dispatch_id", None)
+        if did is None:
+            self._seq += 1
+            suite = {key: kwargs[key] for key in ("suite_version", "suite_file", "expected_sha256") if key in kwargs}
+            dispatch = self._probe_attempt(f"round2-{self._seq}", case_id, run_id, **suite)
+            finish_report(self.store, dispatch, verdict={"verified": "pass", "refuted": "fail", None: None}[verdict])
+            did = dispatch["dispatch_id"]
         return probes.record_probe_result(
-            self.store, dispatch_id=did, unit_id="cheap-writer", case_id=cases[index],
-            probe_run_id=run_id, verdict=verdict, **kwargs,
+            self.store, dispatch_id=did, unit_id="cheap-writer", case_id=case_id,
+            probe_run_id=run_id, **kwargs,
         )
 
     def _round2_set(self, run_id, verdict, count=3, **kwargs):
@@ -1015,12 +718,109 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
             result = self._round2_record(run_id, index, verdict, **kwargs)
         return result["drift"]
 
-    def _round2_verdict(self, dispatch_id, verdict, **kwargs):
-        from mao.evidence import record_verdict
+    def _start_outcome_probe(self, name, case_id, probe_run_id):
+        root = self.root / name
+        root.mkdir()
+        brief = root / "TASK.md"
+        brief.write_text("Write the fixture report.\n", encoding="utf-8")
+        binary = self.root / "probe-codex"
+        binary.write_text(f"#!{sys.executable}\n" + FIXTURE, encoding="utf-8")
+        binary.chmod(0o700)
+        self.store.create_run(name, run_id=name)
+        task = self.store.create_task(name, name, str(brief), result_file=str(root / "result.md"))
+        spec = self.cli("probe", "spec", "--workspace-id", name, "--unit", "cheap-writer",
+                        "--case", case_id, "--probe-run", probe_run_id)
+        self.store.register_workspace(name, "task_dir", str(root))
+        self.store.set_task_spec(task["task_id"], spec)
+        dispatch = self.cli(
+            "worker", "start", "--task", task["task_id"], "--agent", "codex", "--binary", str(binary),
+            "--protocol", "outcome-v2", "--workspace-id", name, "--wait",
+        )["dispatch"]
+        args = ("probe", "record", "--dispatch", dispatch["dispatch_id"], "--unit", "cheap-writer",
+                "--case", case_id, "--probe-run", probe_run_id)
+        return dispatch, args, spec
 
-        kwargs.setdefault("verdict_source", "independent_review")
-        return record_verdict(self.store, dispatch_id=dispatch_id, dimension=EXECUTE,
-                              verdict=verdict, **kwargs)
+    def _review_outcome_probe(self, dispatch, verdict):
+        dispatch_id = dispatch["dispatch_id"]
+        self.cli("outcome", "ingest", dispatch_id)
+        self.cli("outcome", "observe", dispatch_id)
+        shown = self.cli("outcome", "show", dispatch_id)
+        self.cli("outcome", "review", dispatch_id, "--check", "review", "--subject-digest",
+                 shown["subject_digest"], "--reviewer", "fixture-reviewer", "--verdict", verdict,
+                 "--notes", "Checked the observed fixture report")
+
+    def _finish_outcome_probe(self, dispatch):
+        dispatch_id = dispatch["dispatch_id"]
+        seal = self.cli("outcome", "show", dispatch_id)["candidate_seal"]
+        self.cli("dispatch", "finish", dispatch_id, "--seal", seal, "--notes", "Accepted fixture report")
+
+    def test_outcome_probe_requires_frozen_binding_and_seal_and_deduplicates(self):
+        case = "mech-csv-normalize-01"
+        dispatch, record, frozen = self._start_outcome_probe("v2-first", case, "v2-first-run")
+        key = dispatch["dispatch_id"]
+        self.assertEqual(self.store.get_receipt(key)["outcome"], "succeeded")
+        self.cli(*record, code=6)
+        self.cli(*record, "--verdict", "verified", "--verdict-source", "receipt", code=2)
+        self.cli("evidence", "record", "--dispatch", key, "--unit", "cheap-writer",
+                 "--task-family", "probe_mechanical", "--role", "author", "--dimension", EXECUTE, code=5)
+        self._review_outcome_probe(dispatch, "pass")
+        self.cli(*record, code=6)
+        changed = deepcopy(frozen)
+        changed["probe"]["case_id"] = "mech-json-patch-02"
+        self.store.set_task_spec(dispatch["task_id"], changed)
+        self._finish_outcome_probe(dispatch)
+        wrong_case = tuple("mech-json-patch-02" if arg == case else arg for arg in record)
+        self.cli(*wrong_case, code=5)
+        first = self.cli(*record)
+        self.assertEqual(first["probe_result"]["quality_outcome"], "verified")
+        self.assertTrue(self.cli(*record)["replayed"])
+        self.cli("evidence", "verdict", "--dispatch", key, "--dimension", EXECUTE, "--verdict", "refuted", code=2)
+
+        repeated, record_repeated, _ = self._start_outcome_probe("v2-repeat", case, "v2-repeat-run")
+        self._review_outcome_probe(repeated, "pass")
+        self._finish_outcome_probe(repeated)
+        self.assertTrue(self.cli(*record_repeated)["probe_result"]["is_duplicate_case"])
+        quality, = self.cli("evidence", "stats", "--unit", "cheap-writer")["quality"]
+        self.assertEqual((quality["n"], quality["s"], quality["excluded"]["duplicate_probe"]), (1, 1, 1))
+
+    def test_outcome_probe_rejection_needs_failed_independent_review_and_excludes_infra(self):
+        case = "mech-csv-normalize-01"
+        unreviewed, record_unreviewed, _ = self._start_outcome_probe("unreviewed", case, "unreviewed-run")
+        self.cli("dispatch", "reject", unreviewed["dispatch_id"], "--reason", "Coordinator stopped this probe")
+        self.assertIsNone(self.cli(*record_unreviewed)["probe_result"]["quality_outcome"])
+
+        infra, record_infra, _ = self._start_outcome_probe("infra", case, "infra-run")
+        self._review_outcome_probe(infra, "fail")
+        self.store.record_failure("INFRA", "Fixture runtime failure", dispatch_id=infra["dispatch_id"])
+        self.cli("dispatch", "reject", infra["dispatch_id"], "--reason", "Runtime failure")
+        self.assertEqual(self.cli(*record_infra)["probe_result"]["exclusion_reason"], "infra")
+
+        failed, record_failed, _ = self._start_outcome_probe("failed-review", case, "failed-run")
+        self._review_outcome_probe(failed, "fail")
+        self.cli(*record_failed, code=6)
+        self.cli("dispatch", "reject", failed["dispatch_id"], "--reason", "Report failed the case review")
+        result = self.cli(*record_failed)["probe_result"]
+        self.assertEqual(result["quality_outcome"], "refuted")
+        self.assertFalse(result["is_duplicate_case"])
+        stats = self.cli("evidence", "stats", "--unit", "cheap-writer")
+        quality, = stats["quality"]
+        self.assertEqual((quality["n"], quality["s"], quality["excluded"]["infra"]), (1, 0, 1))
+        compliance, = stats["compliance"]
+        self.assertEqual((compliance["n"], compliance["s"]), (1, 1))
+
+    def test_delayed_outcome_probe_dispatch_cannot_clear_drift_freeze(self):
+        late, record, _ = self._start_outcome_probe("before-freeze", "mech-csv-normalize-01", "late-v2")
+        self._review_outcome_probe(late, "pass")
+        self._finish_outcome_probe(late)
+        self.assertEqual(self._round2_set("base-v2-regression", "verified")["status"], "baseline_established")
+        self.assertEqual(self._round2_set("freeze-v2-regression", "refuted")["status"], "drift_frozen")
+        self._round2_record("late-v2", 1, "verified")
+        self._round2_record("late-v2", 2, "verified")
+        result = self.cli(*record)
+        self.assertEqual(result["probe_result"]["quality_outcome"], "verified")
+        self.assertTrue(result["probe_result"]["is_duplicate_case"])
+        self.assertEqual(result["drift"]["status"], "ignored_predates_freeze")
+        self.assertTrue(result["drift"]["stale"])
 
     def _round2_custom_suite(self, version, count=3):
         suite = deepcopy(probes._SHIPPED_SUITES["v1"])
@@ -1044,33 +844,24 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
             conn.execute("UPDATE probe_suites SET suite_sha256 = ?, content_json = ? WHERE suite_version = ?",
                          (probes.compute_suite_hash(body), probes._canonical_json(body), "custom-p1"))
         before = probes.get_probe_status(self.store, unit_id="cheap-writer")
-        for label in ("direct", "late"):
-            with self.subTest(path=label):
-                run = f"p1-{label}"
-                self._round2_record(run, 0, "verified", **options)
-                self._round2_record(run, 1, "verified", **options)
-                if label == "late":
-                    pending = self._round2_record(run, 2, **options)["probe_result"]
-                    finish = lambda: self._round2_verdict(pending["dispatch_id"], "verified")
-                else:
-                    finish = lambda: self._round2_record(run, 2, "verified", **options)
-                with self.assertRaises(SafetyError) as rejected:
-                    finish()
-                self.assertEqual(rejected.exception.details["reason"], "db_suite_hash_mismatch")
-                self.assertEqual(probes.get_probe_status(self.store, unit_id="cheap-writer"), before)
+        self._round2_record("p1-fresh", 0, "verified", **options)
+        self._round2_record("p1-fresh", 1, "verified", **options)
+        with self.assertRaises(SafetyError) as rejected:
+            self._round2_record("p1-fresh", 2, "verified", **options)
+        self.assertEqual(rejected.exception.details["reason"], "db_suite_hash_mismatch")
+        self.assertEqual(probes.get_probe_status(self.store, unit_id="cheap-writer"), before)
 
     def test_q2_fresh_reservation_cannot_absorb_unreserved_results(self):
         past = datetime.now(timezone.utc) - timedelta(days=8)
         with mock.patch("mao.probes._trusted_now_utc", return_value=past):
             for index in (1, 2):
-                self._round2_record("q2-overlap", index, "verified", verdict_at=_iso(past))
+                self._round2_record("q2-overlap", index)
         with self.assertRaises(ConflictError) as rejected:
             probes.plan_probe(self.store, unit_id="cheap-writer", case_ids=["mech-csv-normalize-01"],
                               reserve=True, plan_id="q2-plan", probe_run_id="q2-overlap")
         self.assertEqual(rejected.exception.details["reason"], "probe_run_exists")
         self.assertEqual(self.store.get_pool("cheap")["active_units"], 0)
-        self.assertEqual(self._round2_record("q2-overlap", 0, "verified")["drift"]["status"],
-                         "baseline_established")
+        self.assertFalse(self._round2_record("q2-overlap", 0, "verified")["drift"]["complete_set"])
 
     def test_q3_preview_preserves_state_files_and_reads_committed_wal(self):
         def state_files():
@@ -1123,154 +914,50 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertEqual(self.cli("probe", "plan", "--unit", "cheap-writer")["pool_scarcity"], "medium")
         self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
 
-    def test_e1_unverified_receipts_cannot_supply_negative_quality(self):
-        self._round2_set("e1-base", "verified")
-        for index, status in enumerate(("unverified", "internal-only", "unverified")):
-            with self.subTest(status=status, late=(index == 2)):
-                did = self._new_dispatch(self._new_task())
-                self.store.record_receipt(did, "succeeded", "probe done")
-                self.store.verify_receipt(did, status=status)
-                if index == 2:
-                    self._round2_record("e1-bad", index, dispatch_id=did)
-                    action = lambda: self._round2_verdict(did, "refuted", verdict_source="receipt")
-                else:
-                    action = lambda: self._round2_record("e1-bad", index, "refuted",
-                                                          dispatch_id=did, verdict_source="receipt")
-                with self.assertRaises(ConflictError) as rejected:
-                    action()
-                self.assertEqual(rejected.exception.details["reason"], "unverified_receipt")
-        self.assertEqual(probes.get_probe_status(self.store, stale_only=True), [])
 
-        # A receipt independently verified as failed can support a matching refutation.
-        did = self._new_dispatch(self._new_task())
-        self.store.record_receipt(did, "failed", "probe check failed")
-        self.store.verify_receipt(did, status="verified")
-        result = self._round2_record("e1-independent", 0, "refuted", dispatch_id=did, verdict_source="receipt")
-        self.assertEqual(result["probe_result"]["quality_outcome"], "refuted")
+    def test_freeze_anchors_reserved_and_underway_runs(self):
+        probes.plan_probe(self.store, unit_id="cheap-writer", reserve=True, plan_id="d1-plan",
+                          probe_run_id="d1-reserved")
+        self._round2_set("d1-base", "verified")
+        self._round2_record("d1-underway", 0, "verified")
+        self._round2_record("d1-excluded", 0)
+        self.assertEqual(self._round2_set("d1-freeze", "refuted")["status"], "drift_frozen")
+        for run, start in (("d1-underway", 1), ("d1-excluded", 0), ("d1-reserved", 0)):
+            for index in range(start, 3):
+                drift = self._round2_record(run, index, "verified")["drift"]
+            self.assertEqual(drift["status"], "ignored_predates_freeze")
+        self.assertEqual(self._round2_set("d1-new", "verified")["status"], "drift_cleared_by_probe")
 
+    def test_late_case_inherits_the_probe_runs_frozen_thresholds(self):
+        version = "custom-policy"
+        options = {"suite_version": version,
+                   "suite_file": self._round2_suite_file(self._round2_custom_suite(version, 2))}
+        policy = dict(min_drift_n=2, pass_rate_drop_threshold=0.9, beta_l_drop_threshold=0.8)
+        self.assertEqual(self._round2_set("policy-base", "verified", count=2, **options, **policy)["status"],
+                         "baseline_established")
+        for run, first, expected in (
+            ("tolerated", "verified", ("ok", 2, 1)),
+            ("degraded", "refuted", ("drift_frozen", 2, 0)),
+        ):
+            self._round2_record(run, 0, first, **options, **policy)
+            result = self._round2_record(run, 1, "refuted", **options)
+            drift = result["drift"]
+            self.assertEqual((drift["status"], drift["n"], drift["s"]), expected)
 
-    def test_e2_resolved_late_verdict_cannot_demote_counted_result(self):
-        did = self._new_dispatch(self._new_task())
-        self.store.record_receipt(did, "succeeded", "probe done")
-        self.store.verify_receipt(did, status="verified")
-        self._round2_record("e2-base", 0, dispatch_id=did)
-        for index in (1, 2):
-            self._round2_record("e2-base", index, "verified")
-        with self.assertRaises(ConflictError) as rejected:
-            self._round2_verdict(did, "verified", verdict_at=_iso(datetime.now(timezone.utc) - timedelta(days=90)))
-        self.assertEqual(rejected.exception.details["reason"], "probe_verdict_conflict")
-        with self.assertRaises(ConflictError):
-            self._round2_record("e2-base", 0, "refuted")
-        row, = self.cli("evidence", "stats", "--unit", "cheap-writer", "--task-family", "probe_mechanical")["quality"]
-        self.assertEqual((row["n"], row["s"]), (3, 3))
-
-    def test_e2_late_receipt_verification_uses_probe_deduplication(self):
-        task = self._new_task()
-        did = self._new_dispatch(task)
-        self.store.record_receipt(did, "succeeded", "probe done")
-        self._round2_record("e2-first", 0, dispatch_id=did)
-        self._round2_record("e2-first", 0, "refuted")
-        for verify in (lambda: self.store.verify_receipt(did), lambda: self.store.verify_task(task)):
-            with self.assertRaises(ConflictError):
-                verify()
-            self.assertEqual(self.store.get_receipt(did)["verification_status"], "unverified")
-        row, = self.cli("evidence", "stats", "--unit", "cheap-writer", "--task-family", "probe_mechanical")["quality"]
-        self.assertEqual((row["n"], row["s"]), (1, 0))
-
-        later_task = self._new_task()
-        later = self._new_dispatch(later_task)
-        self.store.record_receipt(later, "succeeded", "probe done")
-        self._round2_record("e2-later", 0, dispatch_id=later)
-        self.store.verify_task(later_task, status="verified")
-        with self.store._connect() as conn:
-            outcome = conn.execute("SELECT quality_outcome, is_duplicate_case FROM probe_results WHERE dispatch_id = ?",
-                                   (later,)).fetchone()
-            self.assertEqual(tuple(outcome), ("verified", 1))
-
-    def test_d1_late_freeze_anchors_at_high_water_and_blocks_underway_runs(self):
-        now = datetime.now(timezone.utc).replace(microsecond=0)
-        with mock.patch("mao.probes._trusted_now_utc", return_value=now):
-            probes.plan_probe(self.store, unit_id="cheap-writer", reserve=True, plan_id="d1-plan",
-                              probe_run_id="d1-reserved")
-            self._round2_set("d1-base", "verified")
-            for index in (0, 1):
-                self._round2_record("d1-freeze", index, "refuted")
-            pending = self._round2_record("d1-freeze", 2)["probe_result"]
-            self._round2_record("d1-underway", 0, "verified")
-            excluded = self._round2_record("d1-excluded", 0)["probe_result"]
-            frozen = self._round2_verdict(pending["dispatch_id"], "refuted", verdict_at=_iso(now))
-            self.assertEqual(frozen["drift"]["status"], "drift_frozen")
-            with self.store._connect() as conn:
-                anchor, = conn.execute("SELECT stale_anchor_result_id FROM probe_baselines").fetchone()
-            with self.subTest(check="freeze high-water mark"):
-                self.assertEqual(anchor, excluded["probe_result_id"])
-
-            for run, start in (("d1-underway", 1), ("d1-excluded", 0), ("d1-reserved", 0)):
-                for index in range(start, 3):
-                    drift = self._round2_record(run, index, "verified")["drift"]
-                with self.subTest(run=run):
-                    self.assertEqual(drift["status"], "ignored_predates_freeze")
-            self.assertEqual(self._round2_set("d1-new", "verified")["status"], "drift_cleared_by_probe")
-
-    def test_n1_direct_and_delayed_drift_use_identical_run_policy(self):
-        for late in (False, True):
-            with self.subTest(late=late):
-                version = f"custom-n1-{late}"
-                options = {"suite_version": version,
-                           "suite_file": self._round2_suite_file(self._round2_custom_suite(version, 2)),
-                           "min_drift_n": 2, "pass_rate_drop_threshold": 0.9,
-                           "beta_l_drop_threshold": 0.8}
-                self.assertEqual(self._round2_set(f"n1-base-{late}", "verified", count=2, **options)["status"],
-                                 "baseline_established")
-                completion_options = {"suite_version": version, "suite_file": options["suite_file"]}
-                for label, first_verdict, expected in (
-                    ("tolerated", "verified", ("ok", 2, 1)),
-                    ("degraded", "refuted", ("drift_frozen", 2, 0)),
-                ):
-                    run = f"n1-{label}-{late}"
-                    self._round2_record(run, 0, first_verdict, **options)
-                    result = self._round2_record(run, 1, None if late else "refuted", **completion_options)
-                    if late:
-                        result = self._round2_verdict(result["probe_result"]["dispatch_id"], "refuted")
-                    drift = result["drift"]
-                    self.assertEqual((drift["status"], drift["n"], drift["s"]), expected)
-                self.assertEqual(drift["stale_reason"], "pass_rate_drop:1.000>=0.900")
-
-    def test_f1_migrated_draft_run_rejects_completion_with_unknown_policy(self):
+    def test_migrated_draft_run_rejects_completion_with_unknown_policy(self):
         version = "custom-f1"
-        options = {
-            "suite_version": version,
-            "suite_file": self._round2_suite_file(self._round2_custom_suite(version, 2)),
-            "min_drift_n": 2,
-        }
+        options = {"suite_version": version, "min_drift_n": 2,
+                   "suite_file": self._round2_suite_file(self._round2_custom_suite(version, 2))}
         self.assertEqual(self._round2_set("f1-base", "verified", count=2, **options)["status"],
                          "baseline_established")
-        self._round2_record("f1-late", 0, "refuted", **options)
-        pending = self._round2_record("f1-late", 1, **options)["probe_result"]
         self._round2_record("f1-direct", 0, "refuted", **options)
         self.rebuild_draft_table(self.store, "probe_results", "drift_policy_json")
         self.store = MaoStore(self.state)
-
-        for source, complete in (
-            ("late", lambda: self._round2_verdict(pending["dispatch_id"], "refuted")),
-            ("direct", lambda: self._round2_record("f1-direct", 1, "refuted", **options)),
-        ):
-            with self.subTest(completion=source):
-                with self.assertRaises(ConflictError) as ctx:
-                    complete()
-                self.assertEqual(ctx.exception.details["reason"], "probe_drift_policy_unknown")
-
+        with self.assertRaises(ConflictError) as error:
+            self._round2_record("f1-direct", 1, "refuted", **options)
+        self.assertEqual(error.exception.details["reason"], "probe_drift_policy_unknown")
         status, = probes.get_probe_status(self.store, unit_id="cheap-writer", suite_version=version)
         self.assertEqual(status["latest"]["probe_run_id"], "f1-base")
-        with self.store._connect() as conn:
-            self.assertEqual(conn.execute(
-                "SELECT p.quality_outcome, p.drift_policy_json, e.verdict FROM probe_results p "
-                "JOIN dispatch_evidence e USING (attribution_id) WHERE p.dispatch_id = ?",
-                (pending["dispatch_id"],),
-            ).fetchone()[:], (None, None, None))
-            self.assertEqual(conn.execute(
-                "SELECT COUNT(*) FROM probe_results WHERE probe_run_id = 'f1-direct'"
-            ).fetchone()[0], 1)
 
     def test_s1_custom_suite_credential_forms_are_rejected_without_echo_or_seal(self):
         secret = "fixtureCredential42"

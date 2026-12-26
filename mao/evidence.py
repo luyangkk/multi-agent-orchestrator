@@ -10,6 +10,7 @@ import math
 import sqlite3
 from typing import Any
 
+from mao import outcome
 from mao.contracts import _coordinator_only, _latest, _load_contract
 from mao.db import MaoStore
 from mao.errors import ConflictError, NotFoundError, ValidationError
@@ -185,11 +186,14 @@ def record_evidence(
 
     with store._connect(write=True) as conn:
         dispatch = store._get_dispatch_row(conn, dispatch_id)
-        if dispatch["protocol"] == "outcome-v2":
-            if verdict is not None or _allow_probe_mode:
-                raise ConflictError("outcome-v2 routing verdicts require independent outcome settlement")
-            if task_family != store._outcome_spec_conn(conn, dispatch)["family"]:
-                raise ValidationError("Evidence task_family must match the frozen TaskSpec family")
+        outcome.require_current_protocol(dispatch["protocol"])
+        if verdict is not None:
+            raise ConflictError("outcome-v2 routing verdicts require independent outcome settlement")
+        spec = store._outcome_spec_conn(conn, dispatch)
+        if (spec.get("probe") is not None) != _allow_probe_mode:
+            raise ConflictError("Probe-bound outcome-v2 dispatches require transactional probe recording")
+        if task_family != spec["family"]:
+            raise ValidationError("Evidence task_family must match the frozen TaskSpec family")
         if effort is None:
             worker_row = conn.execute(
                 "SELECT effort FROM workers WHERE dispatch_id = ?", (dispatch_id,)
@@ -326,87 +330,11 @@ def _has_probe_attribution_label(row: sqlite3.Row) -> bool:
     )
 
 
-def record_verdict(
-    store: MaoStore,
-    *,
-    dispatch_id: str,
-    dimension: str,
-    verdict: str,
-    verdict_source: str | None = None,
-    verdict_at: str | None = None,
-    notes: str | None = None,
-) -> dict[str, Any]:
-    """Attach an independent non-contract quality verdict to an existing evidence attribution."""
-    _coordinator_only()
-    identifier(dispatch_id, "dispatch_id")
-    require(dimension in EVIDENCE_DIMENSIONS, f"dimension must be one of {', '.join(EVIDENCE_DIMENSIONS)}")
-    require(verdict in VERDICTS, f"verdict must be one of {', '.join(VERDICTS)}")
-    if notes is not None:
-        if not isinstance(notes, str):
-            raise ValidationError("notes must be a string")
-        _reject_secret_text(notes, "notes")
-    if verdict_at is not None:
-        timestamp(verdict_at)
-
-    with store._connect(write=True) as conn:
-        if store._get_dispatch_row(conn, dispatch_id)["protocol"] == "outcome-v2":
-            raise ConflictError("outcome-v2 routing verdicts require independent outcome settlement")
-        row = conn.execute(
-            "SELECT * FROM dispatch_evidence WHERE dispatch_id = ? AND dimension = ?",
-            (dispatch_id, dimension),
-        ).fetchone()
-        if row is None:
-            raise NotFoundError(
-                f"Evidence attribution not found for dispatch {dispatch_id!r} and dimension {dimension!r}"
-            )
-        resolved_source = verdict_source or _ROLE_DEFAULT_SOURCE[row["role"]]
-        require(resolved_source in VERDICT_SOURCES,
-                f"verdict_source must be one of {', '.join(VERDICT_SOURCES)}")
-        if row["verdict"] is not None:
-            same = (
-                row["verdict"] == verdict
-                and row["verdict_source"] == resolved_source
-                and (notes is None or row["notes"] == notes)
-                and (verdict_at is None or row["verdict_at"] == verdict_at)
-            )
-            if not same:
-                raise ConflictError(
-                    f"Verdict already recorded for dispatch {dispatch_id!r} and dimension {dimension!r}",
-                    details={"dispatch_id": dispatch_id, "dimension": dimension},
-                )
-            return dict(_deserialize_attribution(row), replayed=True)
-
-        final_at = verdict_at or utc_now_iso()
-        final_notes = row["notes"] if notes is None else notes
-
-        probe_row = conn.execute(
-            "SELECT * FROM probe_results WHERE dispatch_id = ? LIMIT 1",
-            (dispatch_id,),
-        ).fetchone()
-        if _has_probe_attribution_label(row) or probe_row is not None:
-            from mao.probes import reconcile_probe_verdict_conn
-
-            return reconcile_probe_verdict_conn(
-                store,
-                conn,
-                attribution_row=row,
-                probe_row=probe_row,
-                verdict=verdict,
-                verdict_source=resolved_source,
-                verdict_at=final_at,
-                notes=final_notes,
-            )
-
-        conn.execute(
-            "UPDATE dispatch_evidence SET verdict = ?, verdict_source = ?, verdict_at = ?, notes = ? "
-            "WHERE attribution_id = ?",
-            (verdict, resolved_source, final_at, final_notes, row["attribution_id"]),
-        )
-        updated = conn.execute(
-            "SELECT * FROM dispatch_evidence WHERE attribution_id = ?", (row["attribution_id"],)
-        ).fetchone()
-        assert updated is not None
-        return dict(_deserialize_attribution(updated), replayed=False)
+def record_verdict(store: MaoStore, *, dispatch_id: str, dimension: str, verdict: str,
+                   verdict_source: str | None = None, verdict_at: str | None = None,
+                   notes: str | None = None) -> dict[str, Any]:
+    outcome.require_current_protocol(store.get_dispatch(dispatch_id)["protocol"])
+    raise ConflictError("Routing verdicts require independent outcome settlement")
 
 
 def list_evidence(
@@ -1048,7 +976,7 @@ def _aggregate_internal(
             failed_reviews[review["dispatch_id"]].append(review)
         for prow in conn.execute(
             f"SELECT dispatch_id, unit_id, effort, suite_version, suite_sha256, case_id, dimension, "
-            f"task_family, role, attribution_id, quality_outcome, exclusion_reason, is_duplicate_case "
+            f"task_family, role, attribution_id, quality_outcome, exclusion_reason, is_duplicate_case, evaluated_at "
             f"FROM probe_results WHERE dispatch_id IN ({placeholders}) ORDER BY probe_result_id ASC",
             tuple(ordered_disps),
         ):
@@ -1140,16 +1068,25 @@ def _aggregate_internal(
         qkey = (row["unit_id"], row["effort"], row["task_family"], row["role"], row["dimension"])
         bucket = _qbucket(qkey)
         disp_id = row["dispatch_id"]
+        probe_info = _linked_probe(row)
         if row["d_protocol"] == "outcome-v2":
             evidence = v2_evidence[disp_id]
             if row["d_attempt"] != 1 or row["d_retry_of"] is not None:
                 bucket["excluded"]["retries"] += 1
-            else:
-                cat = evidence.quality if evidence else "unverified"
-                if cat in ("verified", "refuted"):
-                    _record_quality_sample(bucket, row, None, success=(cat == "verified"))
+                continue
+            cat = evidence.quality if evidence else "unverified"
+            if probe_info is not None:
+                evaluated_at = _parse_ts(probe_info["evaluated_at"])
+                if evaluated_at is None or evaluated_at > as_of_dt:
+                    cat = "unverified"
+                elif not _in_range(_parse_ts(row["settled_at"]), since_dt, as_of_dt):
+                    cat = "outside_window"
                 else:
-                    bucket["excluded"][cat] += 1
+                    cat = probe_info["quality_outcome"] or probe_info["exclusion_reason"] or "unverified"
+            if cat in ("verified", "refuted"):
+                _record_quality_sample(bucket, row, probe_info, success=(cat == "verified"))
+            else:
+                bucket["excluded"][cat] += 1
             continue
 
         resolved = resolve_dispatch_quality_outcome(
@@ -1169,7 +1106,6 @@ def _aggregate_internal(
             since_dt=since_dt,
             as_of_dt=as_of_dt,
         )
-        probe_info = _linked_probe(row)
         cat = resolved["category"]
         if probe_info is not None and cat in ("verified", "refuted"):
             # Only a transactionally admitted probe result can contribute to quality.
@@ -1193,11 +1129,19 @@ def _aggregate_internal(
         bkey = (u_id, eff, fam, r_name)
         if row["d_protocol"] == "outcome-v2":
             evidence = v2_evidence[disp_id]
-            if evidence is not None and evidence.compliant is not None:
+            compliant = evidence.compliant if evidence else None
+            probe = probe_by_dispatch.get(disp_id)
+            if (
+                compliant is True and probe is not None and row["settled_decision"] == "rejected"
+                and probe["quality_outcome"] != "refuted"
+            ):
+                # An administrative probe rejection is not an evaluated case.
+                compliant = None
+            if compliant is not None:
                 cb = comp_buckets.setdefault(bkey, {"n": 0, "s": 0, "violations": 0})
                 cb["n"] += 1
-                cb["s"] += int(evidence.compliant)
-                cb["violations"] += int(not evidence.compliant)
+                cb["s"] += int(compliant)
+                cb["violations"] += int(not compliant)
             continue
         ledger_entries = ledger_by_dispatch.get(disp_id, [])
         contract_info = contract_by_dispatch.get(disp_id)

@@ -10,6 +10,7 @@ import unittest
 from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, NotFoundError, ValidationError
 from mao.models import MESSAGE_KINDS
+from tests.dispatch_fixtures import claim_receipt, finish_report, new_dispatch
 
 
 class TestDecisionGates(unittest.TestCase):
@@ -91,7 +92,7 @@ class TestDecisionGates(unittest.TestCase):
             self.store.resolve_gate(gate["gate_id"], "approve")
 
         # Now dispatch succeeds
-        disp = self.store.create_dispatch("T1")
+        disp = new_dispatch(self.store, "T1")
         self.assertEqual(disp["task_id"], "T1")
 
     def test_gate_on_pending_task_restores_pending_or_ready_based_on_deps(self) -> None:
@@ -132,8 +133,7 @@ class TestDecisionGates(unittest.TestCase):
         gate2 = self.store.create_gate("DOWN", "Confirm delete?", options=["yes", "no"], category="deleting")
         self.assertEqual(self.store.get_task("DOWN")["status"], "blocked")
 
-        d_up = self.store.create_dispatch("UP")
-        self.store.record_receipt(d_up["dispatch_id"], "succeeded", "UP complete")
+        finish_report(self.store, new_dispatch(self.store, "UP"))
         # Still blocked because gate2 is open
         self.assertEqual(self.store.get_task("DOWN")["status"], "blocked")
 
@@ -163,12 +163,11 @@ class TestDecisionGates(unittest.TestCase):
         self.assertEqual(self.store.get_task("MULTI")["status"], "ready")
 
         # Complete MULTI -> creating gate on completed task raises ConflictError
-        disp = self.store.create_dispatch("MULTI")
-        self.store.record_receipt(disp["dispatch_id"], "succeeded", "All done")
+        finish_report(self.store, new_dispatch(self.store, "MULTI"))
         with self.assertRaises(ConflictError):
             self.store.create_gate("MULTI", "Late gate?")
 
-    def test_gate_fences_active_workers_and_blocks_succeeded_receipt_while_open(self) -> None:
+    def test_gate_fences_active_workers_and_receipt_cannot_unlock_while_open(self) -> None:
         # 1. Active supervised workers in starting, running, and stalled all refuse create_gate
         for w_status in ("starting", "running", "stalled"):
             with self.subTest(worker_status=w_status):
@@ -176,7 +175,7 @@ class TestDecisionGates(unittest.TestCase):
                 t = self.store.create_task(
                     self.run["run_id"], f"act-{w_status}", self._brief(f"act-{w_status}"), task_id=tid
                 )
-                d = self.store.create_dispatch(tid)
+                d = new_dispatch(self.store, tid, read=True)
                 init_status = "running" if w_status == "stalled" else w_status
                 w = self.store.register_worker(
                     d["dispatch_id"],
@@ -209,7 +208,7 @@ class TestDecisionGates(unittest.TestCase):
             depends_on=["DISP-UP"],
             task_id="DISP-DOWN",
         )
-        d_up = self.store.create_dispatch("DISP-UP")
+        d_up = new_dispatch(self.store, "DISP-UP")
         gate = self.store.create_gate("DISP-UP", "Approve external send?", options=["ok", "no"], category="sending")
         self.assertEqual(self.store.get_task("DISP-UP")["status"], "blocked")
 
@@ -217,107 +216,36 @@ class TestDecisionGates(unittest.TestCase):
         with self.assertRaises(BlockedError):
             self.store.register_worker(
                 d_up["dispatch_id"],
-                adapter="generic",
+                adapter="claude",
                 workdir=t_up["task_dir"],
                 command=["/bin/true"],
                 log_file=str(self.tmp_dir / "disp-up.log"),
                 status="starting",
             )
 
-        # Cannot complete task with succeeded receipt while gate is open
-        with self.assertRaises(BlockedError):
-            self.store.record_receipt(d_up["dispatch_id"], "succeeded", "Bypass gate")
+        receipt = claim_receipt(self.store, d_up["dispatch_id"], "succeeded", "Early worker claim")
+        self.assertEqual(receipt["unblocked_tasks"], [])
         self.assertEqual(self.store.get_task("DISP-UP")["status"], "blocked")
         self.assertEqual(self.store.get_task("DISP-DOWN")["status"], "pending")
-        self.assertFalse(self.store.has_receipt(d_up["dispatch_id"]))
 
         # Resolving gate restores task to 'dispatched' (not 'ready') because created dispatch is current
         res = self.store.resolve_gate(gate["gate_id"], "ok")
         self.assertEqual(res["task_status"], "dispatched")
         self.assertEqual(self.store.get_task("DISP-UP")["status"], "dispatched")
 
-        # Now succeeded receipt succeeds and promotes downstream dependent
-        rcpt_res = self.store.record_receipt(d_up["dispatch_id"], "succeeded", "Approved and done")
-        self.assertEqual(rcpt_res["receipt"]["outcome"], "succeeded")
-        self.assertEqual(self.store.get_task("DISP-UP")["status"], "completed")
+        accepted = finish_report(self.store, d_up)
+        self.assertEqual(accepted["unblocked_tasks"], ["DISP-DOWN"])
         self.assertEqual(self.store.get_task("DISP-DOWN")["status"], "ready")
 
-    def test_resolve_gate_and_stall_recovery_preserve_active_worker_task_status(self) -> None:
-        def _inject_legacy_open_gate(task_id: str, gate_id: str, pre_block_status: str) -> None:
-            conn = sqlite3.connect(str(self.tmp_dir / "state" / "state.db"))
-            conn.execute(
-                "INSERT INTO gates (gate_id, run_id, task_id, category, question, options_json, status, created_at) "
-                "VALUES (?, ?, ?, 'direction', 'Legacy gate?', '[\"ok\"]', 'open', '2026-01-01T00:00:00Z')",
-                (gate_id, self.run["run_id"], task_id),
-            )
-            conn.execute(
-                "UPDATE tasks SET pre_block_status = ?, status = 'blocked' WHERE task_id = ?",
-                (pre_block_status, task_id),
-            )
-            conn.commit()
-            conn.close()
-
-        # 1. Legacy open gate on a 'stalled' worker -> resolve_gate restores 'running' (NOT 'ready')
-        t_st = self.store.create_task(self.run["run_id"], "leg-stalled", self._brief("leg-stalled"), task_id="LEG-STALLED")
-        d_st = self.store.create_dispatch("LEG-STALLED")
-        w_st = self.store.register_worker(
-            d_st["dispatch_id"],
-            adapter="generic",
-            workdir=t_st["task_dir"],
-            command=["/bin/true"],
-            log_file=str(self.tmp_dir / "leg-stalled.log"),
-            status="running",
-        )
-        self.store.claim_worker_stall(w_st["worker_id"])
-        _inject_legacy_open_gate("LEG-STALLED", "gate-leg-stalled", "running")
-
-        res_st = self.store.resolve_gate("gate-leg-stalled", "ok")
-        self.assertEqual(res_st["task_status"], "running")
-        self.assertEqual(self.store.get_task("LEG-STALLED")["status"], "running")
-        self.assertNotIn("LEG-STALLED", [t["task_id"] for t in self.store.ready_tasks(self.run["run_id"])])
-
-        # 2. Legacy open gate on a 'starting' worker -> resolve_gate restores 'dispatched' (NOT 'ready')
-        t_start = self.store.create_task(self.run["run_id"], "leg-start", self._brief("leg-start"), task_id="LEG-START")
-        d_start = self.store.create_dispatch("LEG-START")
-        self.store.register_worker(
-            d_start["dispatch_id"],
-            adapter="generic",
-            workdir=t_start["task_dir"],
-            command=["/bin/true"],
-            log_file=str(self.tmp_dir / "leg-start.log"),
-            status="starting",
-        )
-        _inject_legacy_open_gate("LEG-START", "gate-leg-start", "dispatched")
-
-        res_start = self.store.resolve_gate("gate-leg-start", "ok")
-        self.assertEqual(res_start["task_status"], "dispatched")
-        self.assertEqual(self.store.get_task("LEG-START")["status"], "dispatched")
-
-        # 3. Legacy open gate where pre_block_status='dispatched' but worker reached 'running'
-        t_prom = self.store.create_task(self.run["run_id"], "leg-prom", self._brief("leg-prom"), task_id="LEG-PROM")
-        d_prom = self.store.create_dispatch("LEG-PROM")
-        self.store.register_worker(
-            d_prom["dispatch_id"],
-            adapter="generic",
-            workdir=t_prom["task_dir"],
-            command=["/bin/true"],
-            log_file=str(self.tmp_dir / "leg-prom.log"),
-            status="running",
-        )
-        _inject_legacy_open_gate("LEG-PROM", "gate-leg-prom", "dispatched")
-
-        res_prom = self.store.resolve_gate("gate-leg-prom", "ok")
-        self.assertEqual(res_prom["task_status"], "running")
-        self.assertEqual(self.store.get_task("LEG-PROM")["status"], "running")
-
-        # 4. Stall recovery via progress note, heartbeat, and update_worker repairs drifted 'ready' task -> 'running'
+    def test_stall_recovery_preserves_active_worker_task_status(self) -> None:
+        # Stall recovery via progress note, heartbeat, and update_worker repairs drifted 'ready' task -> 'running'
         for mode in ("note", "heartbeat", "update_worker"):
             with self.subTest(recovery_mode=mode):
                 tid = f"REC-{mode}"
                 t_rec = self.store.create_task(
                     self.run["run_id"], f"rec-{mode}", self._brief(f"rec-{mode}"), task_id=tid
                 )
-                d_rec = self.store.create_dispatch(tid)
+                d_rec = new_dispatch(self.store, tid, read=True)
                 w_rec = self.store.register_worker(
                     d_rec["dispatch_id"],
                     adapter="generic",
@@ -599,137 +527,44 @@ class TestReceiptsAndVerification(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_verify_task_refused_without_receipt(self) -> None:
-        # Before any dispatch
-        with self.assertRaises(ValidationError):
-            self.store.verify_task(self.task["task_id"], status="verified", notes="No proof")
+    def test_legacy_verify_cannot_change_current_claim(self) -> None:
+        disp = new_dispatch(self.store, self.task["task_id"])
+        key = disp["dispatch_id"]
+        claim_receipt(self.store, key, files_changed=["result.md"])
+        for status in ("verified", "internal-only", "unverified"):
+            with self.assertRaisesRegex(ConflictError, "dispatch finish"):
+                self.store.verify_task(self.task["task_id"], status=status)
+            with self.assertRaisesRegex(ConflictError, "dispatch finish"):
+                self.store.verify_receipt(key, status=status)
+        self.assertEqual(self.store.get_receipt(key)["verification_status"], "unverified")
+        self.assertEqual(self.store.get_task(self.task["task_id"])["status"], "dispatched")
 
-        # After dispatch created but no receipt recorded
-        self.store.create_dispatch(self.task["task_id"])
-        with self.assertRaises(ValidationError):
-            self.store.verify_task(self.task["task_id"], status="verified", notes="Still no receipt")
-
-        # internal-only is permitted without receipt
-        t_internal = self.store.verify_task(
-            self.task["task_id"], status="internal-only", notes="Internal scratch"
-        )
-        self.assertEqual(t_internal["verification_status"], "internal-only")
-
-    def test_receipt_payload_worker_done_exactly_once_and_stale_rejection(self) -> None:
-        d1 = self.store.create_dispatch(self.task["task_id"])
-        d2 = self.store.create_dispatch(self.task["task_id"], retry_of=d1["dispatch_id"])
-
-        # Stale dispatch d1 cannot settle task
+    def test_receipt_duplicate_and_stale_attempts_are_rejected(self) -> None:
+        first = new_dispatch(self.store, self.task["task_id"])
+        first_id = first["dispatch_id"]
+        self.store.reject_dispatch(first_id, reason="Fixture rejection")
+        self.store.release_workspace(first["workspace_id"], first_id, first["generation"])
+        second = self.store.create_dispatch(self.task["task_id"], retry_of=first_id)
+        key = second["dispatch_id"]
         with self.assertRaises(ConflictError):
-            self.store.record_receipt(d1["dispatch_id"], "succeeded", "Stale attempt")
-
-        res = self.store.record_receipt(
-            d2["dispatch_id"],
-            "succeeded",
-            "Implemented feature X",
-            files_changed=["src/x.py", "tests/test_x.py"],
-            remaining_work="Add docs follow-up",
-        )
-        rcpt = res["receipt"]
-        msg = res["message"]
-
-        self.assertEqual(rcpt["dispatch_id"], d2["dispatch_id"])
-        self.assertEqual(rcpt["outcome"], "succeeded")
-        self.assertEqual(rcpt["summary"], "Implemented feature X")
-        self.assertEqual(rcpt["files_changed"], ["src/x.py", "tests/test_x.py"])
-        self.assertEqual(rcpt["remaining_work"], "Add docs follow-up")
-        self.assertEqual(rcpt["verification_status"], "unverified")
-
-        # Emitted worker_done message with standardized payload fields
-        self.assertEqual(msg["kind"], "worker_done")
-        self.assertEqual(msg["recipient"], "coordinator")
-        self.assertEqual(msg["dispatch_id"], d2["dispatch_id"])
-        payload = msg["payload"]
-        self.assertEqual(payload["dispatch_id"], d2["dispatch_id"])
-        self.assertEqual(payload["outcome"], "succeeded")
-        self.assertEqual(payload["summary"], "Implemented feature X")
-        self.assertEqual(payload["files_changed"], ["src/x.py", "tests/test_x.py"])
-        self.assertEqual(payload["remaining_work"], "Add docs follow-up")
-
-        # Exactly-once settlement per dispatch
+            claim_receipt(self.store, first_id)
+        claimed = claim_receipt(self.store, key)
         with self.assertRaises(ConflictError):
-            self.store.record_receipt(d2["dispatch_id"], "succeeded", "Duplicate receipt")
+            claim_receipt(self.store, key)
+        self.assertIsNone(claimed["message"])
+        finished = finish_report(self.store, second)
+        self.assertEqual(finished["message"]["payload"]["decision"], "accepted")
+        self.assertEqual(self.store.get_receipt(key)["verification_status"], "verified")
 
-    def test_verify_receipt_and_verify_task_stay_synchronized(self) -> None:
-        disp = self.store.create_dispatch(self.task["task_id"])
-        self.store.record_receipt(disp["dispatch_id"], "succeeded", "Built deliverable")
-
-        # 1. verify_receipt -> updates both receipt and task
-        r_ver = self.store.verify_receipt(
-            disp["dispatch_id"], status="verified", notes="Checked against primary source"
-        )
-        self.assertEqual(r_ver["verification_status"], "verified")
-        self.assertEqual(r_ver["verification_notes"], "Checked against primary source")
-        self.assertIsNotNone(r_ver["verified_at"])
-
-        t_after = self.store.get_task(self.task["task_id"])
-        self.assertEqual(t_after["verification_status"], "verified")
-        self.assertEqual(t_after["verification_notes"], "Checked against primary source")
-
-        # 2. verify_task -> internal-only updates both task and receipt
-        t_int = self.store.verify_task(
-            self.task["task_id"], status="internal-only", notes="Draft only"
-        )
-        self.assertEqual(t_int["verification_status"], "internal-only")
-        self.assertEqual(t_int["verification_notes"], "Draft only")
-        r_int = self.store.get_receipt(disp["dispatch_id"])
-        self.assertEqual(r_int["verification_status"], "internal-only")
-        self.assertEqual(r_int["verification_notes"], "Draft only")
-        self.assertIsNotNone(r_int["verified_at"])
-
-        # 3. verify_task -> unverified clears verified_at and syncs both
-        t_unv = self.store.verify_task(
-            self.task["task_id"], status="unverified", notes="Needs re-check"
-        )
-        self.assertEqual(t_unv["verification_status"], "unverified")
-        self.assertEqual(t_unv["verification_notes"], "Needs re-check")
-        r_unv = self.store.get_receipt(disp["dispatch_id"])
-        self.assertEqual(r_unv["verification_status"], "unverified")
-        self.assertEqual(r_unv["verification_notes"], "Needs re-check")
-        self.assertIsNone(r_unv["verified_at"])
-
-    def test_verify_task_after_reopen_rejects_stale_pre_reopen_receipt(self) -> None:
-        d1 = self.store.create_dispatch(self.task["task_id"])
-        self.store.record_receipt(d1["dispatch_id"], "succeeded", "First deliverable")
-        self.store.verify_task(self.task["task_id"], status="verified", notes="Checked v1")
-        self.assertEqual(self.store.get_receipt(d1["dispatch_id"])["verification_status"], "verified")
-
-        # Reopen task -> clears current_dispatch_id and resets verification_status
-        reopened = self.store.reopen_task(self.task["task_id"], notes="Redo deliverable")
-        self.assertIsNone(reopened["current_dispatch_id"])
-        self.assertEqual(reopened["verification_status"], "unverified")
-
-        # Attempting to verify before a new receipt MUST raise ValidationError (cannot reuse d1's receipt)
-        with self.assertRaises(ValidationError):
-            self.store.verify_task(self.task["task_id"], status="verified", notes="Premature verify")
+    def test_reopen_cannot_reuse_a_receipt_or_seal(self) -> None:
+        old = new_dispatch(self.store, self.task["task_id"])
+        settled = finish_report(self.store, old)
+        self.store.reopen_task(self.task["task_id"], notes="Recompute")
+        fresh = self.store.create_dispatch(self.task["task_id"])
+        with self.assertRaises(ConflictError):
+            self.store.finish_outcome_dispatch(old["dispatch_id"], seal=settled["seal"], notes="Replay old result")
+        self.assertFalse(self.store.has_receipt(fresh["dispatch_id"]))
         self.assertEqual(self.store.get_task(self.task["task_id"])["verification_status"], "unverified")
-
-        # Setting internal-only on reopened task must NOT overwrite historical pre-reopen receipt d1
-        t_int = self.store.verify_task(
-            self.task["task_id"], status="internal-only", notes="Reopened internal note"
-        )
-        self.assertEqual(t_int["verification_status"], "internal-only")
-        d1_rcpt = self.store.get_receipt(d1["dispatch_id"])
-        self.assertEqual(d1_rcpt["verification_status"], "verified")
-        self.assertEqual(d1_rcpt["verification_notes"], "Checked v1")
-
-        # New dispatch d2 without receipt still refuses verify_task(..., 'verified')
-        d2 = self.store.create_dispatch(self.task["task_id"])
-        with self.assertRaises(ValidationError):
-            self.store.verify_task(self.task["task_id"], status="verified", notes="No d2 receipt yet")
-
-        # Recording receipt on d2 allows verifying task and syncs only d2's receipt
-        self.store.record_receipt(d2["dispatch_id"], "succeeded", "Second deliverable")
-        t_v2 = self.store.verify_task(self.task["task_id"], status="verified", notes="Checked v2")
-        self.assertEqual(t_v2["verification_status"], "verified")
-        self.assertEqual(self.store.get_receipt(d2["dispatch_id"])["verification_status"], "verified")
-        self.assertEqual(self.store.get_receipt(d2["dispatch_id"])["verification_notes"], "Checked v2")
-        self.assertEqual(self.store.get_receipt(d1["dispatch_id"])["verification_notes"], "Checked v1")
 
 
 if __name__ == "__main__":
