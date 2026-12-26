@@ -1,4 +1,4 @@
-"""Git snapshots and cumulative merge previews for outcome-v2."""
+"""Git snapshots and cumulative merge previews for outcome workspaces."""
 
 from __future__ import annotations
 

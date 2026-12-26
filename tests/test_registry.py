@@ -6,16 +6,13 @@ from contextlib import closing
 from copy import deepcopy
 import json
 from pathlib import Path
-import sqlite3
 from unittest import mock
 
 from mao import registry
-from mao.db import MaoStore, _SCHEMA_STATEMENTS
-from mao.errors import ConflictError, MaoError, ValidationError
-from mao.models import SCHEMA_VERSION
+from mao.db import MaoStore
+from mao.errors import ConflictError, ValidationError
 from mao.routing_data import effective_node, validate_site
 from mao.selector import plan
-from tests.dispatch_fixtures import archived_dispatch, archived_receipt
 from tests.test_general_routing import RoutingTest
 from tests.test_selector import BUILD, JUDGE, add, pair, requirement
 
@@ -209,61 +206,3 @@ class RegistryTest(RoutingTest):
         self.cli("registry", "delete", "pool", "judge", code=5)
         error = self.cli("pool", "reserve", "judge", "--plan-id", "next", "--adjudication", code=6)
         self.assertEqual(error["details"]["reason"], "wave_cap")
-
-
-class MigrationTest(RoutingTest):
-    def setUp(self):
-        super().setUp()
-        store = MaoStore(self.state)
-        store.create_run("legacy", run_id="run")
-        task = store.create_task("run", "legacy", "TASK.md")
-        archived_dispatch(store, task["task_id"], dispatch_id="existing")
-        archived_receipt(store, "existing", "succeeded", "legacy receipt")
-        store.create_pool("old", 2)
-        store.reserve_pool("old", "plan")
-        self.copy = self.root / "copy"
-        self.copy.mkdir()
-        self.db = self.copy / "state.db"
-        with closing(sqlite3.connect(store.db_path)) as original, closing(sqlite3.connect(self.db)) as conn:
-            original.backup(conn)
-            conn.executescript("""
-                DROP TABLE routing_units;
-                DROP TABLE routing_site;
-                DROP TABLE capability_profiles;
-                DROP TABLE runtime_nodes;
-                DROP TABLE pool_policies;
-                PRAGMA user_version=8;
-            """)
-            self.rows = {name: conn.execute(f"SELECT * FROM {name}").fetchall()
-                         for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
-    def test_upgrade_v8_copy_preserves_rows_and_defaults(self):
-        for _ in range(2):
-            store = MaoStore(self.copy)
-            pool = store.get_pool("old")
-            self.assertEqual((pool["scarcity"], pool["reserve_floor"], pool["active_units"]), ("low", 0, 1))
-            self.assertTrue(store.reserve_pool("old", "plan")["replayed"])
-            with closing(sqlite3.connect(self.db)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
-                self.assertFalse(conn.execute("PRAGMA foreign_key_check").fetchall())
-                for name, rows in self.rows.items():
-                    self.assertEqual(conn.execute(f"SELECT * FROM {name}").fetchall(), rows)
-
-    def test_v9_rollback_on_incomplete_or_invalid_foreign_keys(self):
-        partial = tuple(sql for sql in _SCHEMA_STATEMENTS if "CREATE TABLE IF NOT EXISTS routing_units" not in sql)
-        with mock.patch("mao.db._SCHEMA_STATEMENTS", partial), self.assertRaises(MaoError):
-            MaoStore(self.copy)
-        info = MaoStore.inspect_upgrade_conflicts(self.copy)
-        self.assertEqual(info["schema_version"], 8)
-        self.assertEqual(len(info["missing_tables"]), 5)
-        with closing(sqlite3.connect(self.db)) as conn:
-            conn.execute("UPDATE pool_reservations SET pool_id='unknown'")
-            conn.commit()
-        with self.assertRaises(MaoError):
-            MaoStore(self.copy)
-        with closing(sqlite3.connect(self.db)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
-            conn.execute("UPDATE pool_reservations SET pool_id='old'")
-            conn.commit()
-        self.state = self.copy
-        self.assertEqual(self.cli("db", "recover-upgrade")["schema_version"], SCHEMA_VERSION)

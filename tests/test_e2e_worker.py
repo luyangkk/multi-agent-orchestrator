@@ -47,7 +47,8 @@ class WorkerWorkflowTest(RoutingTest):
         args = self._start_args("--request-id", "worker-launch", "--wait")
         launch = self.cli(*args)
         dispatch_id = launch["dispatch"]["dispatch_id"]
-        self.assertEqual(launch["dispatch"]["protocol"], "outcome-v2")
+        self.assertNotIn("protocol", launch["dispatch"])
+        self.assertTrue(launch["dispatch"]["spec_sha"])
         self.assertEqual(self.cli(*args)["dispatch"]["dispatch_id"], dispatch_id)
         archived = self.store.get_receipt(dispatch_id)
         self.assertEqual(archived["verification_status"], "unverified")
@@ -63,7 +64,8 @@ class WorkerWorkflowTest(RoutingTest):
 
     def test_existing_dispatch_reuses_frozen_task_spec(self):
         dispatch = self.cli("dispatch", "create", "--task", "writer", "--request-id", "prepare")
-        self.assertEqual(dispatch["protocol"], "outcome-v2")
+        self.assertNotIn("protocol", dispatch)
+        self.assertTrue(dispatch["spec_sha"])
         spec = self.store.get_task_spec("writer")["spec"]
         spec["workspace"]["ref"] = "new-workspace"
         self.store.set_task_spec("writer", spec)
@@ -74,13 +76,9 @@ class WorkerWorkflowTest(RoutingTest):
 
     def test_removed_protocol_rejected_at_all_start_surfaces(self):
         self.cli("dispatch", "create", "--task", "writer", "--protocol", "one-v1", code=2)
+        self.cli("dispatch", "create", "--task", "writer", "--protocol", "outcome-v2", code=2)
         self.cli(*self._start_args("--protocol", "one-v1"), code=2)
-        with self.assertRaisesRegex(ConflictError, "--state-dir"):
-            self.store.create_dispatch("writer", protocol="one-v1")
-        with self.assertRaisesRegex(ConflictError, "--state-dir"):
-            self.store.start_dispatch_and_worker(
-                "writer", protocol="one-v1", build_worker_kwargs=lambda _: self.fail("Old launch was invoked"),
-            )
+        self.cli("dispatch", "one", "--demo", code=2)
         self.assertEqual(self.store.list_dispatches(task_id="writer"), [])
 
     def test_missing_receipt_leaves_an_unverified_attempt(self):

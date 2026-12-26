@@ -125,9 +125,9 @@ python3 -m unittest tests.test_workflow_benchmark.BenchmarkTests.test_four_arm_l
 
 This offline check uses the same two synthetic ledgers, acceptance criteria,
 blind auditor, and worker time limits in four arms. The legacy arm passes a plain
-brief to `dispatch one`; compile-only passes a compiled task brief to that same
-path, without model planning or controller orchestration. The other arms use
-fixed parallel and adaptive planning through `workflow benchmark`. The four-arm
+brief to a single-task `outcome` worker; compile-only passes a compiled task
+brief to that same path, without model planning or controller orchestration. The
+other arms use fixed parallel and adaptive planning through `workflow benchmark`. The four-arm
 check is a test harness; the benchmark CLI still compares controller policies.
 
 All four reports must pass the blind check. The fake worker waits four seconds

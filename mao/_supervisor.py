@@ -16,7 +16,7 @@ import sys
 import time
 from typing import Any
 
-from mao import outcome, outcome_git
+from mao import outcome_git
 from mao.adapters import assert_distinct_launch_paths, launch_paths
 from mao.db import MaoStore
 from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
@@ -272,7 +272,6 @@ def terminate_process_group(
 
 
 def local_worker_receipt_file(store: MaoStore, worker: dict[str, Any], dispatch: dict[str, Any]) -> str | None:
-    outcome.require_current_protocol(dispatch["protocol"])
     launch = store.get_worker_launch_spec(worker["worker_id"])
     return launch["receipt_file"] if launch is not None else None
 
@@ -596,7 +595,6 @@ def reconcile_stranded_worker(
         ):
             return {"reconciled": False, "worker": worker, "dispatch": disp}
 
-        outcome.require_current_protocol(disp["protocol"])
         if worker["status"] == "exited" and worker["termination_reason"] not in (
             "spawn_failed", "startup_timeout", "supervisor_crashed",
         ):
@@ -620,8 +618,7 @@ def reconcile_stranded_worker(
 def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     """Load the launch spec, run and supervise the worker process, and settle state on exit."""
     store = MaoStore(state_dir)
-    dispatch = store.get_dispatch(store.get_worker(worker_id)["dispatch_id"])
-    outcome.require_current_protocol(dispatch["protocol"])
+    store.get_dispatch(store.get_worker(worker_id)["dispatch_id"])
     try:
         spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
         with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:

@@ -17,10 +17,8 @@ from unittest import mock
 
 from mao.contract_runner import OUTPUT_LIMIT
 from mao.contracts import _in_window
-from mao.db import MaoStore, _SCHEMA_STATEMENTS
-from mao.errors import MaoError
-from mao.models import SCHEMA_VERSION
-from tests.dispatch_fixtures import archived_dispatch, archived_receipt, new_dispatch
+from mao.db import MaoStore
+from tests.dispatch_fixtures import claim_receipt, new_dispatch
 from tests.test_general_routing import RoutingTest
 
 
@@ -173,7 +171,7 @@ class ContractTest(RoutingTest):
         nested.mkdir(parents=True)
         (nested / "accept").touch()
         self.create(protected_paths=["tests/unit/accept"])
-        archived_dispatch(self.store, self.task, dispatch_id="author")
+        new_dispatch(self.store, self.task, dispatch_id="author")
         time.sleep(0.02)
         shutil.rmtree(nested.parent)
         for expected in ("missing", "not_directory"):
@@ -213,11 +211,11 @@ class ContractTest(RoutingTest):
         time.sleep(.6)
         self.assertFalse((self.work / "escaped").exists())
 
-    def test_protected_tamper_during_archived_dispatch_is_a_violation(self):
+    def test_protected_tamper_during_dispatch_is_a_violation(self):
         self.create()
-        archived_dispatch(self.store, self.task, dispatch_id="author")
+        new_dispatch(self.store, self.task, dispatch_id="author")
         self.protected.write_text("changed")
-        archived_receipt(self.store, "author", "succeeded", "work")
+        claim_receipt(self.store, "author", "succeeded", "work")
         evidence = self.verify("--dispatch", "author")
         self.assertEqual(evidence["verdict"], "refuted")
         self.assertTrue(evidence["protected_paths"][0]["attributable"])
@@ -227,7 +225,7 @@ class ContractTest(RoutingTest):
         self.assertIn(evidence["evidence_hash"], ledger[0]["reason"])
 
     def test_protected_deletion_in_open_window(self):
-        archived_dispatch(self.store, self.task, dispatch_id="bound")
+        new_dispatch(self.store, self.task, dispatch_id="bound")
         self.create("--dispatch", "bound")
         self.protected.unlink()
         result = self.verify()
@@ -236,10 +234,11 @@ class ContractTest(RoutingTest):
         self.assertEqual(self.store.list_failures()[0]["failure_class"], "CONTRACT_VIOLATION")
 
     def test_post_dispatch_change_is_not_a_violation(self):
-        archived_dispatch(self.store, self.task, dispatch_id="bound")
+        new_dispatch(self.store, self.task, dispatch_id="bound")
         self.create("--dispatch", "bound")
         self.verify("--dispatch", "other", code=2)
-        archived_receipt(self.store, "bound", "succeeded", "work")
+        claim_receipt(self.store, "bound", "succeeded", "work")
+        self.store.reject_dispatch("bound", reason="finished fixture")
         time.sleep(0.02)
         self.protected.write_text("edited by reviewer")
         result = self.verify()
@@ -261,10 +260,15 @@ class ContractTest(RoutingTest):
 
     def test_non_vacuous_failure_and_ledger_are_atomic(self):
         self.create()
-        other = self.store.create_task("run", "other", "TASK.md")["task_id"]
-        archived_dispatch(self.store, other, dispatch_id="wrong")
+        other_dir = self.root / "other-task"
+        other_dir.mkdir()
+        (other_dir / "TASK.md").write_text("Other brief")
+        other = self.store.create_task("run", "other", str(other_dir / "TASK.md"))["task_id"]
+        wrong = new_dispatch(self.store, other, dispatch_id="wrong")
         self.verify("--dispatch", "wrong", code=2)
-        archived_dispatch(self.store, self.task, dispatch_id="bound")
+        self.store.reject_dispatch("wrong", reason="fixture")
+        self.store.release_workspace(wrong["workspace_id"], "wrong", wrong["generation"])
+        new_dispatch(self.store, self.task, dispatch_id="bound")
         with mock.patch.object(MaoStore, "_insert_failure_conn", side_effect=sqlite3.OperationalError):
             self.verify("--dispatch", "bound", code=1)
         self.assertIsNone(self.cli("contract", "show", "first")["evidence"])
@@ -405,7 +409,7 @@ class ContractTest(RoutingTest):
             "Path('done').exists() or sys.exit(1); Path('accept.py').write_text('check edit')"
         )
         self.create(checks=[edit, check()])
-        archived_dispatch(self.store, self.task, dispatch_id="author")
+        new_dispatch(self.store, self.task, dispatch_id="author")
         self.done.touch()
         result = self.verify("--dispatch", "author")
         self.assertEqual(result["verdict"], "unverified")
@@ -426,51 +430,3 @@ class ContractTest(RoutingTest):
         with mock.patch("mao.contracts.snapshot", side_effect=PermissionError):
             self.assertEqual(self.cli("contract", "recheck", "first")["verdict"], "unverified")
         self.assertEqual(self.cli("contract", "recheck", "first")["verdict"], "unverified")
-
-
-class ContractMigrationTest(RoutingTest):
-    def setUp(self):
-        super().setUp()
-        store = MaoStore(self.state)
-        store.create_run("legacy", run_id="run")
-        task = store.create_task("run", "task", "TASK.md")
-        archived_dispatch(store, task["task_id"], dispatch_id="old")
-        archived_receipt(store, "old", "succeeded", "existing receipt")
-        store.record_failure("INFRA", "legacy", dispatch_id="old")
-        store.create_pool("existing", 1)
-        store.reserve_pool("existing", "reserved")
-        self.db = store.db_path
-        with closing(sqlite3.connect(self.db)) as conn:
-            conn.executescript("""
-                DROP TABLE contract_evidence;
-                DROP TABLE contracts;
-                PRAGMA user_version = 7;
-            """)
-            self.rows = {
-                table: conn.execute(f"SELECT * FROM {table}").fetchall()
-                for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            }
-
-    def assert_upgraded(self):
-        with closing(sqlite3.connect(self.db)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
-            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-            for table, rows in self.rows.items():
-                self.assertEqual(conn.execute(f"SELECT * FROM {table}").fetchall(), rows)
-        self.assertTrue(MaoStore.inspect_upgrade_conflicts(self.state)["already_current"])
-
-    def test_v7_preserves_all_rows_and_is_idempotent(self):
-        MaoStore(self.state)
-        self.assert_upgraded()
-        MaoStore(self.state)
-        self.assert_upgraded()
-
-    def test_v7_failure_rolls_back_before_stamp_then_recovery_succeeds(self):
-        partial = tuple(sql for sql in _SCHEMA_STATEMENTS if "idx_contract_evidence" not in sql)
-        with mock.patch("mao.db._SCHEMA_STATEMENTS", partial), self.assertRaises(MaoError):
-            MaoStore(self.state)
-        info = MaoStore.inspect_upgrade_conflicts(self.state)
-        self.assertEqual(info["schema_version"], 7)
-        self.assertEqual(info["missing_tables"], ["contract_evidence", "contracts"])
-        self.cli("db", "recover-upgrade")
-        self.assert_upgraded()

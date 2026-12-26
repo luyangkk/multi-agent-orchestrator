@@ -42,7 +42,7 @@ test, or conclusion is correct.
 
 The coordinator can feed unresolved criterion IDs and notes into a bounded
 revision request. An independent reviewer still reproduces the checks and uses
-the normal outcome-v2 evidence and seal. This feedback path does not call models,
+the normal outcome evidence and seal. This feedback path does not call models,
 fetch sources, start workers, or change the database.
 
 ## Further Improvements Worth Evaluating

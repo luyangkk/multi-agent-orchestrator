@@ -515,7 +515,7 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         )
         self.assertFalse(rec_unres["replayed"])
 
-    def test_q3_readonly_plan_preview_no_db_creation_or_v10_migration(self):
+    def test_q3_readonly_plan_preview_no_db_creation_or_migration(self):
         # 1. Absent state dir: read-only plan preview fails clearly without creating dir or state.db.
         absent_dir = self.root / "absent-state-dir"
         saved_state = self.state
@@ -527,32 +527,37 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         finally:
             self.state = saved_state
 
-        # 2. Unupgraded v10 DB: read-only plan preview fails clearly and NEVER migrates v10 -> v11.
+        # 2. Unupgraded v14 DB: read-only plan preview fails clearly and NEVER migrates v14 -> v16.
+        v14_dir = self.root / "v14-ro-check"
+        v14_dir.mkdir()
+        v14_db = v14_dir / "state.db"
+        with closing(sqlite3.connect(self.store.db_path)) as src, closing(sqlite3.connect(v14_db)) as dst:
+            src.backup(dst)
+            dst.execute("PRAGMA user_version = 14")
+            dst.commit()
+        self.state = v14_dir
+        try:
+            err_upg = self.cli("probe", "plan", "--unit", "cheap-writer", code=1)
+            self.assertEqual(err_upg["details"]["reason"], "upgrade_required")
+            with closing(sqlite3.connect(v14_db)) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 14)
+        finally:
+            self.state = saved_state
+
+        # 3. Pre-v12 legacy DB: read-only plan preview rejects with legacy_dispatch_protocol without mutating DB.
         v10_dir = self.root / "v10-ro-check"
         v10_dir.mkdir()
         v10_db = v10_dir / "state.db"
         with closing(sqlite3.connect(self.store.db_path)) as src, closing(sqlite3.connect(v10_db)) as dst:
             src.backup(dst)
-            dst.executescript(
-                """
-                DROP TABLE worktree_claims;
-                DROP TABLE worktrees;
-                DROP TABLE probe_drift_events;
-                DROP TABLE probe_baselines;
-                DROP TABLE probe_results;
-                DROP TABLE probe_runs;
-                DROP TABLE probe_suites;
-                PRAGMA user_version = 10;
-                """
-            )
+            dst.execute("PRAGMA user_version = 10")
+            dst.commit()
         self.state = v10_dir
         try:
-            err_upg = self.cli("probe", "plan", "--unit", "cheap-writer", code=1)
-            self.assertEqual(err_upg["details"]["reason"], "upgrade_required")
+            err_legacy = self.cli("probe", "plan", "--unit", "cheap-writer", code=5)
+            self.assertEqual(err_legacy["details"]["reason"], "legacy_dispatch_state")
             with closing(sqlite3.connect(v10_db)) as conn:
                 self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
-                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                self.assertNotIn("probe_suites", tables)
         finally:
             self.state = saved_state
 
@@ -734,7 +739,7 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.store.set_task_spec(task["task_id"], spec)
         dispatch = self.cli(
             "worker", "start", "--task", task["task_id"], "--agent", "codex", "--binary", str(binary),
-            "--protocol", "outcome-v2", "--workspace-id", name, "--wait",
+            "--workspace-id", name, "--wait",
         )["dispatch"]
         args = ("probe", "record", "--dispatch", dispatch["dispatch_id"], "--unit", "cheap-writer",
                 "--case", case_id, "--probe-run", probe_run_id)
@@ -951,8 +956,8 @@ class ProbeSuiteAndPolicyTest(RoutingTest):
         self.assertEqual(self._round2_set("f1-base", "verified", count=2, **options)["status"],
                          "baseline_established")
         self._round2_record("f1-direct", 0, "refuted", **options)
-        self.rebuild_draft_table(self.store, "probe_results", "drift_policy_json")
-        self.store = MaoStore(self.state)
+        with self.store._connect(write=True) as conn:
+            conn.execute("UPDATE probe_results SET drift_policy_json = NULL WHERE probe_run_id = 'f1-direct'")
         with self.assertRaises(ConflictError) as error:
             self._round2_record("f1-direct", 1, "refuted", **options)
         self.assertEqual(error.exception.details["reason"], "probe_drift_policy_unknown")

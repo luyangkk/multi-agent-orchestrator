@@ -14,7 +14,6 @@ import threading
 import time
 from typing import Any, Callable
 
-from mao import outcome
 from mao._supervisor import (
     _safe_getpgid,
     ingest_receipt_file_if_present,
@@ -128,7 +127,7 @@ def compute_worker_next_action(
         return ["mao", "worker", "read", worker_id]
     if (
         status in TERMINAL_WORKER_STATUSES and liveness == "exited" and not group_alive and not term_pending
-        and dispatch and dispatch.get("protocol") == "outcome-v2" and dispatch["status"] not in ("completed", "failed")
+        and dispatch and dispatch["status"] not in ("completed", "failed")
     ):
         if status == "exited" and worker["exit_code"] == 0 and worker["termination_reason"] == "normal_exit":
             return ["mao", "outcome", "show", worker["dispatch_id"]]
@@ -293,8 +292,6 @@ class WorkerManager:
         retry_of: str | None = None,
         change_summary: str = "",
         dispatch_id: str | None = None,
-        protocol: str = "outcome-v2",
-        _offline_demo: bool = False,
         spec_version: int | None = None,
         workspace_id: str | None = None,
         binary: str | None = None,
@@ -326,15 +323,14 @@ class WorkerManager:
         if dispatch_id is not None:
             dispatch_id = validate_safe_id(dispatch_id, "dispatch_id")
 
-        outcome.require_current_protocol(protocol)
         if host != "local" or env_path is not None:
             raise ValidationError("Use dispatch ssh for managed remote report execution")
         if worktree_id is not None:
             raise ValidationError("Bind a coding TaskSpec and registered git_worktree workspace")
         if dangerously_skip_permissions:
-            raise SafetyError("outcome-v2 does not allow skipping worker permissions")
+            raise SafetyError("Managed dispatch does not allow skipping worker permissions")
         if override_prior_worker:
-            raise ValidationError("outcome-v2 requires confirmed prior worker exit")
+            raise ValidationError("Managed dispatch requires confirmed prior worker exit")
 
         binding = None
         if dispatch_id is not None:
@@ -343,7 +339,6 @@ class WorkerManager:
             except NotFoundError:
                 pass
             else:
-                outcome.require_current_protocol(binding["protocol"])
                 if self.store.get_ssh_dispatch_link(dispatch_id) is not None:
                     raise ConflictError("Resume this dispatch through its recorded SSH request")
                 if binding["task_id"] != task_id:
@@ -354,9 +349,6 @@ class WorkerManager:
                     raise ConflictError("Existing dispatch requires its frozen workspace")
 
         task = self.store.get_task(task_id)
-        if binding is None:
-            with self.store._connect() as conn:
-                self.store._require_current_run_conn(conn, task["run_id"])
         if binding is not None:
             spec_version, workspace_id = binding["spec_version"], binding["workspace_id"]
         frozen = self.store.get_task_spec(task_id, spec_version)
@@ -391,9 +383,8 @@ class WorkerManager:
                 dangerously_skip_permissions=dangerously_skip_permissions, timeout_sec=timeout_sec,
                 stall_timeout_sec=stall_timeout_sec, binary=binary, command_template=command_template,
                 env_path=env_path, validate_brief_exists=validate_brief, open_gates=open_gates,
-                prompt_prefix=prompt_prefix, launch_token=disp.get("launch_token"), protocol=protocol,
+                prompt_prefix=prompt_prefix, launch_token=disp.get("launch_token"),
                 outcome_binding_hash=disp.get("launch_spec_hash"),
-                _offline_demo=_offline_demo,
             )
 
         # Validate adapter, brief existence, SSH host safety, and permission gates BEFORE
@@ -481,7 +472,6 @@ class WorkerManager:
             change_summary=change_summary,
             dispatch_id=dispatch_id,
             override_prior_worker=override_prior_worker,
-            protocol=protocol,
             spec_version=spec_version,
             workspace_id=workspace_id,
             on_before_commit=_before_commit if on_before_worker_commit else None,
@@ -512,7 +502,7 @@ class WorkerManager:
         try:
             assert_distinct_launch_paths(launch_paths(supervisor_payload))
             ensure_private_dir(specs_dir, reject_symlink=True)
-            if spec.protocol == "outcome-v2" and "workspace-write" in spec.descriptor.capabilities:
+            if "workspace-write" in spec.descriptor.capabilities:
                 protocol_dir = Path(spec.receipt_file).parent
                 ensure_private_dir(protocol_dir.parent, reject_symlink=True)
                 protocol_dir.mkdir(mode=0o700)
@@ -698,9 +688,7 @@ class WorkerManager:
                 worker["status"] not in ACTIVE_WORKER_STATUSES
                 and dispatch["status"] in TERMINAL_DISPATCH_STATUSES
             )
-            finished_running = settled or (
-                dispatch.get("protocol") == "outcome-v2" and worker["status"] in TERMINAL_WORKER_STATUSES
-            )
+            finished_running = settled or worker["status"] in TERMINAL_WORKER_STATUSES
             term_pending = bool(worker.get("termination_pending"))
             group_alive = bool(ref["pid_alive"] or ref["pgid_alive"])
             local_cleanup_pending = bool(
@@ -775,7 +763,6 @@ class WorkerManager:
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
-        outcome.require_current_protocol(self.store.get_dispatch(dispatch_id)["protocol"])
         is_local = worker["host"] == "local"
 
         log_exists, log_size_opt, log_mtime = _stat_file(
@@ -1513,7 +1500,6 @@ class WorkerManager:
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
-        outcome.require_current_protocol(self.store.get_dispatch(dispatch_id)["protocol"])
         is_remote = worker["host"] != "local"
         remote_warning = (
             f"Stopped local SSH session for remote host {worker['host']!r}; "
@@ -1672,7 +1658,6 @@ class WorkerManager:
         worker = self.store.get_worker(worker_or_dispatch_id)
         worker_id = worker["worker_id"]
         dispatch_id = worker["dispatch_id"]
-        outcome.require_current_protocol(self.store.get_dispatch(dispatch_id)["protocol"])
         now = utc_now_iso()
         warning = (
             "Dispatch fenced and settled as abandoned without terminating the underlying "

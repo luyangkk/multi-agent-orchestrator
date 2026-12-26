@@ -20,7 +20,7 @@ mao CLI ◄──► .mao/state.db (SQLite) ──► Headless Workers (claude |
 Trust Invariant:  Claim (Receipt) ≠ Observation ≠ Review ≠ Settlement (Coordinator finish)
 ```
 
-A worker's completion receipt is only a claim—never acceptance. Workers cannot self-sign, a missing receipt leaves a dispatch `unverified` (except the explicit `outcome-v2` Codex `read-only` path), and high-risk actions (`spending`, `sending`, `deleting`, widening `permissions`, or choosing between materially different `direction`s) require explicit user approval.
+A worker's completion receipt is only a claim—never acceptance. Workers cannot self-sign, a missing receipt leaves a dispatch `unverified` (except the explicit Codex `read-only` path), and high-risk actions (`spending`, `sending`, `deleting`, widening `permissions`, or choosing between materially different `direction`s) require explicit user approval.
 
 ## Installation
 
@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.3.1`. Verify that `capabilities` includes `one-v2` before using outcome-v2. `--version --json` works before any state database exists.
+To pin this release, use `mao-orchestrator==0.3.1`. Verify that `capabilities` includes `outcome`. `--version --json` works before any state database exists.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -53,59 +53,67 @@ npx skills add luyangkk/multi-agent-orchestrator@v0.3.1 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
-`npx` installs the skill. Agents must ask for explicit approval before installing or upgrading the CLI. If an existing entry point lacks `one-v2`, use a matching source checkout or a separately approved upgrade. To use the skill for the quickstart below, copy `skills/mao` from the same source checkout into your agent's skills directory.
+`npx` installs the skill. Agents must ask for explicit approval before installing or upgrading the CLI. If an existing entry point lacks `outcome`, use a matching source checkout or a separately approved upgrade. To use the skill for the quickstart below, copy `skills/mao` from the same source checkout into your agent's skills directory.
 
 ### Upgrading dispatch state
 
-All new dispatches use `outcome-v2`. Existing v2 attempts can continue and replay with their frozen TaskSpec. For runs that contain an earlier `one-v1` attempt, keep the existing state directory for inspecting its dispatches and receipts. Create a fresh run with a new `--state-dir` for further execution. Historical receipts retain their recorded status.
+All dispatches use frozen TaskSpec and outcome settlement. Existing schema v12–v15 outcome state directories upgrade in place to v16 (dropping the legacy `protocol` column). Legacy pre-v12 or `one-v1` state directories are refused on open and require a new `--state-dir`.
 
 ## Quickstart (5 Minutes)
 
-### 1. Run the offline demo (no API key or model call)
+### 1. Create a run, task, TaskSpec, and workspace
 
-Use this source checkout for the sealed demo. The published v0.3.1 demo uses the earlier receipt flow.
+After approving scope and permissions and preparing the agent CLI (`claude`, `agy`, or `codex`), create a task directory with a `TASK.md` brief and bind the portable `report` TaskSpec:
 
 ```bash
-./bin/mao dispatch one --demo --state-dir .mao-one-demo --json
+export MAO_STATE_DIR=.mao
+TASK_DIR="$PWD/tasks/sort-sum"
+mkdir -p "$TASK_DIR"
+cat <<'EOF' > "$TASK_DIR/TASK.md"
+In result.md, sort 9, 2, 5 ascending and compute their sum. Use no external sources.
+EOF
+
+mao run create --name "local-report" --json
+mao task create --run "$RUN_ID" --slug sort-sum --brief "$TASK_DIR/TASK.md" \
+  --result-file "$TASK_DIR/result.md" --json
+mao task profile render report --workspace-id sort-sum > "$TASK_DIR/spec.json"
+mao task spec set "$TASK_ID" --file "$TASK_DIR/spec.json" --json
+mao workspace register sort-sum --kind task_dir --root "$TASK_DIR" --json
 ```
 
-The fixed local Python worker writes `result.md`, a completion receipt, and a separate outcome declaration. It makes no model call and leaves the dispatch `unverified`. Save `state_dir`, `dispatch_id`, and `result_file` from the output.
-
-### 2. Independently verify and accept
-
-Use the same CLI entry point, state directory, and dispatch ID for every step (replace `mao` below with `./bin/mao` for a source run). Follow `next_command` to ingest the declaration, then observe the deliverable:
+### 2. Launch the worker
 
 ```bash
-mao --state-dir "$STATE_DIR" outcome ingest "$DISPATCH_ID" --json
-mao --state-dir "$STATE_DIR" outcome observe "$DISPATCH_ID" --json
-mao --state-dir "$STATE_DIR" outcome show "$DISPATCH_ID" --json
+mao worker start --task "$TASK_ID" --agent claude --workspace-id sort-sum \
+  --request-id local-report-01 --wait --json
 ```
 
-Check the observed artifact against the task before recording an independent verdict. For the demo, check that `result.md` reads `# MAO demo result` followed by `The local worker completed the offline demo.`, and that the observation lists only that deliverable. Use the `subject_digest` from `outcome show`, then read the `candidate_seal` after review:
+Writable outcome tasks require a managed adapter (`claude`, `agy`, or `codex`). Reuse the same `--request-id` after an uncertain launch. The worker writes `result.md`, a token-bound receipt, and a separate outcome declaration, leaving the dispatch `unverified`.
+
+### 3. Independently verify and accept
+
+Use the same state directory and returned `dispatch_id` for every step:
 
 ```bash
-mao --state-dir "$STATE_DIR" outcome review "$DISPATCH_ID" --check review \
+mao outcome ingest "$DISPATCH_ID" --json
+mao outcome observe "$DISPATCH_ID" --json
+mao outcome show "$DISPATCH_ID" --json
+```
+
+Inspect `result.md` and the observation before recording an independent verdict using the `subject_digest` from `outcome show`, then read the updated `candidate_seal`:
+
+```bash
+mao outcome review "$DISPATCH_ID" --check review \
   --subject-digest "$SUBJECT_DIGEST" --reviewer "$REVIEWER_ID" --verdict pass \
-  --notes "Read result.md and compared it against the expected demo report" --json
-mao --state-dir "$STATE_DIR" outcome show "$DISPATCH_ID" --json
-mao --state-dir "$STATE_DIR" dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" \
+  --notes "Read result.md and verified the sorted list and sum" --json
+mao outcome show "$DISPATCH_ID" --json
+mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" \
   --notes "Accepted after independent review" --json
 ```
 
 The worker cannot sign off on its own dispatch. A receipt, exit 0, or `--wait` alone never accepts a result.
 
-### 3. Launch a real local task
-
-After approving scope and permissions and preparing the agent CLI, use the same `report` workflow:
-
-```bash
-mao dispatch one --protocol outcome-v2 --agent claude --request-id local-report-01 --wait --json \
-  --text "In result.md, sort 9, 2, 5 ascending and compute their sum. Use no external sources."
-```
-
-`dispatch one` defaults to `outcome-v2` on this checkout. The explicit flag also selects it on v0.3.1. Use `--text-file` for a longer brief, and `--agent agy` or `--agent codex` to use another managed adapter. Writable v2 tasks require a managed adapter. Reuse the same request ID after an uncertain launch. If the worker is still running or the wait times out, follow `next_command` to inspect its status.
-
-See [Workflows](docs/workflows.md) for Git delivery, effects, and running on a remote execution host.
+See [Workflows](docs/workflows.md) for Git worktrees, effects, multi-task DAGs, and managed SSH reports.
 
 ## Core Concepts
 
@@ -115,7 +123,7 @@ See [Workflows](docs/workflows.md) for Git delivery, effects, and running on a r
 | :--- | :--- |
 | **Run** | Named orchestration session tracking status and DAG convergence. |
 | **Task & DAG** | Written brief (`TASK.md`), isolated task directory, deliverable path, and cycle-checked dependencies. |
-| **Dispatch** | Immutable execution attempt with `retry_of` chains and circuit breaker; always read the returned `dispatch_id` (the `one` path and explicit `--dispatch-id` use different ID shapes). |
+| **Dispatch** | Immutable execution attempt with `retry_of` chains and circuit breaker; always read the returned `dispatch_id`. |
 | **Worker** | Headless process supervised by MAO on its execution host. Local launches support `claude`, `agy`, `codex`, and `generic`. Managed SSH report launches support `claude`, `agy`, and `codex`. |
 | **Decision Gate** | Explicit approval checkpoint for `spending`, `sending`, `deleting`, `permissions`, or `direction` choices. |
 | **Receipt** | Worker-side completion claim (`outcome`, `summary`, `files_changed`); missing receipt = `unverified`. |
@@ -129,7 +137,7 @@ The portable `report` TaskSpec handles local written deliverables. For a Git wor
 - **Independent verification & acceptance contracts**: Strict boundary between claim, observation, review, and settlement; no worker self-signing; hash-sealed immutable contracts with three-state verdicts and post-check drift detection.
 - **DAG orchestration, decision gates & recovery**: Cycle-rejected task DAGs, explicit approval gates for high-impact actions, retry chains with 3-strike circuit breaking, detached crash/stall recovery, passive progress notes, and `--request-id` idempotency.
 - **Adaptive workflow suggestions (`workflow-v1`, source checkout)**: Contract-preserving model intake, five bounded collaboration patterns, validated model-proposed DAGs, role-local context manifests, and budgeted local replanning. Generates task bundles without launching models, changing state, or bypassing independent acceptance. See [Adaptive Workflows](docs/adaptive-workflows.md).
-- **Multi-file & Git worktree delivery**: Per-task isolated directories plus opt-in local Git worktree single-writer claims, safe cleanup, and `outcome-v2` merge-check previews.
+- **Multi-file & Git worktree delivery**: Per-task isolated directories plus opt-in local Git worktree single-writer claims, safe cleanup, and outcome merge-check previews.
 - **Controlled effects with independent readback**: External side effects follow `intent → gate → execute → readback → reconcile`; partial, unknown, or in-flight effects block settlement.
 - **Evidence-based routing & zero-dependency SSH runtime**: Pure Python 3.9+ standard library and SQLite with no daemon; non-interactive SSH placement; declarative capability/quota/node registry and deterministic `plan` selector (no hardcoded vendor rankings); global `--json`.
 
@@ -139,17 +147,18 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 
 | Command | Purpose |
 | :--- | :--- |
-| `mao --version --json` | Report version and capabilities (`one-v2`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`) without opening state DB |
+| `mao --version --json` | Report version and capabilities (`outcome`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`) without opening state DB |
 | `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows and context packages without launching workers |
 | `mao workflow register\|observe\|advance\|reconcile\|watch` | Opt-in atomic registration/replanning, database-derived status, and bounded monitoring; no automatic launch |
 | `mao workflow run --execute` | Explicit contract-bound automatic planning, routed workers, independent checks and bounded repairs; see [authorized automatic workflows](docs/autonomous-workflows.md) |
 | `mao workflow benchmark --execute` | Run an explicitly approved comparison matrix with equal configured limits and an independent auditor; see [workflow benchmark](docs/workflow-benchmark.md) |
 | `mao preflight --json` | Check local CLI paths, versions, login hints, and headless modes |
-| `mao dispatch one --demo --state-dir .mao-one-demo --json` | Run the offline report fixture; it still requires independent acceptance |
-| `mao dispatch one --agent <adapter> --text ... --wait --json` | Run one local task with a frozen TaskSpec (`report` by default) |
-| `mao dispatch finish <dispatch_id> --seal <sha> --notes "..." --json` | Coordinator-only sealed acceptance |
-| `mao run create` / `mao task create` / `mao task ready` | Create a multi-task DAG run and list dependency-ready tasks |
+| `mao run create` / `mao task create` / `mao task ready` | Create a run and task DAG and list dependency-ready tasks |
+| `mao task profile list\|render` / `mao task spec set\|show` | Render portable TaskSpec templates and freeze task contracts |
+| `mao workspace register\|show\|claim\|release\|reconcile` | Register and manage isolated workspace identity and generation claims |
 | `mao worker start\|status\|read\|stop\|abandon\|release` | Launch local workers, inspect status and logs, stop or fence attempts, and release workers |
+| `mao outcome declare\|ingest\|observe\|review\|show` | Collect independent observations and record required reviews |
+| `mao dispatch finish <dispatch_id> --seal <sha> --notes "..." --json` | Coordinator-only sealed acceptance |
 | `mao dispatch ssh` / `mao dispatch report` | Launch or replay a managed SSH report attempt and retrieve its observed report |
 | `mao gate create` / `mao gate resolve` | Pause a task on a decision gate and unblock it after explicit approval |
 | `mao check --run <run_id> --wait --json` | Refresh worker liveness/stalls and read unacked inbox events |
@@ -159,17 +168,17 @@ See [`docs/cli-reference.md`](docs/cli-reference.md) for all 24 top-level comman
 ## Documentation
 
 - **Workflows & CLI**
-  - [Workflows (`docs/workflows.md`)](docs/workflows.md) — `outcome-v2` 6-step settlement, `coding` worktrees, Codex `read-only` exception, effects, and multi-task DAG coordination and managed SSH recovery.
+  - [Workflows (`docs/workflows.md`)](docs/workflows.md) — outcome 6-step settlement, `coding` worktrees, Codex `read-only` exception, effects, and multi-task DAG coordination and managed SSH recovery.
   - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 24 top-level commands, global options, idempotency, and environment fallbacks.
   - [Adaptive Workflows (`docs/adaptive-workflows.md`)](docs/adaptive-workflows.md) — Model-proposed plans, bounded replanning, context packages, and existing-DAG integration.
   - [Live Workflows (`docs/live-workflows.md`)](docs/live-workflows.md) — Database-derived snapshots, transactional revisions, and bounded foreground monitoring.
   - [Workflow Validation (`docs/workflow-validation.md`)](docs/workflow-validation.md) — Reproducible checks, fixed defects, and verification limitations.
   - [Cookbook Review (`docs/cookbook-review.md`)](docs/cookbook-review.md) — Applied orchestration/evaluation patterns and remaining improvement opportunities.
 - **Architecture & Routing**
-  - [Architecture (`docs/architecture.md`)](docs/architecture.md) — Protocol lifecycles (including [outcome-v2 settlement](docs/architecture.md#310-outcome-v2-settlement)), SQLite schema v15, provider registry, and adapter safety boundaries.
+  - [Architecture (`docs/architecture.md`)](docs/architecture.md) — outcome lifecycle (including [outcome settlement](docs/architecture.md#310-outcome-settlement)), SQLite schema v16, provider registry, and adapter safety boundaries.
   - [General Routing (`docs/general-routing.md`)](docs/general-routing.md) — Capability/quota/node model, failure ledger, quota pools, acceptance contracts, and selector design; see example [scarce-senior profile](profiles/scarce-senior.json) and [site config](profiles/site-config.example.json).
 - **Agent Integration**
-  - [`docs/agents-snippet.md`](docs/agents-snippet.md) — Copyable `AGENTS.md` rules for capability checks, offline trials, approval boundaries, and no self-signing.
+  - [`docs/agents-snippet.md`](docs/agents-snippet.md) — Copyable `AGENTS.md` rules for capability checks, approval boundaries, and no self-signing.
   - [`skills/mao`](skills/mao/SKILL.md) — Coordinator operating discipline for an agent driving `mao`.
 
 ## Development & License

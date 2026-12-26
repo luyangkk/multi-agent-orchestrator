@@ -74,7 +74,7 @@ Evidence from this follow-on:
 ## Automatic Controller Coverage
 
 `workflow run --execute` is tested through actual detached supervisors, registry
-selection, pool reservations, outcome-v2 collection, trusted independent checks,
+selection, pool reservations, outcome collection, trusted independent checks,
 sealed node settlement, and a separate whole-run check:
 
 - All five templates, without planner overhead on simple direct tasks.
@@ -122,7 +122,7 @@ Validated locally on macOS with Python 3.9.6, before live-state integration:
 | Complete suite, outside the filesystem sandbox | 472 tests; passed, with 2 platform-specific skips |
 | Workflow-specific tests | 60 test methods included in the complete suite |
 | Structured-input mutation coverage | 1,134 deterministic JSON shape mutations |
-| Real offline execution | All five templates, using local adapter test doubles, detached supervisors, token-bound receipts, collection, review, and sealed outcome-v2 settlement |
+| Real offline execution | All five templates, using local adapter test doubles, detached supervisors, token-bound receipts, collection, review, and sealed outcome settlement |
 | Negative acceptance cases | Missing receipts and failed independent checks prevent downstream readiness |
 | File failures | Interrupted writes, concurrent bundle writers, existing files/symlinks, malformed/oversized input, and FIFO inputs |
 | Package installation | Source distribution → wheel → fresh virtual environment; no source-checkout import and no runtime dependencies |

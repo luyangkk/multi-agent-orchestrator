@@ -1,4 +1,4 @@
-"""Validation and digests for the outcome-v2 protocol."""
+"""Validation and digests for TaskSpec outcomes and settlement."""
 
 from __future__ import annotations
 
@@ -12,19 +12,6 @@ from typing import Any
 
 from mao.errors import ConflictError, ValidationError
 from mao.models import open_regular_nofollow, validate_safe_id
-
-
-PROTOCOLS = ("outcome-v2",)
-
-
-def require_current_protocol(protocol: str) -> None:
-    if protocol == "one-v1":
-        raise ConflictError(
-            "one-v1 dispatches are historical. Use a new --state-dir for outcome-v2 execution",
-            details={"reason": "legacy_dispatch_protocol"},
-        )
-    if protocol not in PROTOCOLS:
-        raise ValidationError(f"Unsupported dispatch protocol {protocol!r}")
 
 
 COMPLETIONS = ("complete", "no_op", "partial", "failed", "unknown")
@@ -201,7 +188,7 @@ def canonical_task_spec(spec: Any) -> tuple[str, str]:
 def dispatch_plan(spec: dict[str, Any], spec_sha: str) -> dict[str, Any]:
     """Describe a frozen TaskSpec for offline routing without copying provider params."""
     return {
-        "protocol": "outcome-v2", "spec_sha": spec_sha, "family": spec["family"],
+        "spec_sha": spec_sha, "family": spec["family"],
         "profile": spec.get("profile"),
         "checks": [{key: check[key] for key in ("id", "kind", "required")} for check in spec["checks"]],
         "effects": [{key: effect[key] for key in ("id", "kind", "target", "action", "risk")} for effect in spec["effects"]],
@@ -269,4 +256,4 @@ def roots_overlap(left: str, right: str) -> bool:
 
 
 def settlement_seal(subject_digest: str, reviews: list[dict[str, Any]], receipt: dict[str, Any] | None) -> str:
-    return digest({"protocol": "outcome-v2", "subject": subject_digest, "reviews": reviews, "receipt": receipt})
+    return digest({"domain": "mao.settlement", "subject": subject_digest, "reviews": reviews, "receipt": receipt})

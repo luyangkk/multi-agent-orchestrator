@@ -527,18 +527,6 @@ class TestReceiptsAndVerification(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_legacy_verify_cannot_change_current_claim(self) -> None:
-        disp = new_dispatch(self.store, self.task["task_id"])
-        key = disp["dispatch_id"]
-        claim_receipt(self.store, key, files_changed=["result.md"])
-        for status in ("verified", "internal-only", "unverified"):
-            with self.assertRaisesRegex(ConflictError, "dispatch finish"):
-                self.store.verify_task(self.task["task_id"], status=status)
-            with self.assertRaisesRegex(ConflictError, "dispatch finish"):
-                self.store.verify_receipt(key, status=status)
-        self.assertEqual(self.store.get_receipt(key)["verification_status"], "unverified")
-        self.assertEqual(self.store.get_task(self.task["task_id"])["status"], "dispatched")
-
     def test_receipt_duplicate_and_stale_attempts_are_rejected(self) -> None:
         first = new_dispatch(self.store, self.task["task_id"])
         first_id = first["dispatch_id"]

@@ -25,7 +25,7 @@ class SkillLayoutTest(unittest.TestCase):
         self.assertTrue(fields["description"])
         self.assertLessEqual(len(fields["description"]), 1024)
         self.assertEqual(fields["license"], "MIT")
-        self.assertEqual(fields["capability"], "one-v2")
+        self.assertEqual(fields["capability"], "outcome")
 
 
 if __name__ == "__main__":

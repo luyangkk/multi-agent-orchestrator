@@ -126,13 +126,13 @@ In `--json` mode, CLI usage errors (`argparse`) also emit structured JSON on std
 
 ---
 
-### 3.10 outcome-v2 Settlement
+### 3.10 Outcome Settlement
 
-`dispatch one --protocol outcome-v2` is the local convenience entry point advertised by `one-v2`. It creates a private task directory, writes `TASK.md`, registers the workspace, and uses the selected TaskSpec template (`report` by default). Every new dispatch uses this protocol. `dispatch create` freezes a saved TaskSpec and its registered workspace. Starting an existing dispatch uses its recorded version and workspace.
+Every dispatch uses frozen TaskSpec and outcome settlement. `dispatch create` freezes a saved TaskSpec and its registered workspace. `worker start` launches against a saved TaskSpec and registered workspace (or reuses an existing prepared dispatch via `--dispatch-id`). Starting an existing dispatch uses its recorded version and workspace.
 
-At creation, the dispatch binds its protocol, canonical TaskSpec hash and version, brief hash, workspace identity and generation, and upstream snapshot. Worker launch binds the adapter manifest. A receipt and a declaration are token-bound worker claims. A coordinator can ingest `<dispatch_id>.outcome.json` from the local workspace after confirmed worker exit. Workers with CLI and state access can use `outcome declare` directly. The receipt and declaration files are excluded from artifact collection.
+At creation, the dispatch binds its canonical TaskSpec hash and version, brief hash, workspace identity and generation, and upstream snapshot. Worker launch binds the adapter manifest. A receipt and a declaration are token-bound worker claims. A coordinator can ingest `<dispatch_id>.outcome.json` from the local workspace after confirmed worker exit. Workers with CLI and state access can use `outcome declare` directly. The receipt and declaration files are excluded from artifact collection.
 
-Writable local Codex, Claude, and agy launches get the registered workspace and a fresh `<state_dir>/protocols/<dispatch_id>/` directory for the receipt. MAO creates the directory with mode `0700` and records the receipt path in the frozen launch manifest for supervisor ingestion and recovery. The task directory locates the task brief and does not grant any extra write access. Default supervisor logs go to `<state_dir>/logs/`. Codex's `-o` writes the final message to a separate file in coordinator-managed `specs/`. Codex workspace-write also disables its implicit `/tmp` and `$TMPDIR` write roots for v2. Use the launch output's `receipt_file` for manual inspection or ingestion, including for previously frozen launches.
+Writable local Codex, Claude, and agy launches get the registered workspace and a fresh `<state_dir>/protocols/<dispatch_id>/` directory for the receipt. MAO creates the directory with mode `0700` and records the receipt path in the frozen launch manifest for supervisor ingestion and recovery. The task directory locates the task brief and does not grant any extra write access. Default supervisor logs go to `<state_dir>/logs/`. Codex's `-o` writes the final message to a separate file in coordinator-managed `specs/`. Codex workspace-write also disables its implicit `/tmp` and `$TMPDIR` write roots. Use the launch output's `receipt_file` for manual inspection or ingestion, including for previously frozen launches.
 
 1. `outcome observe` collects required artifacts from the frozen workspace. Local implementations cover file inventories, Git diffs, and structured JSON. Supported workspaces have a pre-claim baseline. The coding profile uses `git_worktree`. `outcome merge-check` previews candidate Git deliveries. `outcome integrate` rechecks a clean preview against the same target and order and returns the gate result without updating the target ref.
 2. An independent coordinator records a verdict for each required check using `outcome review` and the current `subject_digest`. Changing observations, declarations, or effect disposition can change the subject. Collector drift is checked again at acceptance.
@@ -154,25 +154,25 @@ The default broker supplies a local mock, numeric-loopback HTTP, and a fixed Lin
 
 #### Routing and shadow comparisons
 
-For v2, `evidence record` attributes a dispatch to a routing unit and dimension in its frozen family. A frozen TaskSpec needs at least one required independent check for either a positive or a negative sample. A failed required review remains evidence against that attempt even after acceptance. A rejection counts against quality only when no other cause explains it. Operational failures and contract violations are classified separately. Truncation counts against delivery. An accepted `finish` supplies a positive sample for an eligible attempt with no observed failures. A dispatch contributes at most one decision per applicable denominator. Quality uses first attempts. Delivery also applies the deadline using the worker exit time. Compliance reports recorded contract violations separately. Worker receipts, declarations, and final reports are claims and provide no routing votes. Archived evidence remains available for historical queries.
+`evidence record` attributes a dispatch to a routing unit and dimension in its frozen family. A frozen TaskSpec needs at least one required independent check for either a positive or a negative sample. A failed required review remains evidence against that attempt even after acceptance. A rejection counts against quality only when no other cause explains it. Operational failures and contract violations are classified separately. Truncation counts against delivery. An accepted `finish` supplies a positive sample for an eligible attempt with no observed failures. A dispatch contributes at most one decision per applicable denominator. Quality uses first attempts. Delivery also applies the deadline using the worker exit time. Compliance reports recorded contract violations separately. Worker receipts, declarations, and final reports are claims and provide no routing votes.
 
-An offline plan can take a `task_spec` object alongside normal routing requirements. The plan reports the dispatch protocol, canonical spec hash, family, profile, check declarations, and effect summaries. Provider parameters are represented by the spec hash. A `frozen` plan still has `PICK: null`. `shadow record` compares the planned spec against the linked dispatch's frozen spec. New shadow outcomes for linked v2 dispatches follow the settlement (`verified` when accepted, `refuted` when rejected).
+An offline plan can take a `task_spec` object alongside normal routing requirements. The plan reports the canonical spec hash, family, profile, check declarations, and effect summaries. Provider parameters are represented by the spec hash. A `frozen` plan still has `PICK: null`. `shadow record` compares the planned spec against the linked dispatch's frozen spec. New shadow outcomes for linked dispatches follow the settlement (`verified` when accepted, `refuted` when rejected).
 
 ## 4. State Persistence Schema & Layout
 
 ### 4.1 SQLite Configuration & Migrations
 
-State is stored in `<state_dir>/state.db` at schema v15 with the following SQLite settings and migration rules.
+State is stored in `<state_dir>/state.db` at schema v16 with the following SQLite settings and migration rules.
 - `PRAGMA journal_mode = WAL;` — concurrent reader/writer safety across CLI invocations and detached worker supervisors.
 - `PRAGMA synchronous = NORMAL;` and `PRAGMA temp_store = MEMORY;` — safe WAL durability without excessive fsync overhead.
 - `PRAGMA foreign_keys = ON;` — referential integrity across all tables.
 - `PRAGMA busy_timeout = 5000;` — 5-second lock wait to prevent transient `SQLITE_BUSY` failures during concurrent supervisor updates and `mao check` polls.
-- **Transactional migrations.** Supported legacy databases upgrade inside `BEGIN IMMEDIATE`, with schema, safety-index, and foreign-key validation before the version advances. Upgrades retain historical one-v1 dispatches and their worker, receipt, and routing records. Further execution for an affected run starts in a new state directory. v12 introduced the outcome-v2 state, with later migrations adding launch manifests, collector baselines, and the effect execution ledger. Duplicate active-worker rows can block old upgrades. Inspect them with `mao db recover-upgrade --dry-run`. Read-only previews such as `mao probe plan` without `--reserve` use an existing database in query-only mode.
+- **Transactional migrations.** Schema v12–v15 outcome databases upgrade to v16 inside `BEGIN IMMEDIATE`, rebuilding `dispatches` without the legacy `protocol` column and enforcing non-null binding columns with schema, safety-index, and foreign-key validation before the version advances. Legacy pre-v12 or `one-v1` state directories are refused on open and require a new `--state-dir`. Duplicate active-worker rows on v12+ upgrades can be inspected with `mao db recover-upgrade --dry-run`. Read-only previews such as `mao probe plan` without `--reserve` use an existing database in query-only mode.
 - **Filesystem & symlink hardening**: On POSIX, `state_dir` and `<state_dir>/specs/` are created/tightened to `0o700` (group/world-writable directories owned by another UID are rejected with `SafetyError`), while `state.db`/`-wal`/`-shm`, transient spec JSON files (`O_CREAT|O_EXCL|O_NOFOLLOW`), worker logs (`O_NOFOLLOW`), and CLI-written receipts (`O_NOFOLLOW`) are restricted to `0o600`. Spec, log, and receipt opens verify `S_ISREG` and refuse symlinks (`ELOOP`) rather than following targets outside the task/state directory. Existing `task_dir` permissions are left untouched.
 
 ### 4.2 Tables & Constraints
 
-The database also holds routing, contract, probe, and worktree tables, plus the outcome-v2 TaskSpecs, workspace claims and baselines, outcomes, observations, reviews, settlements, and effect intents and events. Shadow comparisons store the optional v2 plan and actual dispatch metadata in their existing JSON payload. See [general routing](general-routing.md) for the legacy routing tables.
+The database also holds routing, contract, probe, and worktree tables, plus the TaskSpecs, workspace claims and baselines, outcomes, observations, reviews, settlements, and effect intents and events. Shadow comparisons store the optional plan and actual dispatch metadata in their existing JSON payload. See [general routing](general-routing.md) for the legacy routing tables.
 
 Core orchestration tables
 
@@ -201,8 +201,8 @@ Runtime state is separated from task deliverables:
 │   ├── state.db-wal                  # SQLite write-ahead log
 │   ├── state.db-shm                  # SQLite shared-memory index
 │   ├── specs/                        # Transient supervisor launch specs and Codex final messages
-│   ├── logs/                         # Default supervisor logs for writable local outcome-v2
-│   └── protocols/<dispatch_id>/       # Private outcome-v2 receipt directory per dispatch
+│   ├── logs/                         # Default supervisor logs for writable local launches
+│   └── protocols/<dispatch_id>/       # Private receipt directory per dispatch
 └── <workspace>/<task-slug>/          # Per-task fresh directory on local or remote machine
     ├── TASK.md                       # Written task brief (created before launch)
     ├── result.md                     # Named deliverable written skeleton-first

@@ -1,4 +1,4 @@
-"""Outcome-v2 provider, snapshot, and integration coverage."""
+"""Outcome provider, snapshot, and integration coverage."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class OutcomeCollectorTests(unittest.TestCase):
 
     def claim(self, task, dispatch=None):
         return self.store.create_dispatch(
-            task, protocol="outcome-v2", workspace_id=task, dispatch_id=dispatch or f"{task}-attempt",
+            task, workspace_id=task, dispatch_id=dispatch or f"{task}-attempt",
         )
 
     def start(self, dispatch, *, log=None):
@@ -219,7 +219,7 @@ class OutcomeCollectorTests(unittest.TestCase):
         binary.chmod(0o700)
         started = self.cli(
             "worker", "start", "--task", "spawn", "--agent", "codex", "--binary", str(binary),
-            "--protocol", "outcome-v2", "--workspace-id", "spawn", "--wait", "--timeout", "15",
+            "--workspace-id", "spawn", "--wait", "--timeout", "15",
         )
         self.assertEqual(started["worker"]["exit_code"], 0)
         dispatch = started["dispatch"]

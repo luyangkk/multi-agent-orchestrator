@@ -1,4 +1,4 @@
-"""Bounded local workspace inventory for outcome-v2 providers."""
+"""Bounded local workspace inventory for outcome providers."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Outcome-v2 settlement and upgrade coverage with local, deterministic fixtures."""
+"""Outcome settlement and upgrade coverage with local, deterministic fixtures."""
 
 from __future__ import annotations
 
@@ -20,24 +20,21 @@ from mao._supervisor import reconcile_stranded_worker, settle_exited_worker
 from mao.adapters import render_launch_spec
 from mao.db import (
     MaoStore,
-    _OUTCOME_SCHEMA_STATEMENTS,
     _SCHEMA_STATEMENTS,
-    _V11_DISPATCHES_TABLE_SQL,
-    _V11_WORKERS_TABLE_SQL,
     _inspect_schema_gaps_conn,
+    open_store,
 )
 from mao.effects import EffectService
 from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
 from mao.evidence import compute_stats, record_evidence
-from mao.models import SCHEMA_VERSION, utc_now_iso
-from mao.one import finish_dispatch
+from mao.models import CAPABILITIES, SCHEMA_VERSION, utc_now_iso
 from mao.outcome import canonical_task_spec, digest
 from mao.shadow import show_comparison
 from mao.worker import WorkerManager
-from tests.dispatch_fixtures import archived_dispatch, archived_receipt, new_dispatch, finish_report
+from tests.dispatch_fixtures import new_dispatch, finish_report
 
 
-class OutcomeV2Fixture(unittest.TestCase):
+class OutcomeFixture(unittest.TestCase):
     def setUp(self):
         env = patch.dict(os.environ)
         env.start()
@@ -83,7 +80,7 @@ class OutcomeV2Fixture(unittest.TestCase):
         except NotFoundError:
             self.store.register_workspace(work_id, spec["workspace"]["kind"], str(self.root / task_id))
         return self.store.create_dispatch(
-            task_id, protocol="outcome-v2", workspace_id=work_id, dispatch_id=dispatch_id,
+            task_id, workspace_id=work_id, dispatch_id=dispatch_id,
         )
 
     def start(self, dispatch):
@@ -165,7 +162,7 @@ class OutcomeV2Fixture(unittest.TestCase):
         return json.loads(out.getvalue())
 
 
-class OutcomeV2Tests(OutcomeV2Fixture):
+class OutcomeTests(OutcomeFixture):
     def test_exit_reconciles_once_and_rejected_worker_and_workspace_release(self):
         for path in ("supervisor", "stranded"):
             with self.subTest(path=path):
@@ -270,7 +267,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         with patch("mao.worker.subprocess.Popen", side_effect=OSError("fixture spawn failure")) as popen:
             with self.assertRaisesRegex(OSError, "fixture spawn failure"):
                 WorkerManager(self.store).start_worker(
-                    self.b, adapter="codex", binary="/bin/true", protocol="outcome-v2",
+                    self.b, adapter="codex", binary="/bin/true",
                     workspace_id="workspace", dispatch_id="spawn-failure",
                     on_worker_registered=ask_before_launch,
                 )
@@ -294,7 +291,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         dispatch = self.attempt()
         key = dispatch["dispatch_id"]
         launch = render_launch_spec(
-            adapter="codex", protocol="outcome-v2", dispatch_id=key, task_id=self.b, run_id=self.run_id,
+            adapter="codex", dispatch_id=key, task_id=self.b, run_id=self.run_id,
             brief_path=dispatch["brief_path"], task_dir=dispatch["task_dir"], workdir=dispatch["task_dir"],
             state_dir=str(self.store.state_dir), launch_token=dispatch["launch_token"],
             outcome_binding_hash=dispatch["launch_spec_hash"], stall_timeout_sec=300,
@@ -326,7 +323,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.store.reject_dispatch(key, reason="retry fixture")
         self.store.release_workspace("workspace", key, dispatch["generation"])
         retry = self.store.create_dispatch(
-            self.b, protocol="outcome-v2", workspace_id="workspace", retry_of=key,
+            self.b, workspace_id="workspace", retry_of=key,
             change_summary="retry with frozen custom profile", spec_version=dispatch["spec_version"],
         )
         self.assertEqual(retry["spec_sha"], dispatch["spec_sha"])
@@ -334,7 +331,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.assertEqual(migrated["version"], dispatch["spec_version"] + 1)
         self.assertNotIn("profile", migrated["spec"])
 
-    def test_outcome_v2_early_receipt_does_not_disable_stall_detection(self):
+    def test_early_receipt_does_not_disable_stall_detection(self):
         dispatch = self.attempt()
         worker = self.start(dispatch)
         self.receipt(dispatch)
@@ -360,7 +357,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.review(dispatch)
         self.assertEqual(self.finish(dispatch)["decision"], "accepted")
 
-    def test_outcome_v2_evidence_counts_independent_failures_in_their_dimensions(self):
+    def test_evidence_counts_independent_failures_in_their_dimensions(self):
         from mao.registry import import_site
         from mao.selector import beta_lower
         from tests.test_selector import BUILD, pair
@@ -401,7 +398,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.assertEqual(stats["compliance"][0]["violations"], 1)
         self.assertEqual(stats["compliance"][0]["compliance_rate"], 0.75)
 
-    def test_outcome_v2_evidence_separates_each_failure_class(self):
+    def test_evidence_separates_each_failure_class(self):
         from mao.registry import import_site
         from tests.test_selector import BUILD, pair
 
@@ -455,7 +452,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
                     self.assertEqual(new - old, int(failure == fclass), metric)
             before = after
 
-    def test_outcome_v2_evidence_separates_terminal_worker_signals(self):
+    def test_evidence_separates_terminal_worker_signals(self):
         from mao.registry import import_site
         from tests.test_selector import BUILD, pair
 
@@ -496,7 +493,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         pool = next(row for row in stats["resource"] if row["pool_id"] == "a")
         self.assertEqual((node["infra_failures"], pool["truncation_failures"], pool["quota_failures"]), (2, 2, 0))
 
-    def test_outcome_v2_evidence_read_only_codex_timeout_has_no_missing_receipt(self):
+    def test_evidence_read_only_codex_timeout_has_no_missing_receipt(self):
         from mao.registry import import_site
         from tests.test_selector import BUILD, pair
 
@@ -504,7 +501,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         dispatch = self.attempt(self.spec(workspace={"kind": "task_dir", "ref": "workspace", "access": "read"}))
         key = dispatch["dispatch_id"]
         launch = render_launch_spec(
-            adapter="codex", protocol="outcome-v2", dispatch_id=key, task_id=self.b, run_id=self.run_id,
+            adapter="codex", dispatch_id=key, task_id=self.b, run_id=self.run_id,
             brief_path=dispatch["brief_path"], task_dir=dispatch["task_dir"], workdir=dispatch["task_dir"],
             state_dir=str(self.store.state_dir), launch_token=dispatch["launch_token"], sandbox="read-only",
             outcome_binding_hash=dispatch["launch_spec_hash"], stall_timeout_sec=300,
@@ -524,7 +521,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.assertEqual(delivery["diagnostics"]["truncated_count"], 1)
         self.assertEqual(next(row for row in stats["resource"] if row["pool_id"] == "a")["truncation_failures"], 1)
 
-    def test_outcome_v2_evidence_uses_the_window_for_each_dimension(self):
+    def test_evidence_uses_the_window_for_each_dimension(self):
         from mao.registry import import_site
         from tests.test_selector import BUILD, pair
 
@@ -557,7 +554,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         delivery, = later["delivery"]
         self.assertEqual((delivery["n"], delivery["s"]), (1, 1))
 
-    def test_outcome_v2_evidence_excludes_attempts_without_required_checks(self):
+    def test_evidence_excludes_attempts_without_required_checks(self):
         from mao.registry import import_site
         from tests.test_selector import BUILD, pair
 
@@ -590,7 +587,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
                 for dimension in ("quality", "compliance", "delivery"):
                     self.assertEqual(sum(row["n"] for row in stats[dimension]), 0, dimension)
 
-    def test_outcome_v2_evidence_keeps_failed_review_after_subject_changes(self):
+    def test_evidence_keeps_failed_review_after_subject_changes(self):
         from mao.registry import import_site
         from tests.test_selector import BUILD, pair
 
@@ -674,7 +671,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.store.set_task_spec(self.b, self.spec(), version=1)
         self.store.register_workspace("workspace", "task_dir", str(self.root / self.b))
         args = (
-            "dispatch", "create", "--task", self.b, "--protocol", "outcome-v2",
+            "dispatch", "create", "--task", self.b,
             "--spec-version", "1", "--workspace-id", "workspace", "--request-id", "attempt",
         )
         first = self.cli(*args)
@@ -940,7 +937,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
             other = MaoStore(self.store.state_dir)
             barrier.wait(timeout=5)
             try:
-                return other.create_dispatch(task_id, protocol="outcome-v2", workspace_id=workspace_id)
+                return other.create_dispatch(task_id, workspace_id=workspace_id)
             except ConflictError:
                 return None
 
@@ -961,7 +958,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
             ws, "existing_dir", str(self.root / competing), rebind=True, generation=generation + 1,
         )
         self.assertEqual(rebind["generation"], generation + 2)
-        retry = self.store.create_dispatch(dispatch["task_id"], protocol="outcome-v2", workspace_id=ws)
+        retry = self.store.create_dispatch(dispatch["task_id"], workspace_id=ws)
         self.assertEqual(retry["generation"], rebind["generation"])
         self.assert_blocked(ConflictError, lambda: self.receipt(dispatch))
         self.assert_blocked(ConflictError, lambda: self.declare(dispatch))
@@ -977,15 +974,12 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.receipt(dispatch)
         self.exit(dispatch)
         for attempt in (
-            lambda: self.store.verify_receipt(dispatch_id, notes="old"),
-            lambda: self.store.verify_task(self.b, notes="old"),
             lambda: self.store.update_dispatch_status(dispatch_id, "completed"),
             lambda: self.store.claim_dispatch_terminal(dispatch_id, "completed"),
             lambda: self.store.release_worker(worker["worker_id"], mark_exit_confirmed=True),
             lambda: self.store.complete_run(self.run_id, force=True),
             lambda: self.store.create_dispatch(self.b),
             lambda: self.store.create_dispatch(self.c),
-            lambda: self.store.verify_task(self.c),
         ):
             self.assert_blocked((BlockedError, ConflictError, ValidationError), attempt)
         self.store.send_message(self.run_id, "worker_done", task_id=self.b, dispatch_id=dispatch_id,
@@ -1000,7 +994,7 @@ class OutcomeV2Tests(OutcomeV2Fixture):
         self.assertEqual(self.cli("task", "spec", "show", self.b)["spec_sha"], version["spec_sha"])
         self.cli("workspace", "register", "workspace", "--kind", "task_dir", "--root", str(self.root / self.b))
         dispatch = self.cli(
-            "dispatch", "create", "--task", self.b, "--protocol", "outcome-v2", "--workspace-id", "workspace",
+            "dispatch", "create", "--task", self.b, "--workspace-id", "workspace",
         )
         dispatch_id = dispatch["dispatch_id"]
         self.cli("workspace", "claim", "workspace", "--dispatch", dispatch_id, "--generation", "1")
@@ -1049,20 +1043,103 @@ class OutcomeV2Tests(OutcomeV2Fixture):
             verified = finish_report(self.store, dispatch)
         self.assertEqual(verified["verification_status"], "verified")
 
-    def test_archived_receipt_cannot_unlock_its_downstream(self):
-        legacy = self.task("legacy")
-        dispatch = archived_dispatch(self.store, legacy)
-        archived_receipt(self.store, dispatch["dispatch_id"], status="verified")
-        dep = self.task("legacy-dependent", [legacy])
-        self.assertEqual(self.store.get_task(dep)["status"], "pending")
-        self.assertEqual(self.store.get_receipt(dispatch["dispatch_id"])["verification_status"], "verified")
-        upstream, = self.store.list_dispatches(task_id=self.a)
-        old_seal = self.store.get_outcome(upstream["dispatch_id"])["seal"]
-        self.assertEqual(self.finish(upstream, seal=old_seal)["seal"], old_seal)
-        with self.assertRaisesRegex(ConflictError, "--state-dir"):
-            self.store.create_dispatch(dep)
-        with self.assertRaisesRegex(ConflictError, "--state-dir"):
-            finish_dispatch(self.store.state_dir, dispatch["dispatch_id"], notes="checked")
+    def test_version_and_capability_do_not_open_state(self):
+        with TemporaryDirectory() as empty_dir:
+            root = Path(empty_dir)
+            out = StringIO()
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with redirect_stdout(out):
+                    self.assertEqual(main(["--version", "--json"]), 0)
+            finally:
+                os.chdir(old_cwd)
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["capabilities"], list(CAPABILITIES))
+            self.assertIn("outcome", data["capabilities"])
+            self.assertNotIn("outcome-v2", data["capabilities"])
+            self.assertNotIn("one-v1", data["capabilities"])
+            self.assertNotIn("one-v2", data["capabilities"])
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_open_store_retries_transient_wal_lock(self):
+        attempts = []
+        original = MaoStore.__init__
+
+        def flaky(store_self, state_dir):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return original(store_self, state_dir)
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(MaoStore, "__init__", flaky):
+                store = open_store(Path(tmp) / "state")
+            self.assertEqual(len(attempts), 2)
+            self.assertTrue(store.db_path.is_file())
+
+    def test_finish_serializes_concurrent_callers_and_refuses_symlinked_workspace(self):
+        from mao.cli import finish_dispatch
+
+        dispatch = new_dispatch(self.store, self.task("ser"))
+        dispatch_id = dispatch["dispatch_id"]
+        self.receipt(dispatch)
+        self.store.register_worker(
+            dispatch_id, adapter="claude", workdir=dispatch["task_dir"], command=["fixture"],
+            log_file=str(self.store.state_dir / f"{dispatch_id}.log"), status="running",
+        )
+        self.store.claim_worker_terminal(
+            dispatch_id, "exited", exit_code=0, termination_reason="normal_exit", exit_confirmed_at=utc_now_iso(),
+        )
+        result_file = Path(dispatch["task_dir"]) / f"{dispatch_id}.md"
+        result_file.write_text("# Report\n", encoding="utf-8")
+        self.store.declare_outcome(
+            dispatch_id, "complete", {"items": [{"id": "report", "ref": result_file.name}]},
+            launch_token=dispatch["launch_token"],
+        )
+        self.store.collect_outcome(dispatch_id)
+        subject = self.store.get_outcome(dispatch_id)["subject_digest"]
+        self.store.review_outcome(dispatch_id, "review", subject, "peer", "pass", notes="checked")
+        seal = self.store.get_outcome(dispatch_id)["candidate_seal"]
+
+        barrier = Barrier(2, timeout=10)
+
+        def call():
+            barrier.wait()
+            return finish_dispatch(self.store.state_dir, dispatch_id, notes="checked", seal=seal)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1, f2 = pool.submit(call), pool.submit(call)
+            first, second = f1.result(), f2.result()
+        self.assertEqual(first["decision"], "accepted")
+        self.assertEqual(first["seal"], second["seal"])
+
+        sym_dispatch = new_dispatch(self.store, self.task("sym"))
+        sym_id = sym_dispatch["dispatch_id"]
+        self.receipt(sym_dispatch)
+        self.store.register_worker(
+            sym_id, adapter="claude", workdir=sym_dispatch["task_dir"], command=["fixture"],
+            log_file=str(self.store.state_dir / f"{sym_id}.log"), status="running",
+        )
+        self.store.claim_worker_terminal(
+            sym_id, "exited", exit_code=0, termination_reason="normal_exit", exit_confirmed_at=utc_now_iso(),
+        )
+        sym_result = Path(sym_dispatch["task_dir"]) / f"{sym_id}.md"
+        sym_result.write_text("# Report\n", encoding="utf-8")
+        self.store.declare_outcome(
+            sym_id, "complete", {"items": [{"id": "report", "ref": sym_result.name}]},
+            launch_token=sym_dispatch["launch_token"],
+        )
+        self.store.collect_outcome(sym_id)
+        sym_subject = self.store.get_outcome(sym_id)["subject_digest"]
+        self.store.review_outcome(sym_id, "review", sym_subject, "peer", "pass", notes="checked")
+        sym_seal = self.store.get_outcome(sym_id)["candidate_seal"]
+        task_dir = Path(sym_dispatch["task_dir"])
+        moved = self.root / "moved-sym"
+        task_dir.rename(moved)
+        task_dir.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(ConflictError):
+            finish_dispatch(self.store.state_dir, sym_id, notes="checked", seal=sym_seal)
 
 
 class MigrationTests(unittest.TestCase):
@@ -1071,144 +1148,86 @@ class MigrationTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.path = self.root / "state.db"
-        self._seed_v11()
 
-    def _seed_v11(self):
+    def _seed_v15_outcome_only(self, *, with_legacy_row: bool = False):
         with closing(sqlite3.connect(self.path)) as conn:
             for ddl in _SCHEMA_STATEMENTS:
-                if ddl in _OUTCOME_SCHEMA_STATEMENTS:
-                    continue
                 if "CREATE TABLE IF NOT EXISTS dispatches (" in ddl:
-                    ddl = _V11_DISPATCHES_TABLE_SQL
-                elif "CREATE TABLE IF NOT EXISTS workers (" in ddl:
-                    ddl = _V11_WORKERS_TABLE_SQL
-                elif "CREATE TABLE IF NOT EXISTS receipts (" in ddl:
-                    ddl = ddl.replace(",\n        launch_token_sha TEXT CHECK(length(launch_token_sha) = 64)", "")
+                    ddl = ddl.replace(
+                        "        spec_version INTEGER CHECK(spec_version > 0),",
+                        "        protocol TEXT NOT NULL DEFAULT 'one-v1' CHECK(protocol IN ('one-v1','outcome-v2')),\n"
+                        "        spec_version INTEGER CHECK(spec_version > 0),",
+                    )
                 conn.execute(ddl)
-            conn.execute("PRAGMA user_version = 11")
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("INSERT INTO runs (run_id,name,status,created_at,updated_at) VALUES ('r','run','active','x','x')")
-            for task_id, status in (("a", "completed"), ("b", "running"), ("c", "failed"), ("d", "dispatched")):
-                conn.execute(
-                    "INSERT INTO tasks (task_id,run_id,slug,title,brief_path,task_dir,status,current_dispatch_id,"
-                    "created_at,updated_at) VALUES (?,'r',?,?,'/brief','/workspace',?,?, 'x','x')",
-                    (task_id, task_id, task_id, status, f"d-{task_id}"),
-                )
-            for task_id, status in (("a", "completed"), ("b", "running"), ("c", "failed"), ("d", "unverified")):
-                conn.execute(
-                    "INSERT INTO dispatches (dispatch_id,task_id,run_id,attempt,task_dir,brief_path,status,"
-                    "created_at,launch_token) VALUES (?,?,'r',1,'/workspace','/brief',?,'x','fixed')",
-                    (f"d-{task_id}", task_id, status),
-                )
-            conn.execute("INSERT INTO task_dependencies VALUES ('b','a')")
             conn.execute(
-                "INSERT INTO receipts (receipt_id,dispatch_id,task_id,run_id,outcome,summary,created_at) "
-                "VALUES ('ra','d-a','a','r','succeeded','old claim','x')"
+                "INSERT INTO tasks (task_id,run_id,slug,title,brief_path,task_dir,status,current_dispatch_id,created_at,updated_at) "
+                "VALUES ('a','r','a','a','/brief','/workspace','dispatched','d-a','x','x')"
             )
             conn.execute(
-                "INSERT INTO workers (worker_id,dispatch_id,task_id,run_id,adapter,workdir,timeout_sec,"
-                "stall_timeout_sec,command_json,log_file,status,created_at) "
-                "VALUES ('w','d-b','b','r','agy','/workspace',60,30,'[]','/log','running','x')"
+                "INSERT INTO task_specs (task_id,version,spec_json,spec_sha,created_at) "
+                "VALUES ('a',1,'{}',?,'x')", ("0" * 64,),
             )
             conn.execute(
-                "INSERT INTO gates (gate_id,run_id,task_id,category,question,status,created_at) "
-                "VALUES ('gate','r','c','direction','why?','open','x')"
+                "INSERT INTO workspaces (id,kind,host,root,identity_json,generation,provider,provider_version,created_at,updated_at) "
+                "VALUES ('ws','task_dir','local','/workspace','{}',1,'local','1','x','x')"
             )
+            protocol = "one-v1" if with_legacy_row else "outcome-v2"
             conn.execute(
-                "INSERT INTO messages (message_id,run_id,task_id,dispatch_id,recipient,sender,kind,created_at) "
-                "VALUES ('msg','r','a','d-a','coordinator','d-a','worker_done','x')"
+                "INSERT INTO dispatches (dispatch_id,task_id,run_id,attempt,task_dir,brief_path,status,created_at,"
+                "launch_token,upstream_dispatches_json,protocol,spec_version,spec_sha,task_md_sha,workspace_id,"
+                "generation,launch_spec_hash) VALUES ('d-a','a','r',1,'/workspace','/brief','created','x',"
+                "'tok','{}',?,1,?,?, 'ws',1,?)",
+                (protocol, "0" * 64, "1" * 64, "2" * 64),
             )
-            conn.execute("CREATE INDEX fixture_dispatch_lookup ON dispatches(status, ended_at)")
-            conn.execute("CREATE INDEX fixture_worker_lookup ON workers(adapter)")
+            conn.execute("PRAGMA user_version = 15")
             conn.commit()
 
-    def _legacy_snapshot(self):
-        with closing(sqlite3.connect(self.path)) as conn:
-            return {
-                table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
-                for table in ("tasks", "dispatches", "workers", "receipts", "task_dependencies", "gates", "messages")
-            }
+    def _assert_rejected_legacy(self):
+        for fn in (
+            lambda: MaoStore(self.root),
+            lambda: MaoStore.open_readonly(self.root),
+            lambda: MaoStore.inspect_upgrade_conflicts(self.root),
+            lambda: MaoStore.recover_upgrade(self.root),
+        ):
+            with self.assertRaises(ConflictError) as ctx:
+                fn()
+            self.assertEqual(ctx.exception.details.get("reason"), "legacy_dispatch_state")
+            self.assertIn("--state-dir", ctx.exception.message)
 
-    def test_m01_m02_m04_v11_upgrade_preserves_rows_foreign_keys_and_indexes(self):
-        before = self._legacy_snapshot()
+    def test_pre_v12_db_rejected_without_mutation(self):
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("CREATE TABLE dispatches (dispatch_id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO dispatches VALUES ('old')")
+            conn.execute("PRAGMA user_version = 11")
+            conn.commit()
+        self._assert_rejected_legacy()
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
+
+    def test_v15_db_with_one_v1_row_rejected_without_mutation(self):
+        self._seed_v15_outcome_only(with_legacy_row=True)
+        self._assert_rejected_legacy()
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
+
+    def test_v15_db_upgrades_to_v16_and_drops_protocol(self):
+        self._seed_v15_outcome_only(with_legacy_row=False)
         store = MaoStore(self.root)
-        after = self._legacy_snapshot()
-        for table, old in before.items():
-            self.assertEqual([row[:len(old[0])] for row in after[table]], old, table)
-        self.assertEqual(self._legacy_snapshot(), after)
-        MaoStore(self.root)
         with store._connect(write=True) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertTrue(_inspect_schema_gaps_conn(conn)["is_complete"])
-            self.assertEqual({r[0] for r in conn.execute("SELECT protocol FROM dispatches")}, {"one-v1"})
-            for table in ("task_specs", "workspaces", "observations", "reviews"):
-                self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
-            self.assertEqual(
-                {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'fixture_%'")},
-                {"fixture_dispatch_lookup", "fixture_worker_lookup"},
-            )
-            conn.execute("UPDATE workers SET adapter = 'codex' WHERE worker_id = 'w'")
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+            self.assertNotIn("protocol", cols)
+            row = conn.execute("SELECT spec_version, spec_sha, workspace_id FROM dispatches WHERE dispatch_id = 'd-a'").fetchone()
+            self.assertEqual((row["spec_version"], row["spec_sha"], row["workspace_id"]), (1, "0" * 64, "ws"))
             with self.assertRaises(sqlite3.IntegrityError):
-                conn.execute("UPDATE workers SET adapter = 'unknown' WHERE worker_id = 'w'")
+                conn.execute("UPDATE dispatches SET spec_version = NULL WHERE dispatch_id = 'd-a'")
+        self.assertTrue(MaoStore.inspect_upgrade_conflicts(self.root)["already_current"])
 
-    def test_m03_migration_failure_rolls_back_both_rebuilds(self):
-        before = self._legacy_snapshot()
-        original = MaoStore._rebuild_table_preserving_columns
-
-        def fail_after_worker_rebuild(store, conn, table, ddl):
-            original(store, conn, table, ddl)
-            if table == "workers":
-                raise RuntimeError("fixture crash")
-
-        with patch.object(MaoStore, "_rebuild_table_preserving_columns", fail_after_worker_rebuild):
-            with self.assertRaisesRegex(RuntimeError, "fixture crash"):
-                MaoStore(self.root)
-        with closing(sqlite3.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
-            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-        self.assertEqual(self._legacy_snapshot(), before)
-        with MaoStore(self.root)._connect() as conn:
-            self.assertTrue(_inspect_schema_gaps_conn(conn)["is_complete"])
-
-    def test_v11_routing_is_readable_and_finish_refuses_archived_dispatch(self):
-        now = utc_now_iso()
-        result = self.root / "legacy-result.md"
-        result.write_text("Legacy local fixture\n")
-        with closing(sqlite3.connect(self.path)) as conn, conn:
-            conn.execute("UPDATE tasks SET task_dir = ?, result_file = ? WHERE task_id = 'a'",
-                         (str(self.root), str(result)))
-            conn.execute("UPDATE dispatches SET task_dir = ?, created_at = ?, ended_at = ? WHERE dispatch_id = 'd-a'",
-                         (str(self.root), now, now))
-            conn.execute("UPDATE receipts SET created_at = ? WHERE dispatch_id = 'd-a'", (now,))
-            conn.execute(
-                "INSERT INTO dispatch_evidence (dispatch_id, unit_id, task_family, role, dimension, created_at) "
-                "VALUES ('d-a','fixture','report','author','verifiable_research',?)", (now,),
-            )
-            conn.execute(
-                "INSERT INTO shadow_comparisons (comparison_id,task_id,dispatch_id,strategy_version,snapshot_sha256,"
-                "requirement_sha256,plan_status,recommended_roles_json,actual_roles_json,exact_match,unit_match,"
-                "disagreement_json,outcome,created_at) VALUES ('legacy','a','d-a','legacy',?,?,'planned',"
-                "'{}','{}',1,1,'{}','verified',?)", ("a" * 64, "b" * 64, now),
-            )
-
-        store = MaoStore(self.root)
-        self.assertEqual(MaoStore.inspect_upgrade_conflicts(self.root)["schema_version"], SCHEMA_VERSION)
-        self.assertEqual(store.get_dispatch("d-a").get("protocol", "one-v1"), "one-v1")
-        self.assertEqual(show_comparison(store, "legacy")["outcome"], "verified")
-        env = {key: value for key, value in os.environ.items() if not key.startswith("MAO_")}
-        with patch.dict(os.environ, env, clear=True):
-            with self.assertRaisesRegex(ConflictError, "--state-dir"):
-                finish_dispatch(self.root, "d-a", status="verified", notes="Inspected the legacy result")
-        self.assertEqual(store.get_receipt("d-a")["summary"], "old claim")
-        self.assertEqual(store.get_receipt("d-a")["verification_status"], "unverified")
-        quality = compute_stats(store, task_family="report")["quality"]
-        self.assertEqual(sum(entry["n"] for entry in quality), 0)
-        with store._connect() as conn:
-            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-
-    def test_m04_m05_upgraded_database_checks_v2_schema_completeness(self):
+    def test_v16_schema_completeness_and_too_new_guard(self):
         store = MaoStore(self.root)
         with store._connect(write=True) as conn:
             conn.execute("DROP TRIGGER observations_no_update")
@@ -1221,22 +1240,6 @@ class MigrationTests(unittest.TestCase):
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         with self.assertRaisesRegex(MaoError, "newer than supported"):
             MaoStore(self.root)
-
-    def test_v12_adds_launch_spec_storage_without_rebuilding_dispatches(self):
-        old = self.root / "v12"
-        old.mkdir()
-        with closing(sqlite3.connect(old / "state.db")) as conn:
-            for ddl in _SCHEMA_STATEMENTS:
-                conn.execute(ddl.replace("        launch_spec_json TEXT,\n", ""))
-            conn.execute("PRAGMA user_version = 12")
-            conn.commit()
-        with patch.object(MaoStore, "_rebuild_table_preserving_columns") as rebuild:
-            store = MaoStore(old)
-            rebuild.assert_not_called()
-        with store._connect() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
-            self.assertIn("launch_spec_json", store._table_columns(conn, "dispatches"))
-            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ task's actual TaskSpec and workspace separately before dispatch. Profiles are
 not inferred from role names, and registration grants no source-write access.
 Prefer absolute approved source paths, since workers may run in isolated task
 directories rather than in the coordinator's working directory.
-Managed dispatches must use outcome-v2 and local adapters. Generic remains
+Managed dispatches must use TaskSpec-bound outcome settlement and local adapters. Generic remains
 subject to its existing unowned-launch restrictions.
 
 ## Observe Actual State
@@ -61,7 +61,7 @@ mao workflow advance --run "$RUN_ID" --state-dir .mao --json
 
 - The plan and assignments stored on the managed run.
 - Every active node's actual attempts, dispatch state, and known principal.
-- Sealed outcome-v2 settlement references for accepted nodes.
+- Sealed outcome settlement references for accepted nodes.
 - Gates, pending verification, and relevant task/spec identities.
 - A deterministic `state_digest` for compare-and-set reconciliation.
 

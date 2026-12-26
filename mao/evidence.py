@@ -10,12 +10,11 @@ import math
 import sqlite3
 from typing import Any
 
-from mao import outcome
-from mao.contracts import _coordinator_only, _latest, _load_contract
+from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.errors import ConflictError, NotFoundError, ValidationError
 from mao.failures import classify_failure
-from mao.models import TERMINAL_DISPATCH_STATUSES, utc_now_iso
+from mao.models import utc_now_iso
 from mao.registry import _read_site
 from mao.routing_data import (
     DIMS,
@@ -34,22 +33,6 @@ from mao.selector import BASE_GATES, REVIEW, beta_lower, validate_evidence
 DEFAULT_WINDOW_DAYS = 60
 EVIDENCE_ROLES = ("author", "lead_reviewer", "adjudicator", "executor", "research")
 EVIDENCE_DIMENSIONS = DIMS + REVIEW
-VERDICTS = ("verified", "refuted", "unverified")
-VERDICT_SOURCES = ("independent_review", "blind_adjudication", "citation_check", "receipt")
-
-_ROLE_DEFAULT_SOURCE = {
-    "author": "independent_review",
-    "lead_reviewer": "independent_review",
-    "adjudicator": "blind_adjudication",
-    "executor": "independent_review",
-    "research": "citation_check",
-}
-_CONTRACT_PRIORITY = {
-    "contract_violation": 4,
-    "quality_refuted": 3,
-    "unverified": 2,
-    "verified": 1,
-}
 _OPERATIONAL_FAILURE_CLASSES = ("INFRA", "QUOTA", "TRUNCATION")
 
 
@@ -133,13 +116,10 @@ def record_evidence(
     acceptance_version: str | None = None,
     difficulty: str | None = None,
     cli_version: str | None = None,
-    verdict: str | None = None,
-    verdict_source: str | None = None,
-    verdict_at: str | None = None,
     notes: str = "",
     _allow_probe_mode: bool = False,
 ) -> dict[str, Any]:
-    """Bind routing attribution (and optional independent non-contract verdict) to a dispatch."""
+    """Bind routing attribution to a dispatch."""
     _coordinator_only()
     identifier(dispatch_id, "dispatch_id")
     identifier(unit_id, "unit_id")
@@ -167,31 +147,11 @@ def record_evidence(
         raise ValidationError("notes must be a string")
     _reject_secret_text(notes, "notes")
 
-    resolved_source: str | None = None
-    resolved_verdict_at: str | None = None
-    explicit_verdict_at = verdict_at is not None
-    if verdict is None:
-        require(verdict_source is None and verdict_at is None,
-                "verdict_source and verdict_at require --verdict")
-    else:
-        require(verdict in VERDICTS, f"verdict must be one of {', '.join(VERDICTS)}")
-        resolved_source = verdict_source or _ROLE_DEFAULT_SOURCE[role]
-        require(resolved_source in VERDICT_SOURCES,
-                f"verdict_source must be one of {', '.join(VERDICT_SOURCES)}")
-        if verdict_at is not None:
-            timestamp(verdict_at)
-            resolved_verdict_at = verdict_at
-        else:
-            resolved_verdict_at = utc_now_iso()
-
     with store._connect(write=True) as conn:
         dispatch = store._get_dispatch_row(conn, dispatch_id)
-        outcome.require_current_protocol(dispatch["protocol"])
-        if verdict is not None:
-            raise ConflictError("outcome-v2 routing verdicts require independent outcome settlement")
         spec = store._outcome_spec_conn(conn, dispatch)
         if (spec.get("probe") is not None) != _allow_probe_mode:
-            raise ConflictError("Probe-bound outcome-v2 dispatches require transactional probe recording")
+            raise ConflictError("Probe-bound dispatches require transactional probe recording")
         if task_family != spec["family"]:
             raise ValidationError("Evidence task_family must match the frozen TaskSpec family")
         if effort is None:
@@ -278,10 +238,7 @@ def record_evidence(
                 and existing["acceptance_version"] == acceptance_version
                 and existing["difficulty"] == difficulty
                 and existing["cli_version"] == cli_version
-                and existing["verdict"] == verdict
-                and existing["verdict_source"] == resolved_source
                 and existing["notes"] == notes
-                and (not explicit_verdict_at or existing["verdict_at"] == resolved_verdict_at)
             )
             if not same:
                 raise ConflictError(
@@ -295,8 +252,8 @@ def record_evidence(
         cur = conn.execute(
             "INSERT INTO dispatch_evidence "
             "(dispatch_id, unit_id, effort, task_family, role, dimension, mode, deadline_seconds, "
-            "acceptance_version, difficulty, cli_version, verdict, verdict_source, verdict_at, notes, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "acceptance_version, difficulty, cli_version, notes, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 dispatch_id,
                 unit_id,
@@ -309,9 +266,6 @@ def record_evidence(
                 acceptance_version,
                 difficulty,
                 cli_version,
-                verdict,
-                resolved_source,
-                resolved_verdict_at,
                 notes,
                 now,
             ),
@@ -325,16 +279,7 @@ def record_evidence(
 
 def _has_probe_attribution_label(row: sqlite3.Row) -> bool:
     acceptance = row["acceptance_version"]
-    return not row["legacy_probe_label"] and (
-        row["mode"] == "probe" or (isinstance(acceptance, str) and acceptance.startswith("probe-"))
-    )
-
-
-def record_verdict(store: MaoStore, *, dispatch_id: str, dimension: str, verdict: str,
-                   verdict_source: str | None = None, verdict_at: str | None = None,
-                   notes: str | None = None) -> dict[str, Any]:
-    outcome.require_current_protocol(store.get_dispatch(dispatch_id)["protocol"])
-    raise ConflictError("Routing verdicts require independent outcome settlement")
+    return row["mode"] == "probe" or (isinstance(acceptance, str) and acceptance.startswith("probe-"))
 
 
 def list_evidence(
@@ -379,59 +324,6 @@ def list_evidence(
         return [_deserialize_attribution(r) for r in rows]
 
 
-def _classify_contract_evidence(evidence: dict[str, Any]) -> str:
-    verdict = evidence.get("verdict")
-    reasons = set(evidence.get("reasons") or [])
-    if verdict == "refuted":
-        return "contract_violation" if "protected_path_violation" in reasons else "quality_refuted"
-    if verdict == "unverified" and "previous_refuted" in reasons:
-        return "contract_violation" if "protected_path_violation" in reasons else "quality_refuted"
-    if verdict == "verified":
-        return "verified"
-    return "unverified"
-
-
-def _load_contract_verdicts_by_dispatch(
-    conn: sqlite3.Connection, task_ids: set[str]
-) -> dict[str, dict[str, Any]]:
-    if not task_ids:
-        return {}
-    ordered_tasks = sorted(task_ids)
-    placeholders = ",".join("?" for _ in ordered_tasks)
-    contract_rows = conn.execute(
-        f"SELECT contract_id FROM contracts WHERE task_id IN ({placeholders}) ORDER BY rowid ASC",
-        tuple(ordered_tasks),
-    ).fetchall()
-    by_dispatch: dict[str, dict[str, Any]] = {}
-    for crow in contract_rows:
-        contract = _load_contract(conn, crow["contract_id"])
-        latest, _ = _latest(conn, contract)
-        if latest is None:
-            continue
-        disp_id = latest.get("dispatch_id")
-        if not disp_id:
-            continue
-        kind = _classify_contract_evidence(latest)
-        verified_at = latest.get("verified_at")
-        candidate = {
-            "kind": kind,
-            "verified_at": verified_at,
-            "contract_id": contract["contract_id"],
-            "evidence_hash": latest["evidence_hash"],
-        }
-        existing = by_dispatch.get(disp_id)
-        if existing is None:
-            by_dispatch[disp_id] = candidate
-            continue
-        new_prio = _CONTRACT_PRIORITY[kind]
-        old_prio = _CONTRACT_PRIORITY[existing["kind"]]
-        if new_prio > old_prio or (
-            new_prio == old_prio and (verified_at or "") >= (existing["verified_at"] or "")
-        ):
-            by_dispatch[disp_id] = candidate
-    return by_dispatch
-
-
 def _validate_filters(
     *,
     unit_id: str | None = None,
@@ -474,309 +366,28 @@ def _validate_filters(
     return clauses, params, active
 
 
-def resolve_dispatch_quality_outcome(
-    *,
-    attempt: int,
-    retry_of: str | None,
-    ledger_entries: list[dict[str, Any]],
-    contract_info: dict[str, Any] | None,
-    explicit_verdict: str | None,
-    explicit_verdict_at: str | None,
-    attribution_created_at: str | None,
-    receipt_outcome: str | None,
-    receipt_verification_status: str | None,
-    receipt_verified_at: str | None,
-    receipt_created_at: str | None,
-    dispatch_ended_at: str | None,
-    dispatch_created_at: str | None,
-    since_dt: datetime,
-    as_of_dt: datetime,
-) -> dict[str, Any]:
-    """Shared Phase A window-aware quality outcome resolver used by evidence stats and probes."""
-    if int(attempt) != 1 or retry_of is not None:
-        return {
-            "category": "retry",
-            "quality_outcome": None,
-            "exclusion_reason": "retry",
-            "verdict": "unverified",
-            "source": "none",
-            "in_window_qual": False,
-        }
-
-    # Only in-window ledger events take precedence over a current independent sample.
-    all_cv_entries = [e for e in ledger_entries if e["failure_class"] == "CONTRACT_VIOLATION"]
-    all_op_entries = [
-        e for e in ledger_entries if e["failure_class"] in ("INFRA", "QUOTA", "TRUNCATION")
-    ]
-    all_qual_entries = [
-        e for e in ledger_entries
-        if e["failure_class"] == "QUALITY" and e["source"] == "manual"
-    ]
-    cv_entries = [
-        e for e in all_cv_entries
-        if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
-    ]
-    op_entries = [
-        e for e in all_op_entries
-        if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
-    ]
-    qual_entries = [
-        e for e in all_qual_entries
-        if _in_range(_parse_ts(e["created_at"]), since_dt, as_of_dt)
-    ]
-    has_outside_ledger_precedence = bool(
-        all_cv_entries or all_op_entries or all_qual_entries
-    )
-    in_window_qual = bool(qual_entries)
-
-    # 1a. CONTRACT_VIOLATION -> separate compliance_rate, never deducts quality.
-    if cv_entries or (contract_info and contract_info["kind"] == "contract_violation"):
-        ev_ts = _parse_ts(
-            contract_info["verified_at"]
-            if (contract_info and contract_info["kind"] == "contract_violation")
-            else cv_entries[-1]["created_at"]
-        )
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            return {
-                "category": "outside_window",
-                "quality_outcome": None,
-                "exclusion_reason": "outside_window",
-                "verdict": "unverified",
-                "source": "none",
-                "in_window_qual": in_window_qual,
-            }
-        return {
-            "category": "contract_violation",
-            "quality_outcome": None,
-            "exclusion_reason": "contract_violation",
-            "verdict": "refuted",
-            "source": "contract" if (contract_info and contract_info["kind"] == "contract_violation") else "ledger",
-            "in_window_qual": in_window_qual,
-        }
-
-    # 1b. Operational failures (INFRA / QUOTA / TRUNCATION) NEVER deduct quality.
-    if op_entries:
-        ev_ts = _parse_ts(op_entries[-1]["created_at"])
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            return {
-                "category": "outside_window",
-                "quality_outcome": None,
-                "exclusion_reason": "outside_window",
-                "verdict": "unverified",
-                "source": "none",
-                "in_window_qual": in_window_qual,
-            }
-        classes = {e["failure_class"] for e in op_entries}
-        op_key = "infra" if "INFRA" in classes else ("quota" if "QUOTA" in classes else "truncation")
-        return {
-            "category": op_key,
-            "quality_outcome": None,
-            "exclusion_reason": op_key,
-            "verdict": "unverified",
-            "source": "ledger",
-            "in_window_qual": in_window_qual,
-        }
-
-    # 1c. Sealed contract verdict takes precedence when present (in-window manual QUALITY refutation fails closed).
-    if contract_info is not None:
-        if contract_info["kind"] == "verified" and qual_entries:
-            ev_ts = _parse_ts(qual_entries[-1]["created_at"])
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                return {
-                    "category": "outside_window",
-                    "quality_outcome": None,
-                    "exclusion_reason": "outside_window",
-                    "verdict": "unverified",
-                    "source": "none",
-                    "in_window_qual": in_window_qual,
-                }
-            return {
-                "category": "refuted",
-                "quality_outcome": "refuted",
-                "exclusion_reason": None,
-                "verdict": "refuted",
-                "source": "manual_quality_ledger",
-                "in_window_qual": in_window_qual,
-            }
-        ev_ts = _parse_ts(contract_info["verified_at"])
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            return {
-                "category": "outside_window",
-                "quality_outcome": None,
-                "exclusion_reason": "outside_window",
-                "verdict": "unverified",
-                "source": "none",
-                "in_window_qual": in_window_qual,
-            }
-        if contract_info["kind"] == "verified":
-            return {
-                "category": "verified",
-                "quality_outcome": "verified",
-                "exclusion_reason": None,
-                "verdict": "verified",
-                "source": "contract",
-                "in_window_qual": in_window_qual,
-            }
-        if contract_info["kind"] == "quality_refuted":
-            return {
-                "category": "refuted",
-                "quality_outcome": "refuted",
-                "exclusion_reason": None,
-                "verdict": "refuted",
-                "source": "contract",
-                "in_window_qual": in_window_qual,
-            }
-        return {
-            "category": "unverified",
-            "quality_outcome": None,
-            "exclusion_reason": "unverified",
-            "verdict": "unverified",
-            "source": "contract",
-            "in_window_qual": in_window_qual,
-        }
-
-    # 1d. Manual QUALITY failure ledger entry (e.g. independent review refutation).
-    if qual_entries:
-        ev_ts = _parse_ts(qual_entries[-1]["created_at"])
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            return {
-                "category": "outside_window",
-                "quality_outcome": None,
-                "exclusion_reason": "outside_window",
-                "verdict": "unverified",
-                "source": "none",
-                "in_window_qual": in_window_qual,
-            }
-        return {
-            "category": "refuted",
-            "quality_outcome": "refuted",
-            "exclusion_reason": None,
-            "verdict": "refuted",
-            "source": "manual_quality_ledger",
-            "in_window_qual": in_window_qual,
-        }
-
-    # 1e. Explicit independent non-contract verdict (review/adjudication/research).
-    if explicit_verdict is not None:
-        ev_ts = _parse_ts(explicit_verdict_at or attribution_created_at)
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            return {
-                "category": "outside_window",
-                "quality_outcome": None,
-                "exclusion_reason": "outside_window",
-                "verdict": "unverified",
-                "source": "none",
-                "in_window_qual": in_window_qual,
-            }
-        if explicit_verdict == "verified":
-            return {
-                "category": "verified",
-                "quality_outcome": "verified",
-                "exclusion_reason": None,
-                "verdict": "verified",
-                "source": "explicit",
-                "in_window_qual": in_window_qual,
-            }
-        if explicit_verdict == "refuted":
-            return {
-                "category": "refuted",
-                "quality_outcome": "refuted",
-                "exclusion_reason": None,
-                "verdict": "refuted",
-                "source": "explicit",
-                "in_window_qual": in_window_qual,
-            }
-        return {
-            "category": "unverified",
-            "quality_outcome": None,
-            "exclusion_reason": "unverified",
-            "verdict": "unverified",
-            "source": "explicit",
-            "in_window_qual": in_window_qual,
-        }
-
-    # 1f. Verified completion receipt (independent verification only; internal-only excluded).
-    if receipt_outcome is not None:
-        ev_ts = _parse_ts(receipt_verified_at or receipt_created_at)
-        if not _in_range(ev_ts, since_dt, as_of_dt):
-            return {
-                "category": "outside_window",
-                "quality_outcome": None,
-                "exclusion_reason": "outside_window",
-                "verdict": "unverified",
-                "source": "none",
-                "in_window_qual": in_window_qual,
-            }
-        if receipt_outcome == "succeeded" and receipt_verification_status == "verified":
-            return {
-                "category": "verified",
-                "quality_outcome": "verified",
-                "exclusion_reason": None,
-                "verdict": "verified",
-                "source": "receipt",
-                "in_window_qual": in_window_qual,
-            }
-        return {
-            "category": "unverified",
-            "quality_outcome": None,
-            "exclusion_reason": "unverified",
-            "verdict": "unverified",
-            "source": "receipt",
-            "in_window_qual": in_window_qual,
-        }
-
-    if has_outside_ledger_precedence:
-        return {
-            "category": "outside_window",
-            "quality_outcome": None,
-            "exclusion_reason": "outside_window",
-            "verdict": "unverified",
-            "source": "none",
-            "in_window_qual": in_window_qual,
-        }
-
-    ev_ts = _parse_ts(dispatch_ended_at or dispatch_created_at)
-    if not _in_range(ev_ts, since_dt, as_of_dt):
-        return {
-            "category": "outside_window",
-            "quality_outcome": None,
-            "exclusion_reason": "outside_window",
-            "verdict": "unverified",
-            "source": "none",
-            "in_window_qual": in_window_qual,
-        }
-    return {
-        "category": "unverified",
-        "quality_outcome": None,
-        "exclusion_reason": "unverified",
-        "verdict": "unverified",
-        "source": "none",
-        "in_window_qual": in_window_qual,
-    }
-
-
 @dataclass(frozen=True)
-class _OutcomeV2Evidence:
+class _DispatchEvidence:
     quality: str
     compliant: bool | None
     delivered: bool | None
     truncated: bool
 
 
-def _outcome_v2_worker_failure(row: sqlite3.Row) -> str | None:
+def _worker_failure(row: sqlite3.Row) -> str | None:
     signal = classify_failure("", termination_reason=row["w_termination_reason"])
     if signal:
         return signal[0]
     return "TRUNCATION" if row["w_status"] == "timed_out" else None
 
 
-def _outcome_v2_evidence(
+def _dispatch_evidence(
     row: sqlite3.Row,
     ledger: list[dict[str, Any]],
     failed_reviews: list[sqlite3.Row],
     since: datetime,
     as_of: datetime,
-) -> _OutcomeV2Evidence | None:
+) -> _DispatchEvidence | None:
     spec = json.loads(row["frozen_spec_json"]) if row["frozen_spec_json"] else None
     if not spec or row["task_family"] != spec["family"]:
         return None
@@ -796,7 +407,7 @@ def _outcome_v2_evidence(
     ), None)
     worker_end = _parse_ts(row["w_ended_at"])
     worker_has_ended = worker_end is not None and worker_end <= as_of
-    worker_failure = _outcome_v2_worker_failure(row) if worker_has_ended else None
+    worker_failure = _worker_failure(row) if worker_has_ended else None
     if operational is None and worker_failure and _in_range(worker_end, since, as_of):
         operational = worker_failure
 
@@ -857,7 +468,7 @@ def _outcome_v2_evidence(
         and not (operational or cancelled or violation or quality_failed_in_window)
     ):
         delivered = False
-    return _OutcomeV2Evidence(quality, compliant, delivered, truncated)
+    return _DispatchEvidence(quality, compliant, delivered, truncated)
 
 
 def _aggregate_internal(
@@ -915,7 +526,6 @@ def _aggregate_internal(
             d.attempt AS d_attempt,
             d.retry_of AS d_retry_of,
             d.status AS d_status,
-            d.protocol AS d_protocol,
             d.created_at AS d_created_at,
             d.started_at AS d_started_at,
             d.ended_at AS d_ended_at,
@@ -953,10 +563,6 @@ def _aggregate_internal(
     ).fetchall()
 
     dispatch_ids = {r["dispatch_id"] for r in attr_rows}
-    task_ids = {r["d_task_id"] for r in attr_rows if r["d_protocol"] == "one-v1"}
-
-    contract_by_dispatch = _load_contract_verdicts_by_dispatch(conn, task_ids)
-
     ledger_by_dispatch: dict[str, list[dict[str, Any]]] = defaultdict(list)
     probe_by_dispatch: dict[str, dict[str, Any]] = {}
     failed_reviews: dict[str, list[sqlite3.Row]] = defaultdict(list)
@@ -988,11 +594,11 @@ def _aggregate_internal(
                 )
             probe_by_dispatch[did_key] = dict(prow)
 
-    v2_evidence: dict[str, _OutcomeV2Evidence | None] = {}
+    evidence_by_dispatch: dict[str, _DispatchEvidence | None] = {}
     for row in attr_rows:
         dispatch_id = row["dispatch_id"]
-        if row["d_protocol"] == "outcome-v2" and dispatch_id not in v2_evidence:
-            v2_evidence[dispatch_id] = _outcome_v2_evidence(
+        if dispatch_id not in evidence_by_dispatch:
+            evidence_by_dispatch[dispatch_id] = _dispatch_evidence(
                 row, ledger_by_dispatch.get(dispatch_id, []), failed_reviews.get(dispatch_id, []), since_dt, as_of_dt,
             )
 
@@ -1017,7 +623,6 @@ def _aggregate_internal(
                 or probe_info["task_family"] != row["task_family"]
                 or probe_info["role"] != row["role"]
                 or probe_info["attribution_id"] != row["attribution_id"]
-                or row["legacy_probe_label"]
             ):
                 raise ConflictError(
                     f"Probe evidence attribution on dispatch {row['dispatch_id']!r} disagrees with probe_results identity",
@@ -1069,50 +674,20 @@ def _aggregate_internal(
         bucket = _qbucket(qkey)
         disp_id = row["dispatch_id"]
         probe_info = _linked_probe(row)
-        if row["d_protocol"] == "outcome-v2":
-            evidence = v2_evidence[disp_id]
-            if row["d_attempt"] != 1 or row["d_retry_of"] is not None:
-                bucket["excluded"]["retries"] += 1
-                continue
-            cat = evidence.quality if evidence else "unverified"
-            if probe_info is not None:
-                evaluated_at = _parse_ts(probe_info["evaluated_at"])
-                if evaluated_at is None or evaluated_at > as_of_dt:
-                    cat = "unverified"
-                elif not _in_range(_parse_ts(row["settled_at"]), since_dt, as_of_dt):
-                    cat = "outside_window"
-                else:
-                    cat = probe_info["quality_outcome"] or probe_info["exclusion_reason"] or "unverified"
-            if cat in ("verified", "refuted"):
-                _record_quality_sample(bucket, row, probe_info, success=(cat == "verified"))
-            else:
-                bucket["excluded"][cat] += 1
-            continue
-
-        resolved = resolve_dispatch_quality_outcome(
-            attempt=int(row["d_attempt"]),
-            retry_of=row["d_retry_of"],
-            ledger_entries=ledger_by_dispatch.get(disp_id, []),
-            contract_info=contract_by_dispatch.get(disp_id),
-            explicit_verdict=row["verdict"],
-            explicit_verdict_at=row["verdict_at"],
-            attribution_created_at=row["created_at"],
-            receipt_outcome=row["r_outcome"],
-            receipt_verification_status=row["r_verification_status"],
-            receipt_verified_at=row["r_verified_at"],
-            receipt_created_at=row["r_created_at"],
-            dispatch_ended_at=row["d_ended_at"],
-            dispatch_created_at=row["d_created_at"],
-            since_dt=since_dt,
-            as_of_dt=as_of_dt,
-        )
-        cat = resolved["category"]
-        if probe_info is not None and cat in ("verified", "refuted"):
-            # Only a transactionally admitted probe result can contribute to quality.
-            cat = probe_info["quality_outcome"] or probe_info["exclusion_reason"] or "unverified"
-        if cat == "retry":
+        evidence = evidence_by_dispatch[disp_id]
+        if row["d_attempt"] != 1 or row["d_retry_of"] is not None:
             bucket["excluded"]["retries"] += 1
-        elif cat in ("verified", "refuted"):
+            continue
+        cat = evidence.quality if evidence else "unverified"
+        if probe_info is not None:
+            evaluated_at = _parse_ts(probe_info["evaluated_at"])
+            if evaluated_at is None or evaluated_at > as_of_dt:
+                cat = "unverified"
+            elif not _in_range(_parse_ts(row["settled_at"]), since_dt, as_of_dt):
+                cat = "outside_window"
+            else:
+                cat = probe_info["quality_outcome"] or probe_info["exclusion_reason"] or "unverified"
+        if cat in ("verified", "refuted"):
             _record_quality_sample(bucket, row, probe_info, success=(cat == "verified"))
         else:
             bucket["excluded"][cat] += 1
@@ -1127,57 +702,20 @@ def _aggregate_internal(
     comp_buckets: dict[tuple[str, str, str, str], dict[str, int]] = {}
     for (u_id, eff, fam, r_name, disp_id), row in comp_seen.items():
         bkey = (u_id, eff, fam, r_name)
-        if row["d_protocol"] == "outcome-v2":
-            evidence = v2_evidence[disp_id]
-            compliant = evidence.compliant if evidence else None
-            probe = probe_by_dispatch.get(disp_id)
-            if (
-                compliant is True and probe is not None and row["settled_decision"] == "rejected"
-                and probe["quality_outcome"] != "refuted"
-            ):
-                # An administrative probe rejection is not an evaluated case.
-                compliant = None
-            if compliant is not None:
-                cb = comp_buckets.setdefault(bkey, {"n": 0, "s": 0, "violations": 0})
-                cb["n"] += 1
-                cb["s"] += int(compliant)
-                cb["violations"] += int(not compliant)
-            continue
-        ledger_entries = ledger_by_dispatch.get(disp_id, [])
-        contract_info = contract_by_dispatch.get(disp_id)
-        cv_entries = [e for e in ledger_entries if e["failure_class"] == "CONTRACT_VIOLATION"]
-        op_entries = [e for e in ledger_entries if e["failure_class"] in ("INFRA", "QUOTA", "TRUNCATION")]
-
-        if cv_entries or (contract_info and contract_info["kind"] == "contract_violation"):
-            ev_ts = _parse_ts(
-                contract_info["verified_at"]
-                if (contract_info and contract_info["kind"] == "contract_violation")
-                else cv_entries[-1]["created_at"]
-            )
-            if _in_range(ev_ts, since_dt, as_of_dt):
-                cb = comp_buckets.setdefault(bkey, {"n": 0, "s": 0, "violations": 0})
-                cb["n"] += 1
-                cb["violations"] += 1
-            continue
-
-        if op_entries and row["r_outcome"] is None and contract_info is None:
-            continue
-
-        eval_ts: datetime | None = None
-        evaluated = False
-        if contract_info is not None and contract_info["kind"] in ("verified", "quality_refuted"):
-            evaluated = True
-            eval_ts = _parse_ts(contract_info["verified_at"])
-        elif row["verdict"] in ("verified", "refuted"):
-            evaluated = True
-            eval_ts = _parse_ts(row["verdict_at"] or row["created_at"])
-        elif row["r_outcome"] is not None:
-            evaluated = True
-            eval_ts = _parse_ts(row["r_created_at"])
-        if evaluated and _in_range(eval_ts, since_dt, as_of_dt):
+        evidence = evidence_by_dispatch[disp_id]
+        compliant = evidence.compliant if evidence else None
+        probe = probe_by_dispatch.get(disp_id)
+        if (
+            compliant is True and probe is not None and row["settled_decision"] == "rejected"
+            and probe["quality_outcome"] != "refuted"
+        ):
+            # An administrative probe rejection is not an evaluated case.
+            compliant = None
+        if compliant is not None:
             cb = comp_buckets.setdefault(bkey, {"n": 0, "s": 0, "violations": 0})
             cb["n"] += 1
-            cb["s"] += 1
+            cb["s"] += int(compliant)
+            cb["violations"] += int(not compliant)
 
     # --- 3. Delivery aggregation (one vote per eligible dispatch) ---
     deliv_seen: dict[str, sqlite3.Row] = {}
@@ -1189,34 +727,14 @@ def _aggregate_internal(
     deliv_raw_by_unit_effort: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
 
     for disp_id, row in deliv_seen.items():
-        is_v2 = row["d_protocol"] == "outcome-v2"
-        has_receipt = row["r_outcome"] is not None
-        if is_v2:
-            evidence = v2_evidence[disp_id]
-            if evidence is None or evidence.delivered is None:
-                continue
-            receipt_at = _parse_ts(row["r_created_at"])
-            has_receipt = receipt_at is not None and receipt_at <= as_of_dt
-            delivered = evidence.delivered
-            truncated = evidence.truncated
-            started = row["w_termination_reason"] not in ("spawn_failed", "supervisor_crashed", "startup_timeout")
-        else:
-            if not has_receipt and row["d_status"] not in TERMINAL_DISPATCH_STATUSES:
-                continue
-            ev_ts = _parse_ts(row["d_ended_at"] or row["r_created_at"] or row["d_created_at"])
-            if not _in_range(ev_ts, since_dt, as_of_dt):
-                continue
-            ledger_classes = {e["failure_class"] for e in ledger_by_dispatch.get(disp_id, [])}
-            started = not (
-                row["w_termination_reason"] in ("spawn_failed", "supervisor_crashed")
-                or ("INFRA" in ledger_classes and not has_receipt)
-            )
-            truncated = (
-                "TRUNCATION" in ledger_classes
-                or row["w_status"] == "timed_out"
-                or row["d_status"] == "unverified"
-            )
-            delivered = has_receipt and row["r_outcome"] == "succeeded" and "TRUNCATION" not in ledger_classes
+        evidence = evidence_by_dispatch[disp_id]
+        if evidence is None or evidence.delivered is None:
+            continue
+        receipt_at = _parse_ts(row["r_created_at"])
+        has_receipt = receipt_at is not None and receipt_at <= as_of_dt
+        delivered = evidence.delivered
+        truncated = evidence.truncated
+        started = row["w_termination_reason"] not in ("spawn_failed", "supervisor_crashed", "startup_timeout")
 
         u_id = row["unit_id"]
         unit_info = units_meta.get(u_id)
@@ -1250,7 +768,7 @@ def _aggregate_internal(
             dbucket["truncated"] += 1
 
         start_ts = _parse_ts(row["d_started_at"] or row["w_started_at"] or row["d_created_at"])
-        end_ts = _parse_ts(row["w_ended_at"] if is_v2 else row["d_ended_at"] or row["r_created_at"])
+        end_ts = _parse_ts(row["w_ended_at"])
         duration = max(0.0, (end_ts - start_ts).total_seconds()) if (start_ts and end_ts) else None
 
         succeeded_on_time = False
@@ -1262,7 +780,7 @@ def _aggregate_internal(
                 succeeded_on_time = True
             else:
                 dbucket["late"] += 1
-        elif not has_receipt and (not is_v2 or not MaoStore._outcome_receipt_optional(row)):
+        elif not has_receipt and not MaoStore._outcome_receipt_optional(row):
             dbucket["missing_receipt"] += 1
         elif has_receipt and row["r_outcome"] == "failed":
             dbucket["failed_receipt"] += 1
@@ -1286,13 +804,13 @@ def _aggregate_internal(
     inferred_failures: dict[str, str] = {}
     for worker in conn.execute(
         "SELECT w.dispatch_id, w.host, w.adapter, w.status AS w_status, "
-        "w.termination_reason AS w_termination_reason, w.ended_at, d.protocol "
-        "FROM workers w JOIN dispatches d USING (dispatch_id)"
+        "w.termination_reason AS w_termination_reason, w.ended_at "
+        "FROM workers w"
     ):
         disp_id = worker["dispatch_id"]
         worker_host_adapter[disp_id] = (worker["host"], worker["adapter"])
-        if worker["protocol"] == "outcome-v2" and _in_range(_parse_ts(worker["ended_at"]), since_dt, as_of_dt):
-            failure = _outcome_v2_worker_failure(worker)
+        if _in_range(_parse_ts(worker["ended_at"]), since_dt, as_of_dt):
+            failure = _worker_failure(worker)
             if failure:
                 inferred_failures[disp_id] = failure
 

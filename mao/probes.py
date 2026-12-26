@@ -1448,7 +1448,7 @@ def _evaluate_complete_set_drift_conn(
 
     run_start = conn.execute(
         "SELECT MIN(p.probe_result_id) AS first_result_id, MIN(p.created_at) AS first_result_at, "
-        "MIN(CASE WHEN d.protocol = 'outcome-v2' THEN d.created_at END) AS first_v2_dispatch_at "
+        "MIN(d.created_at) AS first_dispatch_at "
         "FROM probe_results p JOIN dispatches d ON d.dispatch_id = p.dispatch_id "
         "WHERE p.probe_run_id = ? AND p.unit_id = ? AND p.effort = ? "
         "AND p.suite_version = ? AND p.suite_sha256 = ?",
@@ -1458,16 +1458,16 @@ def _evaluate_complete_set_drift_conn(
     run_meta = conn.execute(
         "SELECT created_at, started_after_drift_event_id FROM probe_runs WHERE probe_run_id = ?", (probe_run_id,)
     ).fetchone()
-    first_v2_dispatch = _parse_ts(run_start["first_v2_dispatch_at"])
+    first_dispatch = _parse_ts(run_start["first_dispatch_at"])
 
     def dispatch_predates(event: sqlite3.Row | None) -> bool:
-        if first_v2_dispatch is None or event is None:
+        if first_dispatch is None or event is None:
             return False
         event_time = timestamp(event["created_at"])
         # Legacy drift events only have second precision.
         if "." not in event["created_at"]:
             event_time += timedelta(seconds=1)
-        return first_v2_dispatch <= event_time
+        return first_dispatch <= event_time
 
     if existing is None:
         # After explicit --clear-baseline, delayed older sets predating the reset cannot establish a baseline.
@@ -1790,7 +1790,7 @@ def _outcome_probe_verdict_conn(
         "SELECT * FROM outcome_settlements WHERE dispatch_id = ?", (dispatch_id,),
     ).fetchone()
     if settled is None:
-        raise BlockedError("Probe recording requires a settled outcome-v2 dispatch")
+        raise BlockedError("Probe recording requires a settled dispatch")
     since = now - timedelta(days=DEFAULT_WINDOW_DAYS)
     if not _in_range(_parse_ts(settled["created_at"]), since, now):
         return "unverified", None, "outside_window"
@@ -1931,7 +1931,6 @@ def record_probe_result(
         trusted_now_dt = _trusted_now_utc()
         _check_or_seal_suite_conn(conn, suite, write=True)
         disp_row = store._get_dispatch_row(conn, dispatch_id)
-        outcome.require_current_protocol(disp_row["protocol"])
         spec = store._outcome_spec_conn(conn, disp_row)
         trusted_now_iso = trusted_now_dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
         site = _read_site(conn)

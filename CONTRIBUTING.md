@@ -11,7 +11,7 @@ zero-dependency Python CLI for orchestrating headless coding/research agents.
 - **Least privilege by default.** Adapters must never enable
   skip-all-permissions modes unless the coordinator explicitly opts in.
 - **No required receipt, no success.** A clean exit alone never proves
-  success. Only an outcome-v2 Codex launch frozen as read-only may omit the
+  success. Only a Codex launch frozen as read-only may omit the
   receipt, and it still requires independent checks and sealed coordinator
   acceptance; any supplied receipt must validate. Keep that invariant intact.
 - **Capability is data, not code.** Routing declarations live in the registry

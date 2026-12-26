@@ -2,25 +2,31 @@
 
 This guide covers the two multi-step workflows beyond the single-task quickstart in [README.md](../README.md):
 
-1. **[outcome-v2 Workflows](#outcome-v2-workflows)** — Structured settlement with frozen `TaskSpec` contracts, independent observation and review, `coding` Git worktrees, the Codex `read-only` exception, and controlled external effects.
+1. **[Outcome Workflows](#outcome-workflows)** — Structured settlement with frozen `TaskSpec` contracts, independent observation and review, `coding` Git worktrees, the Codex `read-only` exception, and controlled external effects.
 2. **[Multi-Task Coordinator Workflow](#multi-task-coordinator-workflow)** — Multi-task runs with DAG dependencies, decision gates, SSH placement, polling, receipts, verification, and retry / circuit-breaker recovery.
 
 For all 24 top-level commands and global options, see the [CLI Command Reference](cli-reference.md). For internal state machines and schemas, see [Architecture](architecture.md). For contract compilation, model-proposed plans, and scoped context bundles, see [Adaptive Workflows](adaptive-workflows.md).
 
 ---
 
-## outcome-v2 Workflows
+## Outcome Workflows
 
 ### Single-Task Entry Point and 6-Step Acceptance
 
-Check for `one-v2` in `mao --version --json` before launching. All new dispatches use `outcome-v2`.
+Check for `outcome` in `mao --version --json` before launching. Every dispatch uses a frozen TaskSpec and registered workspace.
 
 ```bash
-mao dispatch one --protocol outcome-v2 --agent codex --profile report \
-  --text-file task.txt --request-id report-01 --wait --json
+mao run create --name "report-run" --json
+mao task create --run "$RUN_ID" --slug report --brief "$TASK_DIR/TASK.md" \
+  --result-file "$TASK_DIR/result.md" --json
+mao task profile render report --workspace-id "$WORKSPACE_ID" > spec.json
+mao task spec set "$TASK_ID" --file spec.json --json
+mao workspace register "$WORKSPACE_ID" --kind task_dir --root "$TASK_DIR" --json
+mao worker start --task "$TASK_ID" --agent codex --workspace-id "$WORKSPACE_ID" \
+  --request-id report-01 --wait --json
 ```
 
-This local entry point creates a task directory, registers a workspace, and freezes a TaskSpec. The default profile is `report`. The worker writes the result, a token-bound receipt, and the separate `outcome_file` described in `TASK.md`. After the worker exits, the coordinator uses the same state directory for each step.
+The worker writes the result, a token-bound receipt, and the separate outcome declaration (`<dispatch_id>.outcome.json`). After the worker exits, the coordinator uses the same state directory for each step.
 
 ```bash
 mao outcome ingest "$DISPATCH_ID" --json
@@ -32,11 +38,11 @@ mao outcome show "$DISPATCH_ID" --json
 mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "Accepted after independent review" --json
 ```
 
-Use `subject_digest` from the first `outcome show` and `candidate_seal` from the second. A succeeded receipt records the worker's claim. Only `finish` accepts the v2 outcome and unlocks downstream tasks. It releases the accepted workspace claim and attempts to complete an eligible single-task run. If `run_completed` is false after acceptance, resolve the run blocker and replay `finish` with the same seal and notes, or use `mao run complete`. Use `mao run complete` for eligible multi-task runs. `--demo` uses the same `report` lifecycle on this checkout, with a fixed offline worker. It returns `unverified` until independently reviewed and sealed.
+Use `subject_digest` from the first `outcome show` and `candidate_seal` from the second. A succeeded receipt records the worker's claim. Only `finish` accepts the outcome and unlocks downstream tasks. It releases the accepted workspace claim and attempts to complete an eligible single-task run. If `run_completed` is false after acceptance, resolve the run blocker and replay `finish` with the same seal and notes, or use `mao run complete`. Use `mao run complete` for eligible multi-task runs.
 
 ### Coding Worktrees and Explicit Workspace Flow
 
-`mao task profile list` shows the eight portable templates. Render a TaskSpec with `mao task profile render coding --workspace-id "$WORKSPACE_ID"`, register the matching `git_worktree` workspace, and save the rendered JSON with `mao task spec set "$TASK_ID" --file spec.json`. Keep the brief in the task directory and write the deliverable and outcome declaration inside the checkout. Start with `mao worker start --protocol outcome-v2 --workspace-id "$WORKSPACE_ID" --task "$TASK_ID" --agent codex`. For writable local launches with Codex, Claude, or agy, MAO creates `<state_dir>/protocols/<dispatch_id>/` for the token-bound receipt. The launch output reports `receipt_file`. Use this explicit workspace flow for coding and for tasks that need additional checks or effects. `mao outcome providers --json` shows the available providers.
+`mao task profile list` shows the eight portable templates. Render a TaskSpec with `mao task profile render coding --workspace-id "$WORKSPACE_ID"`, register the matching `git_worktree` workspace, and save the rendered JSON with `mao task spec set "$TASK_ID" --file spec.json`. Keep the brief in the task directory and write the deliverable and outcome declaration inside the checkout. Start with `mao worker start --workspace-id "$WORKSPACE_ID" --task "$TASK_ID" --agent codex`. For writable local launches with Codex, Claude, or agy, MAO creates `<state_dir>/protocols/<dispatch_id>/` for the token-bound receipt. The launch output reports `receipt_file`. Use this explicit workspace flow for coding and for tasks that need additional checks or effects. `mao outcome providers --json` shows the available providers.
 
 ### Managed SSH report dispatch
 
@@ -54,9 +60,9 @@ mao worker status "$DISPATCH_ID" --json
 
 Read the dispatch ID from the response or error details. After a lost reply, inspect it with `worker status` and replay the same `dispatch ssh` request ID with the same arguments. The coordinator records the execution identity before sending the launch. Replay requires that same executor record. The execution host supervises the worker independently of SSH and reports its confirmed exit. Use `worker stop "$DISPATCH_ID"` to stop the remote worker and verify its exit before rejecting the attempt.
 
-After confirmed exit, ingest and observe from the coordinator. Check the report text against the task and record the independent review against the shown subject digest. Follow the [standard outcome-v2 acceptance steps](#single-task-entry-point-and-6-step-acceptance) and read the report using `mao dispatch report "$DISPATCH_ID" --json` after observation. Run `dispatch finish` from the coordinator with the current seal. It submits the finish to the execution host, then records that same settlement and report in the coordinator's DAG. If the finish reply is lost, retry with the same seal and notes. An accepted report can be read from the coordinator without reconnecting.
+After confirmed exit, ingest and observe from the coordinator. Check the report text against the task and record the independent review against the shown subject digest. Follow the [standard acceptance steps](#single-task-entry-point-and-6-step-acceptance) and read the report using `mao dispatch report "$DISPATCH_ID" --json` after observation. Run `dispatch finish` from the coordinator with the current seal. It submits the finish to the execution host, then records that same settlement and report in the coordinator's DAG. If the finish reply is lost, retry with the same seal and notes. An accepted report can be read from the coordinator without reconnecting.
 
-This path supports ordinary run/task DAGs and the managed Claude, agy, and Codex adapters. For a host-local workflow, invoke the local outcome-v2 commands over SSH on the execution host.
+This path supports ordinary run/task DAGs and the managed Claude, agy, and Codex adapters. For a host-local workflow, invoke the local outcome commands over SSH on the execution host.
 
 ### Read-Only Exception (Codex `--sandbox read-only`)
 
@@ -64,7 +70,7 @@ For a read-access TaskSpec launched with Codex `--sandbox read-only`, the coordi
 
 ### Controlled Effects and Independent Readback
 
-For a TaskSpec effect, a live worker with authorized state access can propose an `effect intent` using its launch token. A sandboxed worker can send the proposed effect ID and idempotency key to the coordinator to record. The coordinator resolves the approval gate and calls `effect execute` with the same idempotency key. `effect readback` gathers independent evidence and `effect reconcile` records the disposition when conclusive. Partial completion and unknown or in-flight effects block `finish`. The built-ins cover local mock, numeric-loopback HTTP, and a sandboxed fixture command. A Python caller can configure its own broker. See the [outcome-v2 lifecycle](architecture.md#310-outcome-v2-settlement).
+For a TaskSpec effect, a live worker with authorized state access can propose an `effect intent` using its launch token. A sandboxed worker can send the proposed effect ID and idempotency key to the coordinator to record. The coordinator resolves the approval gate and calls `effect execute` with the same idempotency key. `effect readback` gathers independent evidence and `effect reconcile` records the disposition when conclusive. Partial completion and unknown or in-flight effects block `finish`. The built-ins cover local mock, numeric-loopback HTTP, and a sandboxed fixture command. A Python caller can configure its own broker. See the [outcome lifecycle](architecture.md#310-outcome-settlement).
 
 ---
 
@@ -98,5 +104,5 @@ For a managed SSH report, stop and inspect the worker from the coordinator using
 ## See Also
 
 - [CLI Command Reference](cli-reference.md) — Full command table and global options.
-- [Architecture](architecture.md) — State machine transitions, [outcome-v2 settlement](architecture.md#310-outcome-v2-settlement), and adapter safety boundaries.
+- [Architecture](architecture.md) — State machine transitions, [outcome settlement](architecture.md#310-outcome-settlement), and adapter safety boundaries.
 - [Coordinator Skill](../skills/mao/SKILL.md) — Operating discipline for coordinator agents driving `mao`.

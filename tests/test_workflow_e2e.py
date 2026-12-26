@@ -71,7 +71,7 @@ class WorkflowExecutionValidationTests(unittest.TestCase):
         binary.chmod(0o700)
         result = self.manager.start_worker(
             task["task_id"], adapter="codex", binary=str(binary),
-            protocol="outcome-v2", workspace_id=task["task_id"],
+            workspace_id=task["task_id"],
             timeout_sec=15, stall_timeout_sec=10, wait=True,
         )
         self.assertFalse(result["wait_timed_out"], result)
@@ -178,7 +178,7 @@ class WorkflowExecutionValidationTests(unittest.TestCase):
         task = tasks["execute"]
         with self.assertRaisesRegex(SafetyError, "unowned_launch"):
             self.manager.start_worker(
-                task["task_id"], adapter="generic", protocol="outcome-v2", workspace_id=task["task_id"],
+                task["task_id"], adapter="generic", workspace_id=task["task_id"],
                 command_template=[sys.executable, str(FIXTURE), task["node_id"]],
             )
         self.assertEqual(self.store.list_dispatches(), [])

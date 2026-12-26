@@ -1,4 +1,4 @@
-"""A coordinator dispatch backed by the normal outcome-v2 runtime over SSH."""
+"""A coordinator dispatch backed by the normal outcome runtime over SSH."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 
 from mao import outcome
 from mao.adapters import validate_ssh_host
-from mao.db import MaoStore
+from mao.db import MaoStore, open_store
 from mao.errors import BlockedError, ConflictError, NotFoundError, ValidationError
 from mao.models import (
     DEFAULT_STALL_TIMEOUT_SEC,
@@ -25,8 +25,33 @@ from mao.models import (
     utc_now_iso,
     validate_safe_id,
 )
-from mao.one import _open_store, _write_brief
 from mao.worker import WorkerManager
+
+
+def _write_brief(
+    brief: Path, text: str, result: Path, dispatch_id: str, receipt: str, spec: dict[str, Any],
+    *, destination: Path | None = None,
+) -> None:
+    item = spec["required_outcomes"][0]
+    example = outcome.canonical_json({
+        "dispatch_id": dispatch_id, "completion": "complete", "launch_token": "<matching launch token>",
+        "declaration": {"items": [{"id": item["id"], "ref": result.name}]},
+    })
+    with (destination or brief).open("x", encoding="utf-8") as file:
+        file.write(
+            f"# Task\n\n{text.rstrip()}\n\n"
+            f"## Deliverable\n\nWrite your result to `{result}`.\n\n"
+            f"## Completion receipt\n\nWrite a JSON receipt to `{receipt}` with `dispatch_id` "
+            f"set to `{dispatch_id}`. Include `outcome` (`succeeded` or `failed`), `summary`, "
+            "`files_changed` (list of paths), `remaining_work` (string), and the launch "
+            "token supplied in the worker prompt or `MAO_LAUNCH_TOKEN`. Use the key `launch_token`.\n"
+            f"\n## Outcome declaration\n\nWrite a separate JSON file to "
+            f"`{outcome.declaration_path(brief.parent, dispatch_id)}` using this format for complete delivery. "
+            "Use the supplied launch token and report the actual completion and items.\n\n"
+            f"```json\n{example}\n```\n\nThe coordinator ingests, collects, reviews, and settles the outcome.\n"
+        )
+        if item["kind"] == "structured":
+            file.write("\nWrite the result as a JSON object or array.\n")
 
 
 _AGENTS = ("claude", "agy", "codex")
@@ -115,7 +140,7 @@ def start_ssh_dispatch(
             workspace_id = _check_spec(frozen["spec"])
             store.register_workspace(workspace_id, "task_dir", task["task_dir"])
             dispatch = store.create_dispatch(
-                task_id, protocol="outcome-v2", spec_version=frozen["version"], workspace_id=workspace_id,
+                task_id, spec_version=frozen["version"], workspace_id=workspace_id,
                 dispatch_id=f"ssh-{secrets.token_hex(16)}",
             )
             brief = _read_text(Path(dispatch["brief_path"]))
@@ -310,7 +335,7 @@ def _prepare_executor(store: MaoStore, binding: dict[str, str], params: dict[str
         task = store.create_task("ssh-run", "report", str(brief_path), result_file=str(result_path))
         store.set_task_spec(task["task_id"], spec)
         store.register_workspace(workspace_id, "task_dir", str(root))
-        store.create_dispatch(task["task_id"], dispatch_id=dispatch_id, protocol="outcome-v2", workspace_id=workspace_id)
+        store.create_dispatch(task["task_id"], dispatch_id=dispatch_id, workspace_id=workspace_id)
         return {"binding": binding, "execution_id": secrets.token_hex(16), "launch": options}
 
     return store.execute_idempotent(
@@ -327,7 +352,7 @@ def _start_executor(store: MaoStore, prepared: dict[str, Any]) -> None:
             WorkerManager(store).start_worker(
                 task_id=dispatch["task_id"], adapter=options["agent"], model=options["model"],
                 effort=options["effort"], timeout_sec=options["timeout"], stall_timeout_sec=DEFAULT_STALL_TIMEOUT_SEC,
-                dispatch_id=dispatch_id, protocol="outcome-v2", workspace_id=dispatch["workspace_id"],
+                dispatch_id=dispatch_id, workspace_id=dispatch["workspace_id"],
             )
         except ConflictError:
             if store.get_dispatch(dispatch_id)["worker"] is None:
@@ -411,7 +436,7 @@ def handle_ssh_request(remote_root: str, request: Any) -> dict[str, Any]:
         if operation == "status" and execution_id is None:
             return dict(binding=binding, data={"status": "not_started", "worker": None})
         raise BlockedError("Recorded SSH execution state is unavailable")
-    store = _open_store(state_dir)
+    store = open_store(state_dir)
     if operation == "prepare":
         if execution_id is not None:
             raise ConflictError("A recorded SSH execution cannot be prepared again")

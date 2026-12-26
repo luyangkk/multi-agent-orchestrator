@@ -122,7 +122,7 @@ Use `workflow plan --intake` for these contracts. Each criterion must reference
 at least one known requirement, and the union of those links must cover the
 approved list. The coordinator still checks that each link is meaningful.
 
-For manual outcome-v2 dispatch of a registered linked plan, preserve the base
+For manual outcome dispatch of a registered linked plan, preserve the base
 profile checks and add a `reviewer` check with `required: true` for each
 criterion assigned to the node. Use `criterion-<acceptance-id>` as its ID and
 set `params` to the exact `contract_digest` from the plan and `requirement_ids`
@@ -318,7 +318,7 @@ Bundle registration arrays describe a fresh run, not an automatic migration.
 
 ## 6. Acceptance and Integration Boundaries
 
-The workflow contract is planning metadata, not a replacement for outcome-v2
+The workflow contract is planning metadata, not a replacement for outcome
 `TaskSpec`. At dispatch, render the appropriate profile, workspace, checks, and
 effects using existing APIs. No workflow command accepts a worker's claim or
 grants a filesystem/tool permission.

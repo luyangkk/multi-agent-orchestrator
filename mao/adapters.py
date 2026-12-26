@@ -8,38 +8,11 @@ import os
 from pathlib import Path
 import posixpath
 import re
-import sys
 from typing import Any, Mapping, Sequence
 
 from mao.errors import ConflictError, SafetyError, ValidationError
 from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, normalize_system_alias, validate_safe_id
-from mao.outcome import canonical_json, declaration_path, digest, require_current_protocol
-
-_DEMO_SCRIPT = '''\
-import json
-import os
-from pathlib import Path
-
-result = Path(os.environ["MAO_RESULT_FILE"])
-with result.open("x", encoding="utf-8") as f:
-    f.write("# MAO demo result\\n\\nThe local worker completed the offline demo.\\n")
-receipt = {
-    "dispatch_id": os.environ["MAO_DISPATCH_ID"],
-    "launch_token": os.environ["MAO_LAUNCH_TOKEN"],
-    "outcome": "succeeded",
-    "summary": "Completed the offline MAO demo.",
-    "files_changed": [result.name],
-    "remaining_work": "",
-}
-with Path(os.environ["MAO_RECEIPT_FILE"]).open("x", encoding="utf-8") as f:
-    json.dump(receipt, f)
-outcome = {
-    "dispatch_id": receipt["dispatch_id"], "launch_token": receipt["launch_token"],
-    "completion": "complete", "declaration": {"items": [{"id": "report", "ref": result.name}]},
-}
-with result.with_name(receipt["dispatch_id"] + ".outcome.json").open("x", encoding="utf-8") as f:
-    json.dump(outcome, f)
-'''
+from mao.outcome import canonical_json, declaration_path, digest
 
 
 DEFAULT_CLAUDE_PERMISSION_MODE = "dontAsk"
@@ -115,12 +88,12 @@ def describe_adapter(
     capabilities: tuple[str, ...] = ()
     if adapter == "codex":
         access = "read" if codex_sandbox == "read-only" else "write"
-        capabilities += ("outcome-v2", f"workspace-{access}", "effects")
+        capabilities += (f"workspace-{access}", "effects")
     elif adapter in ("claude", "agy") and not skip_permissions and not allow_interactive_tools:
         if permission_mode != "plan":
-            capabilities += ("outcome-v2", "workspace-write", "effects")
+            capabilities += ("workspace-write", "effects")
     elif adapter == "generic" and not skip_permissions:
-        capabilities += ("outcome-v2", "unowned-launch")
+        capabilities += ("unowned-launch",)
     return AdapterDescriptor(
         launch_owner="unowned_launch" if adapter == "generic" else "mao",
         transport="local-argv",
@@ -133,14 +106,14 @@ def describe_adapter(
 
 
 def validate_launch_requirements(descriptor: AdapterDescriptor, task_spec: dict[str, Any]) -> None:
-    if "outcome-v2" not in descriptor.capabilities:
-        raise ValidationError("Adapter configuration does not support outcome-v2")
+    if not descriptor.capabilities:
+        raise ValidationError("Adapter configuration is not eligible for managed dispatch")
     access = task_spec["workspace"]["access"]
     if task_spec["effects"] and "effects" not in descriptor.capabilities:
         raise ValidationError("Adapter configuration does not support TaskSpec effects")
     if descriptor.launch_owner == "unowned_launch":
         if access == "write":
-            raise SafetyError("unowned_launch cannot start a write-access outcome-v2 workspace")
+            raise SafetyError("unowned_launch cannot start a write-access workspace")
     elif f"workspace-{access}" not in descriptor.capabilities:
         raise ValidationError(f"Adapter configuration does not support TaskSpec workspace access {access!r}")
 
@@ -169,7 +142,6 @@ class LaunchSpec:
     approval_policy: str | None
     timeout_sec: int
     stall_timeout_sec: int | None
-    protocol: str
     outcome_binding_hash: str | None
     _worktree_json: str | None
     prompt_prefix: str | None = None
@@ -224,7 +196,6 @@ class LaunchSpec:
             "approval_policy": self.approval_policy,
             "timeout_sec": self.timeout_sec,
             "stall_timeout_sec": self.stall_timeout_sec,
-            "protocol": self.protocol,
             "outcome_binding_hash": self.outcome_binding_hash,
             "worktree": json.loads(self._worktree_json) if self._worktree_json else None,
         }
@@ -327,11 +298,9 @@ def build_worker_prompt(
     prompt_prefix: str | None = None,
     launch_token: str | None = None,
     read_only: bool = False,
-    protocol: str = "outcome-v2",
     outcome_file: str | None = None,
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
-    require_current_protocol(protocol)
     brief_str = _require_non_empty(brief_path, "brief_path")
     dispatch_str = validate_safe_id(dispatch_id, "dispatch_id")
     task_str = _require_non_empty(task_id, "task_id")
@@ -461,7 +430,7 @@ def _build_claude_command(
 
     if permission_mode == "bypassPermissions":
         raise SafetyError(
-            "outcome-v2 requires an enforced agent permission mode",
+            "Managed dispatch requires an enforced agent permission mode",
             details={"permission_mode": permission_mode},
         )
 
@@ -545,7 +514,7 @@ def _build_agy_command(
         )
 
     if permission_mode == "bypassPermissions":
-        raise SafetyError("outcome-v2 requires an enforced agent permission mode", details={"permission_mode": permission_mode})
+        raise SafetyError("Managed dispatch requires an enforced agent permission mode", details={"permission_mode": permission_mode})
     effective_mode = permission_mode or DEFAULT_AGY_MODE
     if effective_mode not in AGY_MODES:
         raise ValidationError(
@@ -609,7 +578,7 @@ def _build_generic_command(
         if idx == 0 and not raw_token.strip():
             raise ValidationError("command_template[0] (executable) must be non-empty")
         if _SKIP_PERMISSIONS_FLAG_RE.search(raw_token):
-            raise SafetyError("outcome-v2 command templates cannot include --dangerously-skip-permissions")
+            raise SafetyError("Command templates cannot include --dangerously-skip-permissions")
         token = _PLACEHOLDER_RE.sub(lambda m: replacements[m.group(1)], raw_token)
         rendered.append(token)
 
@@ -684,7 +653,7 @@ def launch_paths(spec: Mapping[str, Any]) -> list[tuple[str, str, str]]:
         if path:
             path_host = "local" if role in ("log", "manifest") else host
             paths.append((role, path_host, path))
-    if spec.get("protocol") == "outcome-v2" and host == "local":
+    if host == "local":
         paths.append(("outcome", host, str(declaration_path(workdir, spec["dispatch_id"]))))
     if spec["adapter"] == "generic":
         for flag, value in _generic_outputs(spec["inner_command"]):
@@ -759,19 +728,16 @@ def render_launch_spec(
     open_gates: Sequence[dict[str, Any]] | None = None,
     prompt_prefix: str | None = None,
     launch_token: str | None = None,
-    protocol: str = "outcome-v2",
     outcome_binding_hash: str | None = None,
     worktree: dict[str, Any] | None = None,
-    _offline_demo: bool = False,
 ) -> LaunchSpec:
-    """Validate safety rules and render a local outcome-v2 LaunchSpec."""
-    require_current_protocol(protocol)
+    """Validate safety rules and render a local LaunchSpec."""
     if host != "local" or env_path is not None:
         raise ValidationError("Use dispatch ssh for managed remote report execution")
     if worktree is not None:
         raise ValidationError("Bind a coding TaskSpec and registered git_worktree workspace")
     if dangerously_skip_permissions:
-        raise SafetyError("outcome-v2 does not allow skipping worker permissions")
+        raise SafetyError("Managed dispatch does not allow skipping worker permissions")
     if adapter not in ADAPTER_NAMES:
         raise ValidationError(
             f"Unsupported adapter {adapter!r}; expected one of {', '.join(ADAPTER_NAMES)}",
@@ -801,15 +767,6 @@ def render_launch_spec(
             details={"brief_path": brief_str},
         )
 
-    if _offline_demo and (
-        adapter != "generic"
-        or command_template is not None or binary is not None
-        or os.path.realpath(workdir_str) != os.path.realpath(task_dir_str)
-        or Path(task_dir_str).resolve().parent != Path(state_dir_str).resolve() / "one"
-        or result_file != str(Path(task_dir_str) / "result.md")
-    ):
-        raise SafetyError("Offline demo requires its fixed command and private task directory")
-
     control_dir = Path(state_dir_str).absolute() / "specs"
     manifest_file = str(control_dir / f"wrk-{dispatch_str}.json")
     last_message_file = str(control_dir / f"{dispatch_str}.last-message.md") if adapter == "codex" else None
@@ -826,9 +783,7 @@ def render_launch_spec(
         raise ValidationError("--sandbox is supported by the Codex adapter")
     elif adapter != "generic" and command_template is not None:
         raise ValidationError("Command passthrough requires the generic adapter")
-    private_protocol = (
-        _offline_demo or adapter in ("claude", "agy") or (adapter == "codex" and codex_sandbox == "workspace-write")
-    )
+    private_protocol = adapter in ("claude", "agy") or (adapter == "codex" and codex_sandbox == "workspace-write")
     additional_dir = task_dir_str
     if private_protocol:
         state_root = Path(state_dir_str).resolve()
@@ -836,9 +791,9 @@ def render_launch_spec(
         workspace_root = Path(workdir_str).resolve()
         control_roots = ("protocols", "specs", "logs", "effect-locks", "effect-mock", "effect-command")
         if (state_root.is_relative_to(workspace_root)
-                or workspace_root in (state_root / "one", Path("/tmp").resolve())
+                or workspace_root == Path("/tmp").resolve()
                 or any(workspace_root.is_relative_to(state_root / name) for name in control_roots)):
-            raise SafetyError("Choose an outcome-v2 workspace outside shared control and temporary directories")
+            raise SafetyError("Choose a workspace outside shared control and temporary directories")
         if protocol_parent.is_symlink():
             raise SafetyError(f"Refused symlinked protocol directory: {protocol_parent}")
         protocol_dir = protocol_parent / dispatch_str
@@ -868,11 +823,10 @@ def render_launch_spec(
         open_gates=open_gates,
         prompt_prefix=normalized_prefix,
         launch_token=token_clean,
-        protocol=protocol,
         outcome_file=str(declaration_path(workdir_str, dispatch_str)),
         read_only=(
             (adapter == "codex" and codex_sandbox == "read-only")
-            or (adapter == "generic" and not _offline_demo)
+            or adapter == "generic"
         ),
     )
 
@@ -918,9 +872,6 @@ def render_launch_spec(
             last_message_file=last_message_file, prompt=prompt,
             writable_roots=(additional_dir,) if private_protocol else (),
         )
-        eff_mode, eff_allowed, eff_disallowed, skip_perms = None, [], [], False
-    elif _offline_demo:
-        inner_command = [sys.executable, "-I", "-c", _DEMO_SCRIPT]
         eff_mode, eff_allowed, eff_disallowed, skip_perms = None, [], [], False
     else:
         (
@@ -976,18 +927,13 @@ def render_launch_spec(
         log_file=effective_log,
         manifest_file=manifest_file,
         last_message_file=last_message_file,
-        descriptor=AdapterDescriptor(
-            launch_owner="mao", transport="local-argv", output_protocol="log+receipt",
-            sandbox="fixed-demo-fixture", cancel="process-group", liveness="pid+process-group",
-            capabilities=("outcome-v2", "workspace-write"),
-        ) if _offline_demo else describe_adapter(
+        descriptor=describe_adapter(
             adapter, host=host_str, codex_sandbox=codex_sandbox, permission_mode=eff_mode,
             skip_permissions=skip_perms, allow_interactive_tools=allow_interactive_tools,
         ),
         approval_policy="never" if adapter == "codex" else None,
         timeout_sec=timeout_sec,
         stall_timeout_sec=stall_timeout_sec,
-        protocol=protocol,
         outcome_binding_hash=outcome_binding_hash,
         _worktree_json=canonical_json(worktree) if worktree is not None else None,
         prompt_prefix=normalized_prefix,
@@ -996,5 +942,5 @@ def render_launch_spec(
     assert_distinct_launch_paths(launch_paths(spec.to_dict()))
     if "workspace-write" in spec.descriptor.capabilities and result_file:
         if not Path(result_file).resolve().is_relative_to(Path(workdir_str).resolve()):
-            raise SafetyError("Outcome-v2 result path must be inside the writable workspace")
+            raise SafetyError("Result path must be inside the writable workspace")
     return spec

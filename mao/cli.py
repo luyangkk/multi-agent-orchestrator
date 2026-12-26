@@ -18,9 +18,9 @@ from mao.adapters import CODEX_SANDBOX_MODES
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
-from mao.db import MaoStore
+from mao.db import MaoStore, open_store
 from mao.effects import EffectService
-from mao.errors import MaoError, SafetyError, ValidationError
+from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
 from mao.evidence import (
     DEFAULT_WINDOW_DAYS,
     EVIDENCE_DIMENSIONS,
@@ -32,6 +32,7 @@ from mao.evidence import (
 )
 from mao.models import (
     ADAPTER_NAMES,
+    CAPABILITIES,
     DEFAULT_COORDINATOR_RECIPIENT,
     DEFAULT_STALL_TIMEOUT_SEC,
     DEFAULT_TIMEOUT_SEC,
@@ -49,7 +50,6 @@ from mao.models import (
     open_regular_nofollow,
     read_bounded_utf8_fd,
 )
-from mao.one import CAPABILITIES, dispatch_one, finish_dispatch
 from mao.orchestration import cli as workflow_cli
 from mao.preflight import DEFAULT_TTL, preflight
 from mao.probes import (
@@ -359,7 +359,7 @@ def _add_outcome_parsers(
         parser.add_argument("--dispatch", dest="dispatch_id", required=True)
         parser.add_argument("--generation", type=int, required=True)
 
-    outcomes = commands(sub, "outcome", "Declare, observe, and review outcome-v2 evidence.", "action")
+    outcomes = commands(sub, "outcome", "Declare, observe, and review outcome evidence.", "action")
     declare = outcomes.add_parser("declare", parents=[common])
     declare.add_argument("dispatch_id")
     declare.add_argument("--completion", choices=outcome.COMPLETIONS, required=True)
@@ -389,7 +389,7 @@ def _add_outcome_parsers(
     review.add_argument("--verdict", choices=outcome.REVIEW_VERDICTS, required=True)
     review.add_argument("--notes", required=True)
 
-    effects = commands(sub, "effect", "Plan, execute and reconcile outcome-v2 effects.", "action")
+    effects = commands(sub, "effect", "Plan, execute and reconcile TaskSpec effects.", "action")
     for action, help_text in (
         ("intent", "Plan an effect and open an approval gate."),
         ("execute", "Invoke an approved effect once."),
@@ -606,7 +606,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pr_suite.add_argument("--include-acceptance", action="store_true", default=False)
 
     p_pr_spec = probe_sub.add_parser("spec", parents=[common], allow_abbrev=False,
-                                     help="Render the outcome-v2 report TaskSpec for a probe case.")
+                                     help="Render the report TaskSpec for a probe case.")
     p_pr_spec.add_argument("--workspace-id", required=True)
     p_pr_spec.add_argument("--unit", dest="unit_id", required=True)
     p_pr_spec.add_argument("--effort", default="default")
@@ -925,7 +925,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_create.add_argument("--task", dest="task_id", required=True, help="Task ID.")
     p_disp_create.add_argument("--retry-of", default=None, help="Previous dispatch ID being retried.")
     p_disp_create.add_argument("--changes", default="", help="Summary of what changed since prior attempt.")
-    p_disp_create.add_argument("--protocol", choices=outcome.PROTOCOLS, default="outcome-v2")
     p_disp_create.add_argument("--spec-version", type=int, help="TaskSpec version (defaults to latest for a new dispatch).")
     p_disp_create.add_argument("--workspace-id", help="Registered workspace ID (defaults to the TaskSpec workspace reference).")
     p_disp_create.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
@@ -948,29 +947,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_note.add_argument("--note", default=None, help="Concise live progress note.")
     p_disp_note.add_argument("--note-file", default=None, help="Read progress note from a UTF-8 file.")
 
-    p_disp_one = disp_sub.add_parser(
-        "one", parents=[common, idempotent], allow_abbrev=False,
-        help="Create a single-task run and launch a local worker.",
-    )
-    one_mode = p_disp_one.add_mutually_exclusive_group(required=True)
-    one_mode.add_argument("--demo", action="store_true", help="Run the offline report demo and wait for the worker to exit.")
-    one_mode.add_argument("--agent", choices=[name for name in ADAPTER_NAMES if name != "generic"],
-                          help="Local MAO-owned agent adapter.")
-    one_text = p_disp_one.add_mutually_exclusive_group()
-    one_text.add_argument("--text", help="Task text.")
-    one_text.add_argument("--text-file", help="Read task text from a UTF-8 file.")
-    p_disp_one.add_argument("--slug", help="Task slug (defaults to the adapter name).")
-    p_disp_one.add_argument("--model", help="Adapter model override.")
-    p_disp_one.add_argument("--effort", help="Adapter reasoning effort override.")
-    p_disp_one.add_argument("--binary", help="Executable name or path for an owned adapter.")
-    p_disp_one.add_argument("--protocol", choices=("outcome-v2",), default="outcome-v2", help=argparse.SUPPRESS)
-    p_disp_one.add_argument("--profile", help="TaskSpec profile (defaults to report).")
-    p_disp_one.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, metavar="SEC")
-    p_disp_one.add_argument("--stall-timeout", type=int, metavar="SEC")
-    p_disp_one.add_argument("--wait", action="store_true", help="Wait for the worker, not coordinator acceptance.")
-
     p_disp_ssh = disp_sub.add_parser("ssh", parents=[common], allow_abbrev=False,
-                                    help="Launch an outcome-v2 report for a DAG task on an SSH execution host.")
+                                    help="Launch a report task on an SSH execution host.")
     p_disp_ssh.add_argument("--task", dest="task_id", required=True)
     p_disp_ssh.add_argument("--host", required=True)
     p_disp_ssh.add_argument("--remote-root", required=True)
@@ -996,12 +974,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_disp_finish.add_argument("dispatch_id", help="Dispatch ID to accept.")
     p_disp_finish.add_argument("--notes", required=True, help="Independent verification notes.")
-    p_disp_finish.add_argument("--status", choices=("verified",), default="verified", help=argparse.SUPPRESS)
-
-    p_disp_finish.add_argument("--seal", help="Current candidate_seal from outcome show for outcome-v2.")
+    p_disp_finish.add_argument("--seal", required=True, help="Current candidate_seal from outcome show.")
 
     p_disp_reject = disp_sub.add_parser(
-        "reject", parents=[common], allow_abbrev=False, help="Reject an outcome-v2 dispatch.",
+        "reject", parents=[common], allow_abbrev=False, help="Reject a dispatch and release its workspace.",
     )
     p_disp_reject.add_argument("dispatch_id")
     p_disp_reject.add_argument("--reason", required=True)
@@ -1063,8 +1039,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wrk_start.add_argument("--retry-of", default=None, help="Prior dispatch ID being retried.")
     p_wrk_start.add_argument("--changes", default="", help="Summary of changes since prior attempt.")
     p_wrk_start.add_argument("--dispatch-id", default=None, help="Explicit dispatch ID.")
-    p_wrk_start.add_argument("--protocol", choices=outcome.PROTOCOLS, default="outcome-v2")
-    p_wrk_start.add_argument("--spec-version", type=int, help="TaskSpec version for outcome-v2.")
+    p_wrk_start.add_argument("--spec-version", type=int, help="Frozen TaskSpec version to dispatch.")
     p_wrk_start.add_argument("--workspace-id", help="Registered workspace ID (defaults to the TaskSpec workspace reference).")
     p_wrk_start.add_argument("--binary", default=None, help="Executable name or path for an owned adapter.")
     p_wrk_start.add_argument(
@@ -2492,7 +2467,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "dispatch_id": args.dispatch_id,
                 "override_prior_worker": False,
             }
-            binding = dict(protocol=args.protocol, spec_version=args.spec_version, workspace_id=args.workspace_id)
+            binding = dict(spec_version=args.spec_version, workspace_id=args.workspace_id)
             payload.update(binding)
             disp, replayed = store.execute_idempotent(
                 args.request_id,
@@ -2561,7 +2536,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 )
             text = (
                 f"Dispatch {disp['dispatch_id']} [{disp['status']}] (attempt {disp['attempt']})\n"
-                f"Task: {disp['task_id']} | Run: {disp['run_id']} | Protocol: {disp['protocol']}\n"
+                f"Task: {disp['task_id']} | Run: {disp['run_id']}\n"
                 f"Retry Chain: {' -> '.join(disp['retry_chain'])}\n"
                 f"Changes: {disp['change_summary'] or '-'}\n"
                 f"Task Dir: {disp['task_dir']}\n"
@@ -2630,7 +2605,6 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             for key in ("sandbox", "spec_version", "workspace_id"):
                 if getattr(args, key) is not None:
                     req_payload[key] = getattr(args, key)
-            req_payload["protocol"] = args.protocol
             if args.dry_run:
                 res = wm.start_worker(**req_payload, wait=args.wait, dry_run=True)
                 replayed = False
@@ -3215,7 +3189,6 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 args.dispatch_id, "MAO_DISPATCH_ID", "--dispatch"
             )
             assert resolved_dispatch is not None
-            outcome.require_current_protocol(store.get_dispatch(resolved_dispatch)["protocol"])
             summary_text = _read_text_or_file(
                 args.summary,
                 args.summary_file,
@@ -3272,7 +3245,6 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             )
             return 0
         if action == "ingest":
-            outcome.require_current_protocol(store.get_dispatch(args.dispatch_id)["protocol"])
             p = Path(args.file_path)
             try:
                 rcpt_fd = open_regular_nofollow(p, os.O_RDONLY)
@@ -3405,46 +3377,40 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
     raise ValidationError("No command provided. Run 'mao --help' for usage.")
 
 
-def _handle_dispatch_one(args: argparse.Namespace, *, as_json: bool) -> int:
-    if args.demo:
-        if any(value is not None for value in (
-            args.text, args.text_file, args.slug, args.model, args.effort, args.stall_timeout, args.binary,
-        )):
-            raise ValidationError("Task text, slug, model, effort, binary, and stall timeout require --agent")
-        text = "Run the offline MAO demo and write the fixed result and completion receipt."
-    else:
-        text = _read_text_or_file(
-            args.text, args.text_file, text_flag="--text", file_flag="--text-file",
-        )
+_FINISH_NOTES_PLACEHOLDER = "<describe your independent verification>"
 
-    if args.demo and not args.state_dir:
-        state_dir = Path.cwd() / ".mao-one-demo"
-        if state_dir.is_symlink() or (state_dir / "state.db").is_symlink():
-            raise SafetyError("Default demo state is symlinked. Pass --state-dir explicitly.")
-    else:
-        state_dir = _resolve_state_dir(args.state_dir)
 
-    stall_timeout = args.stall_timeout
-    if stall_timeout is None:
-        stall_timeout = DEFAULT_STALL_TIMEOUT_SEC
-    result = dispatch_one(
-        state_dir, agent=args.agent or "generic", text=text, demo=args.demo,
-        slug=args.slug if args.slug is not None else ("demo" if args.demo else args.agent),
-        model=args.model, effort=args.effort, command=None, binary=args.binary,
-        timeout=args.timeout, stall_timeout=stall_timeout,
-        request_id=args.request_id, wait=args.wait or args.demo,
-        protocol=args.protocol, profile=args.profile,
-    )
-    _print_output(
-        result, as_json=as_json,
-        human_text=(
-            f"Dispatch {result['dispatch_id']} [{result['status']}]\n"
-            f"State directory: {result['state_dir']}\nResult: {result['result_file']}\n"
-            f"Receipt: {result['receipt_file']}\n"
-            f"Next: {result['next_command']}"
-        ),
-    )
-    return 0
+def _complete_single_task_run(store: MaoStore, run_id: str) -> bool:
+    if store.get_run(run_id)["status"] == "completed":
+        return True
+    if len(store.list_tasks(run_id=run_id)) == 1:
+        try:
+            return store.complete_run(run_id)["status"] == "completed"
+        except ConflictError:
+            pass
+    return False
+
+
+def finish_dispatch(state_dir: Path, dispatch_id: str, *, notes: str, seal: str) -> dict[str, Any]:
+    from mao.contracts import _coordinator_only
+
+    _coordinator_only("Dispatch finish requires a coordinator process")
+    if not notes.strip():
+        raise ValidationError("Provide non-empty --notes with your verification evidence")
+    if notes.strip() == _FINISH_NOTES_PLACEHOLDER:
+        raise ValidationError("Replace the --notes placeholder with your independent verification evidence")
+    outcome.require_digest(seal, "seal")
+
+    store = open_store(state_dir)
+    dispatch = store.get_dispatch(dispatch_id)
+    ssh_link = store.get_ssh_dispatch_link(dispatch_id)
+    if ssh_link is not None:
+        finished = ssh_dispatch.ssh_dispatch_operation(store, ssh_link, "finish", seal=seal, notes=notes)
+        return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
+
+    with store._connect(write=True):
+        finished = store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
+        return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3510,8 +3476,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(spec, sort_keys=True, indent=2))
             return 0
-        if args.group == "dispatch" and args.action == "one":
-            return _handle_dispatch_one(args, as_json=as_json)
         if args.group == "task" and args.action == "profile":
             if args.profile_action == "list":
                 result = {"profiles": task_profiles.list_profiles()}

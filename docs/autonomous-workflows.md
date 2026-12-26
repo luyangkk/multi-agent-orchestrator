@@ -25,12 +25,12 @@ and offline tests are not evidence of a successful production model pilot.
    Bind separate author, adjudicator, reviewer, and independent checker principals.
 5. Refresh role-local context from unchanged accepted artifacts. Register the
    workspace and report TaskSpec, reserve quota, and start the normal
-   `WorkerManager`/outcome-v2 lifecycle. Ready independent nodes can run together
+   `WorkerManager`/outcome lifecycle. Ready independent nodes can run together
    up to the granted concurrency limit.
 6. After confirmed exit, collect actual output and call the trusted independent
    verifier. Each criterion needs a verdict and concrete verification evidence
    bound to the current outcome subject. A worker's JSON `pass` is only a claim.
-7. Record an independent review and seal through existing outcome-v2 APIs.
+7. Record an independent review and seal through existing outcome APIs.
    Quality rejection preserves the failed attempt, releases the workspace only
    after rejection/exit checks, and supplies criterion feedback to the planner.
 8. Apply a bounded revised graph using live compare-and-set reconciliation.

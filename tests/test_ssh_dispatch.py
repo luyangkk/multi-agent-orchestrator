@@ -94,7 +94,7 @@ class ManagedSSHTest(RoutingTest):
         self.assertEqual(lost["details"]["request_id"], "report-start")
         self.assertEqual(self.store.get_workspace("report-workspace")["claims"][0]["state"], "active")
         self._start(task_id, "second-start", code=5)
-        self.cli("worker", "start", "--task", task_id, "--protocol", "outcome-v2",
+        self.cli("worker", "start", "--task", task_id,
                  "--agent", "codex", "--dispatch-id", dispatch_id, code=5)
         self.cli("dispatch", "reject", dispatch_id, "--reason", "Still active", code=5)
         with self.assertRaises(ConflictError):

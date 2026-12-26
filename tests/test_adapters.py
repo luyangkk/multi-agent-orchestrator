@@ -251,9 +251,9 @@ class TestAdaptersAndSSH(unittest.TestCase):
         self.assertIn("launch_token", prompt)
         self.assertIn(str(self.task_dir / "2026-12-14-demo-02.receipt.json"), prompt)
 
-    def test_outcome_v2_prompt_carries_ingestible_schema_examples(self) -> None:
+    def test_prompt_carries_ingestible_schema_examples(self) -> None:
         """Regression: workers guessed {"path": ...} and remaining_work: [] because
-        the outcome-v2 prompt named fields without a schema example."""
+        the worker prompt named fields without a schema example."""
         import json
 
         from mao.outcome import canonical_declaration
@@ -264,7 +264,6 @@ class TestAdaptersAndSSH(unittest.TestCase):
             task_id="run-1-demo",
             task_dir=str(self.task_dir),
             result_file=self.result_file,
-            protocol="outcome-v2",
         )
         examples = [
             json.loads(line.strip())

@@ -22,9 +22,9 @@ from mao.cli import main
 from mao.db import MaoStore, _SCHEMA_STATEMENTS
 from mao.errors import BlockedError, ConflictError, MaoError, SafetyError
 from mao.failures import classify_failure
-from mao.models import FAILURE_CLASSES, SCHEMA_VERSION
+from mao.models import FAILURE_CLASSES
 from mao.preflight import preflight
-from tests.dispatch_fixtures import archived_dispatch, archived_receipt, archived_worker, claim_receipt, new_dispatch
+from tests.dispatch_fixtures import claim_receipt, new_dispatch
 
 
 class RoutingTest(unittest.TestCase):
@@ -296,61 +296,6 @@ class LedgerTest(RoutingTest):
                 raise RuntimeError("rollback")
         self.assertEqual(self.store.get_dispatch("retry")["status"], "created")
         self.assertEqual(self.store.list_failures(), [])
-
-    def v6_fixture(self):
-        # v7 only adds three tables and their indexes. Strip all of them to get
-        # a populated v6 WAL database, including provenance and a real receipt.
-        task = self.store.create_task("run", "legacy", str(self.root / "TASK.md"))
-        archived_dispatch(self.store, task["task_id"], dispatch_id="legacy")
-        archived_worker(self.store, "legacy")
-        archived_receipt(self.store, "legacy", summary="original")
-        self.store.send_message("run", "worker_done", dispatch_id="legacy", task_id=task["task_id"])
-        with closing(sqlite3.connect(self.store.db_path)) as conn:
-            conn.executescript("""
-                DROP TABLE failure_ledger;
-                DROP TABLE pool_reservations;
-                DROP TABLE quota_pools;
-                PRAGMA user_version = 6;
-            """)
-            return self.snapshot(conn)
-
-    @staticmethod
-    def snapshot(conn):
-        return {
-            table: conn.execute(f"SELECT * FROM {table}").fetchall()
-            for table in ("runs", "tasks", "dispatches", "workers", "receipts", "messages")
-        }
-
-    def test_v6_migration_preserves_rows_and_is_idempotent(self):
-        original = self.v6_fixture()
-        self.assertTrue(all(original.values()))
-        dry_run = MaoStore.inspect_upgrade_conflicts(self.state)
-        self.assertEqual(dry_run["schema_version"], 6)
-        self.assertEqual(dry_run["missing_tables"], ["failure_ledger", "pool_reservations", "quota_pools"])
-        upgraded = MaoStore(self.state)
-        entry = upgraded.record_failure("QUALITY", "review result", dispatch_id="legacy")
-        upgraded.create_pool("demo", 1)
-        upgraded.reserve_pool("demo", "plan")
-        reopened = MaoStore(self.state)
-        self.assertEqual(reopened.list_failures(), [entry])
-        self.assertEqual(reopened.get_pool("demo")["active_units"], 1)
-        with closing(sqlite3.connect(reopened.db_path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
-            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(self.snapshot(conn), original)
-        self.assertTrue(MaoStore.inspect_upgrade_conflicts(self.state)["already_current"])
-
-    def test_incomplete_migration_never_stamps_version_and_recovery_works(self):
-        original = self.v6_fixture()
-        incomplete = tuple(sql for sql in _SCHEMA_STATEMENTS if "idx_pool_active" not in sql)
-        with mock.patch("mao.db._SCHEMA_STATEMENTS", incomplete), self.assertRaises(MaoError):
-            MaoStore(self.state)
-        before = MaoStore.inspect_upgrade_conflicts(self.state)
-        self.assertEqual(before["schema_version"], 6)
-        self.assertEqual(len(before["missing_tables"]), 3)
-        self.assertEqual(self.cli("db", "recover-upgrade")["schema_version"], SCHEMA_VERSION)
-        with closing(sqlite3.connect(self.store.db_path)) as conn:
-            self.assertEqual(self.snapshot(conn), original)
 
 
 class PoolTest(RoutingTest):

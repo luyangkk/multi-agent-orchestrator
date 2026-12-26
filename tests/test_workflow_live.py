@@ -74,7 +74,7 @@ class WorkflowLiveTests(unittest.TestCase):
         )
         binary.chmod(0o700)
         result = self.manager.start_worker(
-            task_id, adapter="codex", binary=str(binary), protocol="outcome-v2", workspace_id=task_id,
+            task_id, adapter="codex", binary=str(binary), workspace_id=task_id,
             timeout_sec=15, stall_timeout_sec=10, wait=True,
         )
         self.assertTrue(result["process_exited"])

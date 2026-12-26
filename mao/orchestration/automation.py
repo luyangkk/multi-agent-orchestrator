@@ -381,7 +381,7 @@ class Coordinator:
         )
         self.manager.start_worker(
             task_id, adapter=assigned["adapter"], model=assigned["model"], effort=assigned["effort"],
-            binary=report["agents"][assigned["adapter"]]["path"], protocol="outcome-v2",
+            binary=report["agents"][assigned["adapter"]]["path"],
             workspace_id=task_id, dispatch_id=dispatch_id, spec_version=prepared_spec["version"],
             on_before_worker_commit=reserve_worker_slot,
             timeout_sec=self.policy["launch"]["timeout_sec"],

@@ -1,35 +1,31 @@
 ---
 name: mao
-description: Dispatch a task to a headless agent using mao. Covers outcome-v2, portable TaskSpec profiles, DAG tasks, decision gates, effect readback, and independent settlement. Use for least-privilege orchestration and verifiable delivery.
+description: Dispatch a task to a headless agent using mao. Covers outcome settlement, portable TaskSpec profiles, DAG tasks, decision gates, effect readback, and independent settlement. Use for least-privilege orchestration and verifiable delivery.
 license: MIT
 metadata:
-  capability: one-v2
+  capability: outcome
 ---
 
 # mao
 
 Drive headless local coding and research agents with the `mao` CLI (`./bin/mao`, `python3 -m mao`, or `mao` if installed). Pass `--json` on every command for machine-readable output, and `--state-dir <path>` (or `$MAO_STATE_DIR`) when not using the default `./.mao` state directory.
 
-## Local dispatch quickstart
+## Outcome dispatch with independent settlement
 
-Use `dispatch one` for a single approved, local task with an explicit deliverable. Check `mao --version --json` before touching state and continue only with `one-v2`. Use this source checkout for the sealed demo. The published v0.3.1 demo uses the earlier receipt flow. Ask for approval before installing or upgrading the CLI.
-
-```bash
-/path/to/multi-agent-orchestrator/bin/mao dispatch one --demo --state-dir <isolated-demo-dir> --json
-```
-
-The demo uses a fixed local Python worker and makes no model call. Save `state_dir`, `task_dir`, `result_file`, `receipt_file`, `outcome_file`, `dispatch_id`, and `next_command`. The dispatch remains `unverified` until independent settlement. Before recording a review, check that the report reads `# MAO demo result` followed by `The local worker completed the offline demo.` Follow `next_command` to inspect worker status and logs when the response is unclear. Replay uncertain launches with the same `--request-id`.
-
-## outcome-v2 with independent settlement
-
-Check for `one-v2` in `mao --version --json`. Keep the same state directory throughout the workflow.
+Check `mao --version --json` before touching state and continue only when `capabilities` includes `outcome`. Ask for approval before installing or upgrading the CLI. Keep the same state directory throughout the workflow.
 
 ```bash
-mao dispatch one --protocol outcome-v2 --agent codex --profile report \
-  --text-file "$BRIEF_TEXT" --request-id "$REQUEST_ID" --wait --json
+mao run create --name "$RUN_NAME" --json
+mao task create --run "$RUN_ID" --slug "$SLUG" --brief "$TASK_DIR/TASK.md" \
+  --result-file "$TASK_DIR/result.md" --json
+mao task profile render report --workspace-id "$WORKSPACE_ID" > spec.json
+mao task spec set "$TASK_ID" --file spec.json --json
+mao workspace register "$WORKSPACE_ID" --kind task_dir --root "$TASK_DIR" --json
+mao worker start --task "$TASK_ID" --agent codex --workspace-id "$WORKSPACE_ID" \
+  --request-id "$REQUEST_ID" --wait --json
 ```
 
-`dispatch one` prepares a local task directory and a frozen TaskSpec. It defaults to `report` and requires an owned adapter for the writable directory. Save the dispatch ID, result path, receipt path, and `outcome_file`. The brief instructs the worker to write both its token-bound receipt and its separate outcome declaration. Keep the result, receipt, declaration and any final-message path distinct. Preserve the worker's stated completion and any remaining work.
+Writable outcome workspaces require a managed adapter (`claude`, `agy`, or `codex`). Save the dispatch ID, result path, receipt path, and outcome declaration path (`<dispatch_id>.outcome.json`). Keep the result, receipt, declaration, and any final-message path distinct. Preserve the worker's stated completion and any remaining work. Follow `next_command` to inspect worker status and logs when the response is unclear. Replay uncertain launches with the same `--request-id`.
 
 1. Confirm worker exit. Run `mao outcome ingest "$DISPATCH_ID" --json` if the worker used the declaration file. Run `mao outcome observe "$DISPATCH_ID" --json` and check that every required item was observed successfully.
 2. Read the output and inspect the observed changes or JSON. Use `subject_digest` from `mao outcome show "$DISPATCH_ID" --json` to record the independent check. Use the actual reviewer identity and specify what they checked.
@@ -39,7 +35,7 @@ mao dispatch one --protocol outcome-v2 --agent codex --profile report \
      --reviewer "$REVIEWER_ID" --verdict pass --notes "$REVIEW_NOTES" --json
    ```
 
-3. Read the current `candidate_seal` from `outcome show` after all reviews. Run `mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "$ACCEPTANCE_NOTES" --json`. Only finish accepts the v2 delivery and releases its claim and DAG dependents. For a partial outcome, record the reason with `mao dispatch reject "$DISPATCH_ID" --reason "$REASON" --json` and plan the remaining work as a new attempt. Resolve outstanding effects and confirm exit before releasing a failed attempt's claim or retrying.
+3. Read the current `candidate_seal` from `outcome show` after all reviews. Run `mao dispatch finish "$DISPATCH_ID" --seal "$CANDIDATE_SEAL" --notes "$ACCEPTANCE_NOTES" --json`. Only finish accepts the delivery and releases its claim and DAG dependents. For a partial outcome, record the reason with `mao dispatch reject "$DISPATCH_ID" --reason "$REASON" --json` and plan the remaining work as a new attempt. Resolve outstanding effects and confirm exit before releasing a failed attempt's claim or retrying.
 
 ### Managed SSH reports
 
@@ -59,7 +55,7 @@ before using `dispatch reject`. See [managed SSH dispatch](../../docs/workflows.
 
 ### TaskSpec profiles and effects
 
-`mao task profile list` lists `report`, `coding`, `batch`, `review`, `ops`, `comms`, `media`, and `long-running`. Templates contain portable workspace, outcome, check, and policy data. Render a template using `mao task profile render "$PROFILE" --workspace-id "$WORKSPACE_ID"`. Set the rendered spec with `mao task spec set "$TASK_ID" --file spec.json`. Register the actual workspace and use `mao worker start --protocol outcome-v2 --workspace-id "$WORKSPACE_ID"` for a coding Git worktree or a task with explicit effects. Pin `--spec-version` when selecting an earlier version.
+`mao task profile list` lists `report`, `coding`, `batch`, `review`, `ops`, `comms`, `media`, and `long-running`. Templates contain portable workspace, outcome, check, and policy data. Render a template using `mao task profile render "$PROFILE" --workspace-id "$WORKSPACE_ID"`. Set the rendered spec with `mao task spec set "$TASK_ID" --file spec.json`. Register the actual workspace and use `mao worker start --workspace-id "$WORKSPACE_ID"` for a coding Git worktree or a task with explicit effects. Pin `--spec-version` when selecting an earlier version.
 
 Declare each effect in the TaskSpec before dispatch. Plan it with `mao effect intent "$DISPATCH_ID" --effect "$EFFECT_ID" --idempotency-key "$KEY" --json`. Check the target, action, risk, and scope with the approving user before resolving its gate. Use the same key for `effect execute`, `effect readback`, and `effect reconcile`. Reconcile a lost or ambiguous response before retrying or settling. Use `effect compensate` only for a separately declared and approved compensation. Built-ins cover local mock, loopback HTTP, and a fixed sandboxed command fixture. Store references for provider credentials and keep the credential values out of specs, evidence, and logs.
 
@@ -123,7 +119,7 @@ debate by default.
   feedback` to check criterion coverage and identify unresolved findings. Feed
   those specific findings into a bounded revision, not the entire conversation.
   Valid JSON and self-reported passes are not evidence of acceptance; reproduce
-  checks independently and preserve the normal outcome-v2 settlement boundary.
+  checks independently and preserve the normal outcome settlement boundary.
 - `workflow-auto-v1` adds `workflow run` only for an explicitly approved,
   contract-digest-bound policy with `--execute`. This command can spend quota and
   launch workers; never substitute it for `advance` or `watch` without approval.
@@ -257,11 +253,11 @@ The coordinator makes these routing decisions.
    mao shadow report --task-family mechanical --json
    ```
 
-   Include the rendered `task_spec` object in a v2 routing requirement. The
+   Include the rendered `task_spec` object in a routing requirement. The
    plan records its family, profile, checks, and effect summaries. For an
    actual launch, link the dispatch when recording the comparison so its
    frozen TaskSpec can be compared. For a frozen plan, `PICK` stays null.
-   Record `--actual-frozen` when the coordinator paused dispatch. V2 shadow
+   Record `--actual-frozen` when the coordinator paused dispatch. Shadow
    outcome labels follow the recorded settlement.
 
    Evidence notes, `--override-reason`, and outcome notes must be sanitized:
@@ -422,8 +418,8 @@ If no replacement qualifies, wait or split off independently verifiable work.
    A drift record has no fresh check results. Follow `previous_refuted` and
    the original violation reasons before proceeding. Inspect changes and
    rerun verification. Never roll back someone else's work
-   automatically. Require a current `verified` result, the receipt and all
-   independent sign-offs before marking the task verified.
+   automatically. Require a current `verified` result, the receipt, and all
+   independent reviews before finishing the dispatch.
 
 ## Coordinate multi-task runs
 
@@ -453,21 +449,15 @@ If no replacement qualifies, wait or split off independently verifiable work.
   retry series. Reconnect to an existing remote attempt before retrying if
   its exit is still unknown.
 
-## Available connectors
-
-- Use `muse.connector_search` to find other connectors and `muse.skill_search` to find related skills.
-
-- If nothing here fits, look on the web for a maintained API or MCP server and set it up with the Custom Connectors and MCPs skill, if installed, or build a custom connector.
-
 ## Alternatives for better results
 
 - Run the research directly in the main session when the task is small or needs interactive judgment, and reserve local-agent dispatch for work that benefits from a separate machine or a long unattended run.
 
 - Split a large brief into sequential dispatches (or DAG-linked tasks via `mao task create --depends-on`) with a checkpoint review or decision gate between them when one run would need an open-ended search budget.
 
-## Historical dispatch state
+## Legacy dispatch state
 
-Use a fresh `--state-dir` for further execution of a run containing an old
-`one-v1` dispatch. Inspect historical dispatches and receipts in their
-original state directory. Existing outcome-v2 dispatches retain their
-frozen TaskSpec, workspace, and settlement evidence.
+All dispatches use frozen TaskSpec and outcome settlement. Legacy pre-v12 or
+`one-v1` state directories are refused on open; use a fresh `--state-dir`.
+Existing outcome dispatches retain their frozen TaskSpec, workspace, and
+settlement evidence across v12–v15 to v16 upgrades.
