@@ -7,6 +7,9 @@ from mao.orchestration.schema import require
 
 ROLES = ("worker", "researcher", "proposer", "critic", "adjudicator", "synthesizer", "reviewer")
 TEMPLATES = {
+    "solo": [
+        ("execute", "worker", [], "Complete the bounded task and provide evidence for every acceptance criterion."),
+    ],
     "direct": [
         ("execute", "worker", [], "Complete the bounded task and provide evidence for every acceptance criterion."),
         ("review", "reviewer", ["execute"], "Independently inspect the result against the original acceptance criteria."),
@@ -48,7 +51,21 @@ TEMPLATES = {
 }
 
 
-def select_template(contract: dict) -> tuple[str, str]:
+def solo_eligible(contract: dict) -> bool:
+    signals = contract["signals"]
+    return (
+        contract["risk"] == "low"
+        and contract["scope"]["sensitivity"] != "restricted"
+        and not any(item["blocking"] for item in contract["questions"])
+        and signals["task_type"] in ("mechanical", "coding", "research")
+        and signals["ambiguity"] == "low"
+        and signals["coupling"] == "low"
+        and not signals["parallelizable"]
+        and signals["verifiability"] == "objective"
+    )
+
+
+def select_template(contract: dict, *, allow_solo: bool = False) -> tuple[str, str]:
     signals = contract["signals"]
     if signals["task_type"] == "diagnosis":
         return "investigation", "Unknown causes need observations and discriminating experiments before a fix."
@@ -56,6 +73,8 @@ def select_template(contract: dict) -> tuple[str, str]:
         return "deliberation", "Ambiguous or coupled choices benefit from independent proposals and evidence-based adjudication."
     if signals["parallelizable"]:
         return "parallel", "The contract declares separable work; preserve independent slices and verify their synthesis."
+    if allow_solo and solo_eligible(contract):
+        return "solo", "Low-risk objective task qualifies for single-node execution with independent verification."
     return "direct", "No signal justifies extra collaboration; execute once and verify independently."
 
 

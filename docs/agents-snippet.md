@@ -18,7 +18,21 @@ mao --version --json
 
 Continue only when `capabilities` contains `outcome`. If `mao` is missing, use a matching source checkout or ask for explicit approval to install.
 
-### Run a local task
+### Route by task tier
+
+- **Tier 0 (Skip `mao`)**: Tiny, interactive, single-step work finishable directly in the main session without isolation or durable audit trail.
+- **Tier 1 (Fast path)**: Low-risk, no external effects, no widened/interactive tools, single deliverable (`report`) needing isolation or async execution. Run in 2 steps:
+
+  ```bash
+  mao dispatch quick --agent claude --prompt "<task brief>" --wait --json
+  # After reading result.md and independently verifying it:
+  mao dispatch accept <dispatch_id> --reviewer <identity> \
+    --notes "<result read and specific checks performed>" --json
+  ```
+
+- **Tier 2 (Full governance)**: Git repo edits (`git_worktree`), external `effects`, widened permissions (`Bash`), multi-task DAGs, SSH, `restricted` data, `medium`/`high` risk, or ambiguous multi-agent work. Use the full TaskSpec flow below.
+
+### Run a Tier 2 local task
 
 Confirm the user's authorization for the agent/model, task scope, result location, writable paths, and tool/network boundaries. Create a run, task, TaskSpec, and registered workspace, then start the worker:
 

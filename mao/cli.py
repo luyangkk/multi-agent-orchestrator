@@ -7,6 +7,7 @@ import errno
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -14,13 +15,13 @@ from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
 from mao import __version__, outcome, outcome_providers, registry, task_profiles
-from mao.adapters import CODEX_SANDBOX_MODES
+from mao.adapters import CODEX_SANDBOX_MODES, PROTOCOL_MODES, render_launch_spec
 from mao.contracts import (
     create_contract, list_contracts, recheck_contract, show_contract, verify_contract,
 )
 from mao.db import MaoStore, open_store
 from mao.effects import EffectService
-from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
+from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
 from mao.evidence import (
     DEFAULT_WINDOW_DAYS,
     EVIDENCE_DIMENSIONS,
@@ -983,6 +984,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp_reject.add_argument("--reason", required=True)
     p_disp_reject.add_argument("--by", default=DEFAULT_COORDINATOR_RECIPIENT, dest="actor")
 
+    p_disp_quick = disp_sub.add_parser(
+        "quick", parents=[common, idempotent], allow_abbrev=False,
+        help="Tier 1 fast path: create run/task/report spec/workspace and start a local worker in one step.",
+    )
+    p_disp_quick.add_argument("--agent", choices=("claude", "agy", "codex"), required=True, help="Managed agent adapter.")
+    quick_input = p_disp_quick.add_mutually_exclusive_group(required=True)
+    quick_input.add_argument("--brief", default=None, help="Path to an existing task brief file.")
+    quick_input.add_argument("--prompt", default=None, help="Inline task prompt written to TASK.md.")
+    p_disp_quick.add_argument("--dir", dest="task_dir", default=None, help="Task directory (isolated writable root).")
+    p_disp_quick.add_argument("--result-file", default=None, help="Deliverable path inside the task directory (default: result.md).")
+    p_disp_quick.add_argument("--slug", default=None, help="Short slug for task and dispatch IDs.")
+    p_disp_quick.add_argument("--run", dest="run_id", default=None, help="Existing active run ID (creates a new run if omitted).")
+    p_disp_quick.add_argument(
+        "--protocol", dest="protocol_mode", choices=PROTOCOL_MODES, default="minimal",
+        help="Worker protocol mode (default: minimal for Tier 1 quick reports).",
+    )
+    p_disp_quick.add_argument("--model", default=None, help="Model override for adapter.")
+    p_disp_quick.add_argument("--effort", default=None, help="Reasoning effort level for adapter.")
+    p_disp_quick.add_argument("--permission-mode", default=None, help="Adapter permission/execution mode.")
+    p_disp_quick.add_argument("--sandbox", choices=CODEX_SANDBOX_MODES, default=None, help="Codex sandbox mode.")
+    p_disp_quick.add_argument("--binary", default=None, help="Executable name or path for the adapter.")
+    p_disp_quick.add_argument("--prompt-prefix", default=None, help="Optional prefix prepended to the worker prompt.")
+    p_disp_quick.add_argument("--timeout", dest="timeout_sec", type=int, default=DEFAULT_TIMEOUT_SEC)
+    p_disp_quick.add_argument("--stall-timeout", dest="stall_timeout_sec", type=int, default=DEFAULT_STALL_TIMEOUT_SEC)
+    p_disp_quick.add_argument("--wait", action="store_true", default=False, help="Wait for worker exit and ingest/observe outcome.")
+    p_disp_quick.add_argument("--dry-run", action="store_true", default=False, help="Validate and print launch spec without mutating state.")
+
+    p_disp_accept = disp_sub.add_parser(
+        "accept", parents=[common], allow_abbrev=False,
+        help="Tier 1 fast path: ingest, observe, record review pass, and finish a dispatch in one step.",
+    )
+    p_disp_accept.add_argument("dispatch_id", help="Dispatch ID to accept.")
+    p_disp_accept.add_argument("--notes", required=True, help="Independent verification notes.")
+    p_disp_accept.add_argument("--reviewer", default=DEFAULT_COORDINATOR_RECIPIENT, help="Independent reviewer identity.")
+    p_disp_accept.add_argument("--check", default="review", help="Required TaskSpec check ID (default: review).")
+    p_disp_accept.add_argument("--contract", dest="contract_id", default=None, help="Optional verified acceptance contract ID to bridge.")
+
     # ---- worker ----
     p_wrk = sub.add_parser("worker", parents=[common], help="Launch and supervise headless agent workers.")
     wrk_sub = p_wrk.add_subparsers(dest="action", required=True)
@@ -1046,6 +1084,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--prompt-prefix",
         default=None,
         help="Optional prefix prepended to the worker prompt (e.g. '/boost' or '/spawn' as the first token).",
+    )
+    p_wrk_start.add_argument(
+        "--protocol",
+        dest="protocol_mode",
+        choices=PROTOCOL_MODES,
+        default="standard",
+        help="Worker completion protocol mode (standard, combined, or minimal).",
     )
     p_wrk_start.add_argument(
         "--cmd",
@@ -2459,6 +2504,30 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 as_json=as_json,
             )
             return 0
+        if action == "quick":
+            res = _dispatch_quick(args, store, wm)
+            wait_timed_out = bool(args.wait and res.get("wait_timed_out"))
+            if args.dry_run:
+                spec = res["launch_spec"]
+                human_text = f"Dry-run [{spec['adapter']}@{spec['host']} protocol={res['protocol_mode']}]: {' '.join(spec['exec_command'])}"
+            else:
+                w = res.get("worker") if isinstance(res.get("worker"), dict) else {}
+                human_text = (
+                    f"{'Replayed' if res.get('replayed') else 'Quick-dispatched'} {res['dispatch_id']} "
+                    f"[{w.get('status', 'unknown')}] (protocol={res['protocol_mode']}, result={res['result_file']})"
+                )
+                if wait_timed_out:
+                    human_text += "\nWarning: --wait deadline exceeded before worker exited."
+            _print_output(res, as_json=as_json, human_text=human_text)
+            return 1 if wait_timed_out else 0
+        if action == "accept":
+            res = _dispatch_accept(args, store)
+            human_text = (
+                f"Accepted {res['dispatch_id']} [{res['verification_status']}] "
+                f"(run_completed={res['run_completed']})"
+            )
+            _print_output(res, as_json=as_json, human_text=human_text)
+            return 0
         if action == "create":
             payload = {
                 "task_id": args.task_id,
@@ -2600,6 +2669,7 @@ def _handle_command(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
                 "command_template": cmd_tokens if cmd_tokens else None,
                 "env_path": None,
                 "prompt_prefix": args.prompt_prefix,
+                "protocol_mode": args.protocol_mode,
                 "override_prior_worker": False,
             }
             for key in ("sandbox", "spec_version", "workspace_id"):
@@ -3411,6 +3481,334 @@ def finish_dispatch(state_dir: Path, dispatch_id: str, *, notes: str, seal: str)
     with store._connect(write=True):
         finished = store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=notes)
         return {**finished, "run_completed": _complete_single_task_run(store, dispatch["run_id"])}
+
+
+def _sanitize_slug(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw.strip()).strip("-._")
+    return cleaned[:48] if cleaned else "quick"
+
+
+def _dispatch_quick_observe(store: MaoStore, dispatch_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    try:
+        try:
+            store.get_outcome(dispatch_id)
+        except (NotFoundError, BlockedError):
+            store.ingest_outcome(dispatch_id)
+        store.collect_outcome(dispatch_id)
+        return store.get_outcome(dispatch_id), None
+    except MaoError as exc:
+        return None, {"code": exc.code, "message": exc.message, "details": exc.details}
+
+
+def _dispatch_quick(args: argparse.Namespace, store: MaoStore, wm: WorkerManager) -> dict[str, Any]:
+    from mao.contracts import _coordinator_only
+
+    _coordinator_only("Dispatch quick requires a coordinator process")
+    if args.sandbox == "read-only" and args.protocol_mode == "minimal":
+        raise ValidationError("Minimal protocol requires a writable report launch; use --protocol standard for read-only Codex")
+
+    if args.brief is not None:
+        brief_path = Path(args.brief).expanduser().resolve()
+        if not brief_path.is_file():
+            raise ValidationError(f"Brief file not found: {brief_path}")
+        task_dir = Path(args.task_dir).expanduser().resolve() if args.task_dir else brief_path.parent
+        slug = _sanitize_slug(args.slug or task_dir.name)
+    else:
+        prompt_text = str(args.prompt)
+        if not prompt_text.strip() or "\x00" in prompt_text:
+            raise ValidationError("--prompt must be a non-empty string without NUL bytes")
+        slug = _sanitize_slug(args.slug or "quick")
+        if args.task_dir:
+            task_dir = Path(args.task_dir).expanduser().resolve()
+        else:
+            suffix = outcome.digest(args.request_id)[:8] if args.request_id else outcome.digest(f"{slug}:{time.time_ns()}")[:8]
+            task_dir = (Path.cwd() / "mao-tasks" / f"{slug}-{suffix}").resolve()
+        brief_path = task_dir / "TASK.md"
+
+    state_root = store.state_dir.resolve()
+    if task_dir == Path("/tmp").resolve() or task_dir.is_relative_to(state_root) or state_root.is_relative_to(task_dir):
+        raise SafetyError(
+            "Quick task directory must be separate from state_dir and not /tmp itself",
+            details={"task_dir": str(task_dir), "state_dir": str(state_root)},
+        )
+
+    result_path = (
+        Path(args.result_file).expanduser().resolve()
+        if args.result_file
+        else (task_dir / "result.md").resolve()
+    )
+    if not result_path.is_relative_to(task_dir):
+        raise SafetyError(
+            "Quick result_file must reside inside task_dir",
+            details={"result_file": str(result_path), "task_dir": str(task_dir)},
+        )
+
+    if args.dry_run:
+        preview_spec = render_launch_spec(
+            adapter=args.agent,
+            brief_path=str(brief_path),
+            dispatch_id=f"quick-{slug}-preview",
+            task_id=f"quick-{slug}",
+            run_id=args.run_id or f"quick-{slug}",
+            task_dir=str(task_dir),
+            workdir=str(task_dir),
+            state_dir=str(store.state_dir),
+            host="local",
+            result_file=str(result_path),
+            model=args.model,
+            effort=args.effort,
+            permission_mode=args.permission_mode,
+            sandbox=args.sandbox,
+            timeout_sec=args.timeout_sec,
+            stall_timeout_sec=args.stall_timeout_sec,
+            binary=args.binary,
+            prompt_prefix=args.prompt_prefix,
+            validate_brief_exists=args.brief is not None,
+            protocol_mode=args.protocol_mode,
+            include_effects=False,
+        )
+        return {
+            "dry_run": True,
+            "protocol_mode": args.protocol_mode,
+            "task_dir": str(task_dir),
+            "brief_path": str(brief_path),
+            "result_file": str(result_path),
+            "launch_spec": preview_spec.to_dict(),
+        }
+
+    req_payload = {
+        "agent": args.agent,
+        "brief": str(brief_path) if args.brief is not None else None,
+        "prompt": args.prompt,
+        "task_dir": str(task_dir),
+        "result_file": str(result_path),
+        "slug": slug,
+        "run_id": args.run_id,
+        "protocol_mode": args.protocol_mode,
+        "model": args.model,
+        "effort": args.effort,
+        "permission_mode": args.permission_mode,
+        "sandbox": args.sandbox,
+        "binary": args.binary,
+        "prompt_prefix": args.prompt_prefix,
+        "timeout_sec": args.timeout_sec,
+        "stall_timeout_sec": args.stall_timeout_sec,
+    }
+
+    replayed = False
+    if args.request_id is not None:
+        req_state, cached_res = store.begin_mutation_receipt(
+            args.request_id, "dispatch.quick", req_payload,
+        )
+        if req_state == "completed":
+            assert cached_res is not None
+            res = dict(cached_res)
+            replayed = True
+            if args.wait and isinstance(res.get("worker"), dict) and res["worker"].get("worker_id"):
+                waited = wm.wait_worker(
+                    res["worker"]["worker_id"],
+                    timeout_sec=args.timeout_sec,
+                    launch_spec=res.get("launch_spec"),
+                )
+                res.update(waited)
+                worker = res.get("worker") or {}
+                if (
+                    not res.get("wait_timed_out")
+                    and worker.get("status") == "exited"
+                    and worker.get("exit_code") == 0
+                    and worker.get("termination_reason") == "normal_exit"
+                ):
+                    obs, obs_err = _dispatch_quick_observe(store, res["dispatch_id"])
+                    if obs is not None:
+                        res["outcome"] = obs
+                    if obs_err is not None:
+                        res["outcome_error"] = obs_err
+                store.complete_mutation_receipt(args.request_id, res)
+            return dict(res, replayed=True)
+
+    registered_worker_id: list[str] = []
+    try:
+        if args.prompt is not None:
+            task_dir.mkdir(parents=True, exist_ok=True)
+            brief_fd = open_regular_nofollow(
+                brief_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, harden_mode=0o600,
+            )
+            with os.fdopen(brief_fd, "w", encoding="utf-8") as fh:
+                fh.write(args.prompt if args.prompt.endswith("\n") else args.prompt + "\n")
+
+        if args.run_id:
+            run = store.get_run(args.run_id)
+            if run["status"] != "active":
+                raise ConflictError(f"Run {args.run_id!r} is not active (status={run['status']!r})")
+            run_id = run["run_id"]
+        else:
+            run = store.create_run(name=f"quick-{slug}", objective=f"Quick report task: {slug}")
+            run_id = run["run_id"]
+
+        task = store.create_task(
+            run_id=run_id,
+            slug=slug,
+            brief_path=str(brief_path),
+            task_dir=str(task_dir),
+            result_file=str(result_path),
+        )
+        task_id = task["task_id"]
+        workspace_id = f"ws-{task_id}"
+        spec = task_profiles.render_profile("report", workspace_id)
+        store.set_task_spec(task_id, spec)
+        store.register_workspace(workspace_id, "task_dir", str(task_dir))
+
+        def _on_registered(wrk: dict[str, Any], _disp: dict[str, Any], _spec: dict[str, Any]) -> None:
+            registered_worker_id.append(wrk["worker_id"])
+
+        launch_res = wm.start_worker(
+            task_id,
+            adapter=args.agent,
+            model=args.model,
+            effort=args.effort,
+            permission_mode=args.permission_mode,
+            sandbox=args.sandbox,
+            timeout_sec=args.timeout_sec,
+            stall_timeout_sec=args.stall_timeout_sec,
+            result_file=str(result_path),
+            workspace_id=workspace_id,
+            binary=args.binary,
+            prompt_prefix=args.prompt_prefix,
+            protocol_mode=args.protocol_mode,
+            wait=False,
+            on_worker_registered=_on_registered,
+        )
+        dispatch_id = launch_res["dispatch"]["dispatch_id"]
+        res = {
+            "run_id": run_id,
+            "task_id": task_id,
+            "dispatch_id": dispatch_id,
+            "workspace_id": workspace_id,
+            "task_dir": str(task_dir),
+            "brief_path": str(brief_path),
+            "result_file": str(result_path),
+            "protocol_mode": args.protocol_mode,
+            **launch_res,
+            "next_command": ["mao", "dispatch", "accept", dispatch_id, "--notes", "<verification>", "--json"],
+        }
+        if args.request_id is not None:
+            store.complete_mutation_receipt(args.request_id, res)
+    except BaseException:
+        if args.request_id is not None and not registered_worker_id:
+            store.discard_mutation_receipt(args.request_id)
+        raise
+
+    if args.wait:
+        waited = wm.wait_worker(
+            res["worker"]["worker_id"],
+            timeout_sec=args.timeout_sec,
+            launch_spec=res.get("launch_spec"),
+        )
+        res.update(waited)
+        worker = res.get("worker") or {}
+        if (
+            not res.get("wait_timed_out")
+            and worker.get("status") == "exited"
+            and worker.get("exit_code") == 0
+            and worker.get("termination_reason") == "normal_exit"
+        ):
+            obs, obs_err = _dispatch_quick_observe(store, dispatch_id)
+            if obs is not None:
+                res["outcome"] = obs
+            if obs_err is not None:
+                res["outcome_error"] = obs_err
+        if args.request_id is not None:
+            store.complete_mutation_receipt(args.request_id, res)
+
+    return dict(res, replayed=True) if replayed else res
+
+
+def _dispatch_accept(args: argparse.Namespace, store: MaoStore) -> dict[str, Any]:
+    from mao.contracts import _coordinator_only
+
+    _coordinator_only("Dispatch accept requires a coordinator process")
+    notes = args.notes
+    if not notes.strip():
+        raise ValidationError("Provide non-empty --notes with your verification evidence")
+    if notes.strip() == _FINISH_NOTES_PLACEHOLDER:
+        raise ValidationError("Replace the --notes placeholder with your independent verification evidence")
+
+    dispatch_id = args.dispatch_id
+    dispatch = store.get_dispatch(dispatch_id)
+    if store.get_ssh_dispatch_link(dispatch_id) is not None:
+        raise ValidationError(
+            "Managed SSH dispatches require the remote observe/review/finish flow; see docs/workflows.md"
+        )
+
+    effective_notes = notes.strip()
+    contract_summary: dict[str, Any] | None = None
+    if args.contract_id:
+        contract = show_contract(store, args.contract_id)
+        if contract["task_id"] != dispatch["task_id"]:
+            raise ValidationError(
+                f"Contract {args.contract_id!r} belongs to task {contract['task_id']!r}, "
+                f"not dispatch task {dispatch['task_id']!r}"
+            )
+        if contract.get("dispatch_id") not in (None, dispatch_id):
+            raise ValidationError(
+                f"Contract {args.contract_id!r} is bound to dispatch {contract['dispatch_id']!r}, not {dispatch_id!r}"
+            )
+        rechecked = recheck_contract(store, args.contract_id)
+        if rechecked.get("verdict") != "verified":
+            raise ConflictError(
+                f"Contract {args.contract_id!r} is not verified after recheck (verdict={rechecked.get('verdict')!r})",
+                details={"contract": rechecked},
+            )
+        contract_summary = {
+            "contract_id": args.contract_id,
+            "verdict": rechecked["verdict"],
+            "contract_hash": contract.get("contract_hash"),
+        }
+        effective_notes = f"{effective_notes} [contract={args.contract_id} verified]"
+
+    try:
+        store.get_outcome(dispatch_id)
+    except (NotFoundError, BlockedError):
+        store.ingest_outcome(dispatch_id)
+
+    store.collect_outcome(dispatch_id)
+    evidence = store.get_outcome(dispatch_id)
+    subject_digest = evidence["subject_digest"]
+    has_passing_review = any(
+        r["check_id"] == args.check
+        and r["subject_digest"] == subject_digest
+        and r["verdict"] == "pass"
+        for r in evidence.get("reviews", [])
+    )
+    if not has_passing_review:
+        store.review_outcome(
+            dispatch_id,
+            args.check,
+            subject_digest,
+            args.reviewer,
+            "pass",
+            notes=effective_notes,
+        )
+        evidence = store.get_outcome(dispatch_id)
+
+    seal = evidence.get("candidate_seal")
+    if not seal:
+        raise ConflictError(
+            "Accept did not produce a candidate_seal; confirm worker receipt or minimal report eligibility"
+        )
+
+    with store._connect(write=True):
+        finished = store.finish_outcome_dispatch(dispatch_id, seal=seal, notes=effective_notes)
+        run_completed = _complete_single_task_run(store, dispatch["run_id"])
+
+    result = {
+        **finished,
+        "subject_digest": evidence["subject_digest"],
+        "run_completed": run_completed,
+    }
+    if contract_summary is not None:
+        result["contract"] = contract_summary
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:

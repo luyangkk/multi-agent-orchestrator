@@ -23,7 +23,15 @@ from mao._supervisor import (
     settle_exited_worker,
     terminate_process_group,
 )
-from mao.adapters import LaunchSpec, assert_distinct_launch_paths, launch_paths, render_launch_spec, validate_launch_requirements
+from mao.adapters import (
+    LaunchSpec,
+    PROTOCOL_MODES,
+    assert_distinct_launch_paths,
+    launch_paths,
+    render_launch_spec,
+    validate_launch_requirements,
+    validate_minimal_protocol_eligibility,
+)
 from mao.db import MaoStore
 from mao.errors import ConflictError, NotFoundError, SafetyError, ValidationError
 from mao.models import (
@@ -303,8 +311,14 @@ class WorkerManager:
         override_prior_worker: bool = False,
         on_worker_registered: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], None] | None = None,
         on_before_worker_commit: Callable[[], None] | None = None,
+        protocol_mode: str = "standard",
     ) -> dict[str, Any]:
         """Validate safety rules, create a dispatch, and launch a supervised headless worker."""
+        if protocol_mode not in PROTOCOL_MODES:
+            raise ValidationError(
+                f"Invalid protocol_mode {protocol_mode!r}; expected one of {', '.join(PROTOCOL_MODES)}",
+                details={"protocol_mode": protocol_mode, "allowed": list(PROTOCOL_MODES)},
+            )
         if not isinstance(timeout_sec, int) or isinstance(timeout_sec, bool) or timeout_sec <= 0:
             raise ValidationError(
                 "timeout_sec must be a positive integer",
@@ -385,10 +399,19 @@ class WorkerManager:
                 env_path=env_path, validate_brief_exists=validate_brief, open_gates=open_gates,
                 prompt_prefix=prompt_prefix, launch_token=disp.get("launch_token"),
                 outcome_binding_hash=disp.get("launch_spec_hash"),
+                protocol_mode=protocol_mode,
+                include_effects=bool(task_spec["effects"]),
             )
 
         # Validate adapter, brief existence, SSH host safety, and permission gates BEFORE
         # mutating SQLite so rejected starts never leave orphan dispatch rows.
+        if protocol_mode == "minimal":
+            validate_minimal_protocol_eligibility(
+                task_spec,
+                adapter=adapter,
+                allow_interactive_tools=allow_interactive_tools,
+                result_file=effective_result_file,
+            )
         preview_dispatch_id = dispatch_id or f"{utc_today_str()}-{task['slug']}-preview"
         preview_spec = _render(
             binding or {"dispatch_id": preview_dispatch_id, "retry_of": retry_of}, validate_brief=True,

@@ -24,7 +24,7 @@ from mao.orchestration.schema import (
     acceptance_check_id, acceptance_checks, clone, digest, fields, identifier, integer, require, strings,
     text, validate_contract,
 )
-from mao.orchestration.templates import ROLES, TEMPLATES, instantiate, select_template
+from mao.orchestration.templates import ROLES, TEMPLATES, instantiate, select_template, solo_eligible
 from mao.preflight import preflight
 from mao.routing_data import DIRECT, validate_site
 from mao.selector import workflow_candidates
@@ -100,13 +100,21 @@ def validate_policy(policy: dict, contract: dict) -> dict:
     if "recovery" in policy:
         validate_recovery(policy["recovery"], contract)
     if "planning" in policy:
-        fields(policy["planning"], ("mode",), ("template",))
+        fields(policy["planning"], ("mode",), ("template", "allow_solo"))
         require(policy["planning"]["mode"] in ("adaptive", "fixed"), "Unknown planning mode")
         if policy["planning"]["mode"] == "fixed":
+            require("allow_solo" not in policy["planning"], "allow_solo applies only to adaptive planning")
             require(isinstance(policy["planning"].get("template"), str)
                     and policy["planning"]["template"] in TEMPLATES, "Fixed planning needs an explicit template")
+            if policy["planning"]["template"] == "solo":
+                require(
+                    solo_eligible(contract),
+                    "Solo workflow requires a low-risk, objective, unambiguous, non-restricted contract",
+                )
         else:
             require("template" not in policy["planning"], "Adaptive planning does not freeze a template")
+            if "allow_solo" in policy["planning"]:
+                require(type(policy["planning"]["allow_solo"]) is bool, "allow_solo must be a boolean")
     return clone(policy)
 
 
@@ -259,12 +267,13 @@ class Coordinator:
         plan = self.journal.data.get("initial_plan")
         if plan is None:
             planning = self.policy.get("planning", {"mode": "adaptive"})
-            template, reason = select_template(self.contract)
+            allow_solo = bool(planning.get("allow_solo", False))
+            template, reason = select_template(self.contract, allow_solo=allow_solo)
             if planning["mode"] == "fixed":
                 template = planning["template"]
                 reason = "Explicit fixed workflow; independent acceptance remains mandatory."
                 proposal = {"template": template, "rationale": reason, "nodes": instantiate(template, self.contract)}
-            elif template != "direct" or self.contract["signals"]["verifiability"] == "review":
+            elif template not in ("solo", "direct") or self.contract["signals"]["verifiability"] == "review":
                 proposal = self._planner()
             else:
                 proposal = {"template": template, "rationale": reason, "nodes": instantiate(template, self.contract)}
@@ -386,6 +395,7 @@ class Coordinator:
             on_before_worker_commit=reserve_worker_slot,
             timeout_sec=self.policy["launch"]["timeout_sec"],
             stall_timeout_sec=self.policy["launch"]["stall_timeout_sec"],
+            protocol_mode="combined" if plan["template"] == "solo" else "standard",
             prompt_prefix=feedback_format + (
                 "\nApproved isolated source workspace: " + json.dumps(source_binding) +
                 "\nMap the original source write paths into this checkout, preserving relative paths. "
@@ -522,6 +532,10 @@ class Coordinator:
             evidence = self.store.get_outcome(dispatch_id)
             require(bool(evidence["candidate_seal"]), "Independent review did not produce an acceptance seal")
             self.journal.data.setdefault("artifacts", {})[name] = {"digest": request["result_digest"]}
+            if observed["plan"]["template"] == "solo":
+                self.journal.data["solo_verification"] = {
+                    "node": name, "dispatch_id": dispatch_id, "response": response,
+                }
             self.journal.save()
             self.store.finish_outcome_dispatch(dispatch_id, seal=evidence["candidate_seal"], notes=response["summary"])
         self.journal.event("accepted", node=name, dispatch_id=dispatch_id, seal=evidence["candidate_seal"])
@@ -709,15 +723,33 @@ class Coordinator:
                 continue
             if observed["advice"]["status"] == "ready_for_run_verification":
                 delivery = self.source.delivery(observed) if self.source else None
-                response = self._verification({
-                    "phase": "run", "contract": self.contract, "subject_digest": observed["state_digest"],
-                    "criteria": [item["id"] for item in self.contract["acceptance"]],
-                    "observation": observed, "artifacts": self._catalog(observed),
-                    "delivery": delivery,
-                    "task_outputs": {name: {key: self.store.get_task(detail["task_id"])[key]
-                                            for key in ("brief_path", "result_file")}
-                                     for name, detail in observed["details"].items()},
-                })
+                solo_reused = None
+                if (
+                    observed["plan"]["template"] == "solo"
+                    and len(observed["plan"]["nodes"]) == 1
+                    and self.source is None
+                ):
+                    only_node = observed["plan"]["nodes"][0]["id"]
+                    solo_v = self.journal.data.get("solo_verification")
+                    if (
+                        isinstance(solo_v, dict)
+                        and solo_v.get("node") == only_node
+                        and solo_v.get("dispatch_id") == observed["details"][only_node]["dispatch_id"]
+                    ):
+                        solo_reused = {**solo_v["response"], "subject_digest": observed["state_digest"]}
+                if solo_reused is not None:
+                    self._catalog(observed)
+                    response = solo_reused
+                else:
+                    response = self._verification({
+                        "phase": "run", "contract": self.contract, "subject_digest": observed["state_digest"],
+                        "criteria": [item["id"] for item in self.contract["acceptance"]],
+                        "observation": observed, "artifacts": self._catalog(observed),
+                        "delivery": delivery,
+                        "task_outputs": {name: {key: self.store.get_task(detail["task_id"])[key]
+                                                for key in ("brief_path", "result_file")}
+                                         for name, detail in observed["details"].items()},
+                    })
                 run_id = observed["run_id"]
                 verdicts = {item["verdict"] for item in response["criteria"]}
                 if verdicts != {"pass"}:

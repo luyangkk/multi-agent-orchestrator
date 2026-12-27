@@ -6,7 +6,7 @@ from mao.orchestration.schema import (
     clone, digest, example_contract, fields, identifier, integer, require, requirement_ids, strings, text,
     validate_contract,
 )
-from mao.orchestration.templates import ROLES, TEMPLATES, instantiate, select_template
+from mao.orchestration.templates import ROLES, TEMPLATES, instantiate, select_template, solo_eligible
 
 
 NODE_FIELDS = ("id", "role", "instruction", "depends_on", "acceptance_ids", "evidence_ids")
@@ -39,6 +39,24 @@ def ancestors(nodes: list[dict]) -> dict[str, set[str]]:
 
 
 def validate_nodes(nodes: list[dict], contract: dict, template: str) -> None:
+    if template == "solo":
+        require(
+            solo_eligible(contract),
+            "Solo workflow requires a low-risk, objective, unambiguous, non-restricted contract",
+        )
+        require(
+            isinstance(nodes, list) and len(nodes) == 1,
+            "Solo workflow must contain exactly one execution node",
+        )
+        criteria = {item["id"] for item in contract["acceptance"]}
+        validate_node(nodes[0], criteria)
+        require(nodes[0]["role"] == "worker", "Solo workflow node must have role 'worker'")
+        require(nodes[0]["depends_on"] == [], "Solo workflow node cannot have dependencies")
+        require(
+            set(nodes[0]["acceptance_ids"]) == criteria,
+            "Solo workflow node must cover the entire acceptance contract",
+        )
+        return
     require(isinstance(nodes, list) and 2 <= len(nodes) <= contract["budget"]["max_nodes"],
             "Workflow exceeds its node budget or has fewer than two nodes")
     criteria = {item["id"] for item in contract["acceptance"]}
@@ -103,10 +121,10 @@ def _seal(plan: dict) -> dict:
     return {**plan, "plan_digest": digest(plan)}
 
 
-def create_plan(contract: dict, proposal: dict | None = None) -> dict:
+def create_plan(contract: dict, proposal: dict | None = None, *, allow_solo: bool = False) -> dict:
     contract = validate_contract(contract)
     if proposal is None:
-        template, reason = select_template(contract)
+        template, reason = select_template(contract, allow_solo=allow_solo)
         proposal = {"template": template, "rationale": reason, "nodes": instantiate(template, contract)}
     proposal = _proposal(proposal, contract)
     plan = _seal({
@@ -185,6 +203,16 @@ def revise_plan(plan: dict, proposal: dict, snapshot: dict, reason: str) -> dict
                 require(after.get(name) == node, f"Cannot modify started node {name}; use a new node identity")
     require(proposal != {key: plan[key] for key in ("template", "rationale", "nodes")},
             "Revision must change the proposal")
+    if proposal["template"] == "solo":
+        failed_states = [
+            state for state in snapshot["nodes"].values()
+            if state["status"] in ("failed", "blocked")
+        ]
+        require(
+            all(state.get("failure_class") in ("INFRA", "QUOTA") for state in failed_states)
+            and bool(failed_states),
+            "Replanning after non-operational failure must escalate out of solo mode",
+        )
     result = {
         **plan, **proposal, "revision": plan["revision"] + 1, "parent_digest": plan["plan_digest"],
         "retired": retired, "change_reason": reason,
@@ -239,7 +267,9 @@ def validate_intake(contract: dict, intake: dict) -> None:
         require(contract.get(key) == value, f"Compiled contract changed immutable intake field: {key}")
 
 
-def planner_request(contract: dict, plan: dict | None = None, snapshot: dict | None = None) -> dict:
+def planner_request(
+    contract: dict, plan: dict | None = None, snapshot: dict | None = None, *, allow_solo: bool = False,
+) -> dict:
     contract = validate_contract(contract)
     if plan is not None:
         from mao.orchestration.runtime import validate_snapshot
@@ -250,7 +280,7 @@ def planner_request(contract: dict, plan: dict | None = None, snapshot: dict | N
         snapshot = validate_snapshot(plan, snapshot)
     else:
         require(snapshot is None, "A snapshot requires an existing plan")
-    template, reason = select_template(contract)
+    template, reason = select_template(contract, allow_solo=allow_solo)
     return {
         "advisory_only": True,
         "system": (

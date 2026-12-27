@@ -66,6 +66,8 @@ from mao.models import (
     inspect_worker_process,
     is_pid_alive,
     normalize_task_path,
+    open_regular_nofollow,
+    read_bounded_utf8_fd,
     dispatch_timestamp,
     utc_now_iso,
     utc_today_str,
@@ -6865,20 +6867,99 @@ class MaoStore:
             self._require_outcome_worker_exit(worker)
             self._assert_workspace_identity(workspace)
             path = outcome.declaration_path(workspace["root"], dispatch_id)
-            try:
-                payload = read_structured(
-                    workspace["root"], json.loads(workspace["identity_json"])["filesystem"],
-                    path.name, set(), {"max_bytes": MAX_RECEIPT_FILE_BYTES},
+            if os.path.lexists(path):
+                try:
+                    payload = read_structured(
+                        workspace["root"], json.loads(workspace["identity_json"])["filesystem"],
+                        path.name, set(), {"max_bytes": MAX_RECEIPT_FILE_BYTES},
+                    )
+                except CollectionError as exc:
+                    raise ValidationError(f"Invalid outcome declaration file: {exc}") from exc
+                envelope = outcome._object(
+                    payload["value"], "outcome file", "dispatch_id launch_token completion declaration",
                 )
-            except CollectionError as exc:
-                raise ValidationError(f"Invalid outcome declaration file: {exc}") from exc
-            envelope = outcome._object(
-                payload["value"], "outcome file", "dispatch_id launch_token completion declaration",
-            )
-            if envelope["dispatch_id"] != dispatch["dispatch_id"]:
-                raise ValidationError("Outcome file dispatch_id does not match the current dispatch")
-            return self.declare_outcome(
-                dispatch_id, envelope["completion"], envelope["declaration"], launch_token=envelope["launch_token"],
+                if envelope["dispatch_id"] != dispatch["dispatch_id"]:
+                    raise ValidationError("Outcome file dispatch_id does not match the current dispatch")
+                return self.declare_outcome(
+                    dispatch_id, envelope["completion"], envelope["declaration"], launch_token=envelope["launch_token"],
+                )
+
+            launch = self._stored_launch_spec(dispatch)
+            # Option A: combined receipt + outcome JSON written to the frozen receipt path.
+            receipt_file = launch.get("receipt_file") if launch else None
+            if receipt_file and os.path.lexists(receipt_file):
+                try:
+                    rcpt_fd = open_regular_nofollow(Path(receipt_file), os.O_RDONLY)
+                    raw_text = read_bounded_utf8_fd(
+                        rcpt_fd, max_bytes=MAX_RECEIPT_FILE_BYTES, path=Path(receipt_file),
+                    )
+                    envelope = outcome.parse_json(raw_text)
+                except (OSError, ValidationError) as exc:
+                    raise ValidationError(f"Invalid combined receipt/outcome file: {exc}") from exc
+                if isinstance(envelope, dict) and "completion" in envelope and (
+                    "declaration" in envelope or "items" in envelope
+                ):
+                    if envelope.get("dispatch_id") != dispatch["dispatch_id"]:
+                        raise ValidationError("Combined receipt dispatch_id does not match the current dispatch")
+                    token = envelope.get("launch_token")
+                    if not isinstance(token, str) or not token.strip():
+                        raise ValidationError("Combined receipt launch_token must be a non-empty string")
+                    if "declaration" in envelope:
+                        declaration = envelope["declaration"]
+                    else:
+                        declaration = {"items": envelope["items"]}
+                        raw_summary = envelope.get("summary")
+                        if isinstance(raw_summary, str) and raw_summary.strip():
+                            declaration["summary"] = raw_summary.strip()
+                    return self.declare_outcome(
+                        dispatch_id, envelope["completion"], declaration, launch_token=token.strip(),
+                    )
+
+            # Option B: minimal single-file report implicit declaration after clean exit.
+            spec = self._outcome_spec_conn(conn, dispatch)
+            if self._outcome_minimal_report(dispatch, spec):
+                if (
+                    worker["status"] != "exited"
+                    or worker["exit_code"] != 0
+                    or worker["termination_reason"] != "normal_exit"
+                ):
+                    raise ConflictError(
+                        "Minimal report implicit declaration requires a worker with normal zero exit"
+                    )
+                assert launch is not None
+                ws_root = Path(workspace["root"]).resolve()
+                result_path = Path(launch["result_file"])
+                try:
+                    resolved_result = result_path.resolve(strict=False)
+                    rel = resolved_result.relative_to(ws_root).as_posix()
+                except ValueError as exc:
+                    raise ValidationError(
+                        f"Minimal report result_file {result_path} is outside workspace {ws_root}"
+                    ) from exc
+                try:
+                    res_fd = open_regular_nofollow(result_path, os.O_RDONLY)
+                    try:
+                        st = os.fstat(res_fd)
+                    finally:
+                        os.close(res_fd)
+                except OSError as exc:
+                    raise ValidationError(
+                        f"Minimal report result_file is missing or unsafe ({result_path}): {exc}"
+                    ) from exc
+                if st.st_size <= 0:
+                    raise ValidationError(
+                        f"Minimal report result_file is empty ({result_path})"
+                    )
+                declaration = {
+                    "summary": f"Delivered {rel}",
+                    "items": [{"id": spec["required_outcomes"][0]["id"], "ref": rel}],
+                }
+                return self.declare_outcome(
+                    dispatch_id, "complete", declaration, launch_token=dispatch["launch_token"],
+                )
+
+            raise ValidationError(
+                f"Outcome declaration file not found: {path}"
             )
 
     @staticmethod
@@ -7177,9 +7258,39 @@ class MaoStore:
         return {row["item_id"]: row for row in rows}
 
     @classmethod
-    def _outcome_receipt_optional(cls, dispatch: sqlite3.Row) -> bool:
+    def _outcome_minimal_report(
+        cls, dispatch: sqlite3.Row, spec: dict[str, Any] | None = None,
+    ) -> bool:
         launch = cls._stored_launch_spec(dispatch)
-        return bool(launch and launch["adapter"] == "codex" and launch["descriptor"]["sandbox"] == "read-only")
+        if not launch or launch.get("protocol_mode") != "minimal":
+            return False
+        if (
+            launch["adapter"] not in ("claude", "agy", "codex")
+            or launch.get("skip_permissions")
+            or not launch.get("result_file")
+        ):
+            return False
+        if spec is not None:
+            if (
+                spec["risk"] != "low"
+                or spec.get("effects")
+                or spec.get("allow_no_op")
+                or spec["workspace"]["kind"] != "task_dir"
+                or spec["workspace"]["access"] != "write"
+                or len(spec["required_outcomes"]) != 1
+                or spec["required_outcomes"][0]["kind"] != "file_set"
+            ):
+                return False
+        return True
+
+    @classmethod
+    def _outcome_receipt_optional(
+        cls, dispatch: sqlite3.Row, spec: dict[str, Any] | None = None,
+    ) -> bool:
+        launch = cls._stored_launch_spec(dispatch)
+        if launch and launch["adapter"] == "codex" and launch["descriptor"]["sandbox"] == "read-only":
+            return True
+        return cls._outcome_minimal_report(dispatch, spec)
 
     def _outcome_evidence_conn(
         self, conn: sqlite3.Connection, dispatch: sqlite3.Row, declared: sqlite3.Row,
@@ -7209,8 +7320,9 @@ class MaoStore:
             "effect_disposition": disposition,
         })
         receipt = conn.execute("SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+        spec = self._outcome_spec_conn(conn, dispatch)
         seal = None
-        if receipt is not None or self._outcome_receipt_optional(dispatch):
+        if receipt is not None or self._outcome_receipt_optional(dispatch, spec):
             receipt_evidence = None if receipt is None else {k: receipt[k] for k in (
                 "receipt_id", "outcome", "summary", "files_changed_json", "remaining_work",
                 "launch_token_sha", "created_at",
@@ -7860,9 +7972,10 @@ class MaoStore:
             ):
                 raise ConflictError("Finish requires a worker with a normal zero exit")
             self._require_outcome_worker_exit(worker)
+            spec = self._outcome_spec_conn(conn, dispatch)
             receipt = conn.execute("SELECT * FROM receipts WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
             if receipt is None:
-                if not self._outcome_receipt_optional(dispatch):
+                if not self._outcome_receipt_optional(dispatch, spec):
                     raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
             elif receipt["outcome"] != "succeeded" or receipt["launch_token_sha"] != outcome.digest(dispatch["launch_token"]):
                 raise BlockedError("Finish requires a succeeded receipt authenticated by the launch token")
@@ -7872,7 +7985,6 @@ class MaoStore:
             if self._unmet_dependencies(conn, task_id) or upstream != json.loads(dispatch["upstream_dispatches_json"]):
                 raise BlockedError("Finish requires unchanged, completed upstream dependencies")
             self._assert_workspace_identity(workspace)
-            spec = self._outcome_spec_conn(conn, dispatch)
             self._assert_outcome_launch_binding(conn, dispatch, workspace)
             declared = self._outcome_row(conn, dispatch_id)
             evidence = self._outcome_evidence_conn(conn, dispatch, declared)
