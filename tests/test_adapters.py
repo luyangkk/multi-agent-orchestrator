@@ -287,6 +287,79 @@ class TestAdaptersAndSSH(unittest.TestCase):
         spec = {"required_outcomes": [{"id": item["id"], "kind": "file_set"}]}
         canonical_declaration(envelope["declaration"], spec)
 
+    def test_prompt_injects_required_outcome_ids_for_all_profiles_and_multi_outcome(self) -> None:
+        import json
+
+        from mao import task_profiles
+        from mao.outcome import canonical_declaration
+
+        for profile_name in task_profiles.list_profiles():
+            spec = task_profiles.render_profile(profile_name, "ws-1")
+            expected_id = spec["required_outcomes"][0]["id"]
+            for protocol_mode in ("combined", "standard"):
+                with self.subTest(profile=profile_name, protocol_mode=protocol_mode):
+                    prompt = build_worker_prompt(
+                        brief_path=str(self.brief_path),
+                        dispatch_id="2026-12-27-prof-01",
+                        task_id="run-1-prof",
+                        task_dir=str(self.task_dir),
+                        result_file=self.result_file,
+                        required_outcomes=spec["required_outcomes"],
+                        workdir=str(self.task_dir),
+                        protocol_mode=protocol_mode,
+                    )
+                    self.assertIn(f"- Required Outcomes: {expected_id} ({spec['required_outcomes'][0]['kind']})", prompt)
+                    self.assertNotIn('"id": "deliverable"', prompt)
+                    examples = [
+                        json.loads(line.strip())
+                        for line in prompt.splitlines()
+                        if line.strip().startswith('{"dispatch_id"')
+                    ]
+                    envelope = examples[0] if protocol_mode == "combined" else examples[1]
+                    items = envelope["declaration"]["items"]
+                    self.assertEqual(len(items), 1)
+                    self.assertEqual(items[0]["id"], expected_id)
+                    canonical_declaration(envelope["declaration"], spec)
+
+        multi_spec = {
+            "required_outcomes": [
+                {"id": "changes", "kind": "git_diff"},
+                {"id": "report", "kind": "structured", "params": {"path": "report.json"}},
+            ]
+        }
+        for protocol_mode in ("combined", "standard"):
+            with self.subTest(multi=True, protocol_mode=protocol_mode):
+                prompt = build_worker_prompt(
+                    brief_path=str(self.brief_path),
+                    dispatch_id="2026-12-27-multi-01",
+                    task_id="run-1-multi",
+                    task_dir=str(self.task_dir),
+                    result_file=self.result_file,
+                    required_outcomes=multi_spec["required_outcomes"],
+                    workdir=str(self.task_dir),
+                    protocol_mode=protocol_mode,
+                )
+                self.assertIn("- Required Outcomes: changes (git_diff), report (structured)", prompt)
+                examples = [
+                    json.loads(line.strip())
+                    for line in prompt.splitlines()
+                    if line.strip().startswith('{"dispatch_id"')
+                ]
+                envelope = examples[0] if protocol_mode == "combined" else examples[1]
+                self.assertEqual(
+                    envelope["declaration"]["items"],
+                    [{"id": "changes"}, {"id": "report", "ref": "report.json"}],
+                )
+                canonical_declaration(envelope["declaration"], multi_spec)
+
+        launch = render_launch_spec(
+            adapter="claude",
+            required_outcomes=[{"id": "report", "kind": "file_set"}],
+            **self._base_kwargs(),
+        )
+        self.assertIn("- Required Outcomes: report (file_set)", launch.prompt)
+        self.assertNotIn('"id": "deliverable"', launch.prompt)
+
     def test_prompt_prefix_across_adapters_and_validation(self) -> None:
         # Single-line slash command becomes the literal first token on line 1 for agy
         agy_spec = render_launch_spec(
