@@ -329,6 +329,82 @@ def _normalize_prompt_prefix(prompt_prefix: str | None) -> str | None:
     return cleaned
 
 
+def _normalize_required_outcomes(
+    required_outcomes: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if required_outcomes is None:
+        return []
+    if isinstance(required_outcomes, (str, bytes)) or not isinstance(required_outcomes, Sequence):
+        raise ValidationError("required_outcomes must be a sequence of mappings")
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in required_outcomes:
+        if not isinstance(item, Mapping):
+            raise ValidationError("Each required_outcomes entry must be a mapping")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str):
+            raise ValidationError("required_outcomes.id must be a string")
+        outcome_id = validate_safe_id(raw_id, "required_outcomes.id")
+        if outcome_id in seen:
+            raise ValidationError(f"Duplicate required outcome id: {outcome_id!r}")
+        seen.add(outcome_id)
+        raw_kind = item.get("kind")
+        kind: str | None = None
+        if raw_kind is not None:
+            if not isinstance(raw_kind, str) or not raw_kind.strip() or any(
+                ch in raw_kind for ch in ("\x00", "\r", "\n")
+            ):
+                raise ValidationError("required_outcomes.kind must be a non-empty single-line string")
+            kind = raw_kind.strip()
+        path: str | None = None
+        params = item.get("params")
+        if isinstance(params, Mapping) and params.get("path") is not None:
+            raw_path = params.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip() or any(
+                ch in raw_path for ch in ("\x00", "\r", "\n")
+            ):
+                raise ValidationError("required_outcomes.params.path must be a non-empty single-line string")
+            path = raw_path.strip()
+        normalized.append({"id": outcome_id, "kind": kind, "path": path})
+    return normalized
+
+
+def _relative_result_ref(result_file: str | None, base_dir: str | None) -> str | None:
+    if not result_file or not base_dir:
+        return None
+    try:
+        rel = Path(result_file).resolve(strict=False).relative_to(Path(base_dir).resolve(strict=False)).as_posix()
+    except ValueError:
+        return None
+    if not rel or rel == "." or Path(rel).is_absolute() or "\\" in rel or ".." in Path(rel).parts:
+        return None
+    return rel
+
+
+def _declaration_example_items(
+    outcomes: Sequence[dict[str, Any]],
+    *,
+    result_ref: str | None,
+) -> list[dict[str, str]]:
+    if not outcomes:
+        return [{"id": "deliverable", "ref": "<relative/path/to/deliverable>"}]
+    items: list[dict[str, str]] = []
+    for item in outcomes:
+        entry: dict[str, str] = {"id": item["id"]}
+        if item.get("path"):
+            entry["ref"] = item["path"]
+        elif item.get("kind") == "git_diff":
+            pass
+        else:
+            entry["ref"] = (
+                result_ref
+                if (len(outcomes) == 1 and result_ref)
+                else "<relative/path/to/deliverable>"
+            )
+        items.append(entry)
+    return items
+
+
 def build_worker_prompt(
     brief_path: str,
     dispatch_id: str,
@@ -346,6 +422,8 @@ def build_worker_prompt(
     outcome_file: str | None = None,
     include_effects: bool = True,
     protocol_mode: str = "standard",
+    required_outcomes: Sequence[Mapping[str, Any]] | None = None,
+    workdir: str | None = None,
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
     if protocol_mode not in PROTOCOL_MODES:
@@ -366,6 +444,9 @@ def build_worker_prompt(
 
     effective_receipt = receipt_file or str(Path(task_dir_str) / f"{dispatch_str}.receipt.json")
     target_deliverable = result_file or "the deliverable path specified in the brief"
+    normalized_outcomes = _normalize_required_outcomes(required_outcomes)
+    result_ref = _relative_result_ref(result_file, workdir or task_dir_str)
+    example_items = _declaration_example_items(normalized_outcomes, result_ref=result_ref)
 
     if protocol_mode == "minimal" and not read_only:
         lines: list[str] = [
@@ -429,6 +510,12 @@ def build_worker_prompt(
 
     if result_file and not read_only:
         lines.append(f"- Deliverable / Result File: {result_file}")
+    if normalized_outcomes:
+        outcome_summary = ", ".join(
+            f"{item['id']} ({item['kind']})" if item.get("kind") else item["id"]
+            for item in normalized_outcomes
+        )
+        lines.append(f"- Required Outcomes: {outcome_summary}")
 
     if retry_of:
         lines.extend(
@@ -474,40 +561,83 @@ def build_worker_prompt(
     if read_only:
         lines.append("   Include the outcome items and actual completion in your final message for coordinator declaration.")
     elif protocol_mode == "combined":
+        combined_example = {
+            "dispatch_id": dispatch_str,
+            "launch_token": "<launch token above>",
+            "outcome": "succeeded",
+            "summary": "<what was done>",
+            "files_changed": [result_ref] if result_ref else ["<relative/path>"],
+            "remaining_work": "",
+            "completion": "complete",
+            "declaration": {
+                "summary": "<what was delivered>",
+                "items": example_items,
+            },
+        }
+        if normalized_outcomes:
+            ids_text = ", ".join(f'"{item["id"]}"' for item in normalized_outcomes)
+            combined_item_rule = (
+                f"declaration.items must use the TaskSpec required outcome id(s): {ids_text}. "
+                'When present, the deliverable path goes in "ref" (relative, never absolute or containing ".."), not "path".'
+            )
+        else:
+            combined_item_rule = (
+                'Each declaration item names a required outcome id from the TaskSpec; the deliverable path goes in "ref" '
+                '(relative, never absolute or containing ".."), not "path".'
+            )
         lines.extend([
             f"3. Write the single combined token-bound receipt and outcome declaration to {effective_receipt} "
             "as JSON, exactly in this shape (remaining_work is a string, never a list):",
-            '   {"dispatch_id": "' + dispatch_str + '", "launch_token": "<launch token above>", '
-            '"outcome": "succeeded", "summary": "<what was done>", '
-            '"files_changed": ["<relative/path>"], "remaining_work": "", '
-            '"completion": "complete", "declaration": {"summary": "<what was delivered>", '
-            '"items": [{"id": "deliverable", "ref": "<relative/path/to/deliverable>"}]}}',
+            f"   {json.dumps(combined_example, ensure_ascii=False)}",
             '   outcome is "succeeded" or "failed"; completion is one of "complete", "no_op", "partial", "failed", "unknown". '
-            'Each declaration item names a required outcome id from the TaskSpec; the deliverable path goes in "ref" '
-            '(relative, never absolute or containing ".."), not "path".',
+            f"{combined_item_rule}",
             "   The coordinator ingests this file and reviews the outcome independently.",
         ])
     else:
+        receipt_example = {
+            "dispatch_id": dispatch_str,
+            "launch_token": "<launch token above>",
+            "outcome": "succeeded",
+            "summary": "<what was done>",
+            "files_changed": [result_ref] if result_ref else ["<relative/path>"],
+            "remaining_work": "",
+        }
+        outcome_example = {
+            "dispatch_id": dispatch_str,
+            "launch_token": "<launch token above>",
+            "completion": "complete",
+            "declaration": {
+                "summary": "<what was delivered>",
+                "items": example_items,
+            },
+        }
+        if normalized_outcomes:
+            ids_text = ", ".join(f'"{item["id"]}"' for item in normalized_outcomes)
+            standard_item_rule = (
+                f"declaration.items must use the TaskSpec required outcome id(s): {ids_text}. "
+                'When present, the deliverable path goes in "ref" (a relative path, never absolute or containing ".."), '
+                'not "path". declaration.summary and declaration.remaining_work are optional, but when present '
+                "must be non-empty strings (omit remaining_work when nothing remains)."
+            )
+        else:
+            standard_item_rule = (
+                "Each declaration item names a required outcome id from the TaskSpec (replace "
+                "\"deliverable\" above); the deliverable path goes in "
+                '"ref" (a relative path, never absolute or containing ".."), not "path". '
+                "declaration.summary and declaration.remaining_work are optional, but when present "
+                "must be non-empty strings (omit remaining_work when nothing remains)."
+            )
         lines.extend([
             f"3. Write the token-bound completion receipt to {effective_receipt} as JSON, exactly "
             "in this shape (remaining_work is a string, never a list):",
-            '   {"dispatch_id": "' + dispatch_str + '", "launch_token": "<launch token above>", '
-            '"outcome": "succeeded", "summary": "<what was done>", '
-            '"files_changed": ["<relative/path>"], "remaining_work": ""}',
+            f"   {json.dumps(receipt_example, ensure_ascii=False)}",
             '   outcome is "succeeded" or "failed"; summary and remaining_work are strings; '
             "files_changed is a list of path strings.",
             f"4. Write the separate outcome declaration to {outcome_file or declaration_path(task_dir_str, dispatch_str)} "
             "as JSON, exactly in this shape:",
-            '   {"dispatch_id": "' + dispatch_str + '", "launch_token": "<launch token above>", '
-            '"completion": "complete", "declaration": {"summary": "<what was delivered>", '
-            '"items": [{"id": "deliverable", '
-            '"ref": "<relative/path/to/deliverable>"}]}}',
+            f"   {json.dumps(outcome_example, ensure_ascii=False)}",
             '   completion is one of "complete", "no_op", "partial", "failed", "unknown". '
-            "Each declaration item names a required outcome id from the TaskSpec (replace "
-            "\"deliverable\" above); the deliverable path goes in "
-            '"ref" (a relative path, never absolute or containing ".."), not "path". '
-            "declaration.summary and declaration.remaining_work are optional, but when present "
-            "must be non-empty strings (omit remaining_work when nothing remains).",
+            f"{standard_item_rule}",
             "   The coordinator ingests the files and reviews the outcome.",
         ])
 
@@ -848,6 +978,7 @@ def render_launch_spec(
     worktree: dict[str, Any] | None = None,
     protocol_mode: str = "standard",
     include_effects: bool = True,
+    required_outcomes: Sequence[Mapping[str, Any]] | None = None,
 ) -> LaunchSpec:
     """Validate safety rules and render a local LaunchSpec."""
     if protocol_mode not in PROTOCOL_MODES:
@@ -960,6 +1091,8 @@ def render_launch_spec(
         ),
         include_effects=include_effects,
         protocol_mode=protocol_mode,
+        required_outcomes=required_outcomes,
+        workdir=workdir_str,
     )
 
     if adapter == "claude":

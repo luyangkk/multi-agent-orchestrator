@@ -401,6 +401,7 @@ class WorkerManager:
                 outcome_binding_hash=disp.get("launch_spec_hash"),
                 protocol_mode=protocol_mode,
                 include_effects=bool(task_spec["effects"]),
+                required_outcomes=task_spec["required_outcomes"],
             )
 
         # Validate adapter, brief existence, SSH host safety, and permission gates BEFORE

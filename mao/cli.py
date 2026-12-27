@@ -3566,6 +3566,7 @@ def _dispatch_quick(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             validate_brief_exists=args.brief is not None,
             protocol_mode=args.protocol_mode,
             include_effects=False,
+            required_outcomes=task_profiles.render_profile("report", f"ws-quick-{slug}")["required_outcomes"],
         )
         return {
             "dry_run": True,

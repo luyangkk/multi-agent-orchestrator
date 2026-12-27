@@ -173,6 +173,63 @@ Path(os.environ["MAO_RECEIPT_FILE"]).write_text(
                 finished = self.store.finish_outcome_dispatch(dispatch_id, seal=seal, notes="checked")
                 self.assertEqual(finished["decision"], "accepted")
 
+    def test_worker_following_prompt_template_ingests_for_combined_and_standard(self) -> None:
+        for protocol_mode in ("combined", "standard"):
+            with self.subTest(protocol_mode=protocol_mode):
+                task_id, task_dir, _ = self._prepare_task(slug=f"tpl-{protocol_mode}")
+                agent = _write_fake_agent(
+                    self.root / f"agent-tpl-{protocol_mode}.py",
+                    """
+import json, os, sys
+from pathlib import Path
+
+prompt = sys.argv[-1]
+examples = [
+    json.loads(line.strip())
+    for line in prompt.splitlines()
+    if line.strip().startswith('{"dispatch_id"')
+]
+Path(os.environ["MAO_RESULT_FILE"]).write_text("report body\\n", encoding="utf-8")
+token = os.environ["MAO_LAUNCH_TOKEN"]
+if len(examples) == 1:
+    combined = examples[0]
+    combined["launch_token"] = token
+    combined["summary"] = "Delivered report"
+    combined["declaration"]["summary"] = "Delivered report"
+    Path(os.environ["MAO_RECEIPT_FILE"]).write_text(json.dumps(combined), encoding="utf-8")
+else:
+    receipt, envelope = examples
+    receipt["launch_token"] = token
+    receipt["summary"] = "Delivered report"
+    envelope["launch_token"] = token
+    envelope["declaration"]["summary"] = "Delivered report"
+    Path(os.environ["MAO_RECEIPT_FILE"]).write_text(json.dumps(receipt), encoding="utf-8")
+    outcome_path = Path(os.environ["MAO_TASK_DIR"]) / f"{os.environ['MAO_DISPATCH_ID']}.outcome.json"
+    outcome_path.write_text(json.dumps(envelope), encoding="utf-8")
+""",
+                )
+                started = self.wm.start_worker(
+                    task_id, adapter="claude", binary=str(agent),
+                    protocol_mode=protocol_mode, timeout_sec=10, wait=True,
+                )
+                dispatch_id = started["dispatch"]["dispatch_id"]
+                prompt = started["launch_spec"]["prompt"]
+                self.assertIn("- Required Outcomes: report (file_set)", prompt)
+                self.assertNotIn('"id": "deliverable"', prompt)
+                self.assertEqual(started["worker"]["status"], "exited")
+
+                declared = self.store.ingest_outcome(dispatch_id)
+                self.assertEqual(declared["completion"], "complete")
+                self.assertEqual(declared["declared"]["items"], [{"id": "report", "ref": "result.md"}])
+
+                collected = self.store.collect_outcome(dispatch_id)
+                self.assertEqual(collected["state"], "observed")
+                subject = self.store.get_outcome(dispatch_id)["subject_digest"]
+                self.store.review_outcome(dispatch_id, "review", subject, "coord", "pass", notes="checked")
+                seal = self.store.get_outcome(dispatch_id)["candidate_seal"]
+                finished = self.store.finish_outcome_dispatch(dispatch_id, seal=seal, notes="checked")
+                self.assertEqual(finished["decision"], "accepted")
+
     def test_option_b_minimal_single_file_report_end_to_end(self) -> None:
         task_id, _, result_file = self._prepare_task(slug="min-ok")
         agent = _write_fake_agent(
@@ -266,6 +323,13 @@ Path(os.environ["MAO_RESULT_FILE"]).write_text("2, 5, 9; sum=16\\n", encoding="u
         self.assertTrue(dry["dry_run"])
         self.assertEqual(dry["protocol_mode"], "minimal")
         self.assertEqual(self.store.list_runs(), [])
+
+        dry_combined = self._cli(
+            "dispatch", "quick", "--agent", "claude", "--binary", str(agent),
+            "--prompt", "Sort 9, 2, 5 and sum them.", "--protocol", "combined", "--dry-run",
+        )
+        self.assertIn('"id": "report"', dry_combined["launch_spec"]["prompt"])
+        self.assertNotIn('"id": "deliverable"', dry_combined["launch_spec"]["prompt"])
 
         launched = self._cli(
             "dispatch", "quick", "--agent", "claude", "--binary", str(agent),
