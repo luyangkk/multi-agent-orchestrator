@@ -77,7 +77,7 @@ def handle(args, read_json, state_dir=None) -> dict:
                             Path(args.output_dir), execute=args.execute)
     if args.action in ("register", "observe", "advance", "reconcile", "watch"):
         from mao.contracts import _coordinator_only
-        from mao.db import MaoStore
+        from mao.db import MaoStore, open_store
         from mao.orchestration.live import (
             advance_workflow, load_bundle, observe_workflow, reconcile_workflow,
             register_workflow, validate_assignments, watch_workflow,
@@ -88,7 +88,7 @@ def handle(args, read_json, state_dir=None) -> dict:
             bundle = load_bundle(args.bundle, read_json)
             assignments = read_json(args.assignments)
             validate_assignments(bundle["plan"], assignments)
-            store = MaoStore(state_dir)
+            store = open_store(state_dir)
             if args.action == "register":
                 return register_workflow(store, bundle, assignments, args.request_id)
             return reconcile_workflow(store, args.run, bundle, assignments, args.request_id, args.expected_state_digest)

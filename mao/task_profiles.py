@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from functools import lru_cache
 from importlib.resources import files
 import json
@@ -17,6 +18,11 @@ def _templates() -> dict[str, Any]:
     for name, template in templates.items():
         _validate_template(name, template)
     return templates
+
+
+def _get_template(name: str) -> dict[str, Any] | None:
+    template = _templates().get(name)
+    return deepcopy(template) if template is not None else None
 
 
 def _validate_template(name: str, template: Any) -> None:
@@ -51,7 +57,7 @@ def list_profiles() -> list[str]:
 
 
 def render_profile(name: str, workspace_ref: str) -> dict[str, Any]:
-    template = _templates().get(name)
+    template = _get_template(name)
     if template is None:
         raise ValidationError(f"Unknown TaskSpec profile {name!r}")
     outcome._identifier(workspace_ref, "workspace ID")
@@ -64,7 +70,7 @@ def validate_profile(spec: dict[str, Any]) -> None:
     name = spec.get("profile")
     if name is None:
         return
-    template = _templates().get(name)
+    template = _get_template(name)
     if template is None:
         raise ValidationError(f"Unknown TaskSpec profile {name!r}")
     for key, value in template["workspace"].items():

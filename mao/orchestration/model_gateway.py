@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from types import MappingProxyType
+from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -19,26 +22,112 @@ from mao.orchestration.schema import canonical, clone, fields, integer, require,
 from mao.orchestration.templates import ROLES, TEMPLATES
 
 
-ENDPOINTS = {"openai": "https://api.openai.com/v1/responses",
-             "anthropic": "https://api.anthropic.com/v1/messages"}
+@dataclass(frozen=True)
+class GatewayProviderOps:
+    """Flat provider descriptor for native planning HTTP gateways."""
+
+    endpoint: str
+    validate_config: Callable[[dict], None]
+    build_payload: Callable[[dict, str, str], dict]
+    build_headers: Callable[[dict, str], dict[str, str]]
+    extract_text: Callable[[dict], str]
+
+
+def _openai_validate(config: dict) -> None:
+    require("api_version" not in config, "api_version is only supported by the Anthropic gateway")
+
+
+def _anthropic_validate(config: dict) -> None:
+    require(isinstance(config.get("api_version"), str)
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", config["api_version"]) is not None,
+            "Anthropic planning requires an explicitly selected API version")
+
+
+def _openai_payload(config: dict, system: str, data: str) -> dict:
+    return {
+        "model": config["model"], "instructions": system,
+        "input": [{"role": "user", "content": data}], "max_output_tokens": config["max_output_tokens"],
+        "store": False, "text": {"format": {
+            "type": "json_schema", "name": "workflow_proposal", "strict": True, "schema": proposal_schema(),
+        }},
+    }
+
+
+def _anthropic_payload(config: dict, system: str, data: str) -> dict:
+    return {
+        "model": config["model"], "system": system, "max_tokens": config["max_output_tokens"],
+        "messages": [{"role": "user", "content": data}],
+        "output_config": {"format": {"type": "json_schema", "schema": proposal_schema()}},
+    }
+
+
+def _openai_headers(_config: dict, credential: str) -> dict[str, str]:
+    return {"Authorization": "Bearer " + credential}
+
+
+def _anthropic_headers(config: dict, credential: str) -> dict[str, str]:
+    return {"x-api-key": credential, "anthropic-version": config["api_version"]}
+
+
+def _openai_extract_text(response: dict) -> str:
+    require(response.get("status") == "completed", "Native planning response is incomplete or unsuccessful")
+    require(isinstance(response.get("output"), list), "Native planning output is missing")
+    contents = []
+    for item in response["output"]:
+        require(isinstance(item, dict), "Invalid native output item")
+        if item.get("type") == "reasoning":
+            continue
+        require(item.get("type") == "message" and item.get("role") == "assistant"
+                and item.get("status") == "completed", "Unexpected native output item")
+        require(isinstance(item.get("content"), list), "Invalid native message content")
+        contents.extend(item["content"])
+    require(len(contents) == 1 and isinstance(contents[0], dict)
+            and contents[0].get("type") == "output_text", "Native planning refused or returned non-text output")
+    require(isinstance(contents[0].get("text"), str), "Native planning text is missing")
+    return contents[0]["text"]
+
+
+def _anthropic_extract_text(response: dict) -> str:
+    require(response.get("stop_reason") == "end_turn", "Native planning response did not finish normally")
+    require(response.get("role") == "assistant" and isinstance(response.get("content"), list),
+            "Invalid native planning message")
+    contents = response["content"]
+    require(len(contents) == 1 and isinstance(contents[0], dict) and contents[0].get("type") == "text",
+            "Native planning returned non-text output")
+    require(isinstance(contents[0].get("text"), str), "Native planning text is missing")
+    return contents[0]["text"]
+
+
+PROVIDERS: MappingProxyType[str, GatewayProviderOps] = MappingProxyType({
+    "openai": GatewayProviderOps(
+        endpoint="https://api.openai.com/v1/responses",
+        validate_config=_openai_validate,
+        build_payload=_openai_payload,
+        build_headers=_openai_headers,
+        extract_text=_openai_extract_text,
+    ),
+    "anthropic": GatewayProviderOps(
+        endpoint="https://api.anthropic.com/v1/messages",
+        validate_config=_anthropic_validate,
+        build_payload=_anthropic_payload,
+        build_headers=_anthropic_headers,
+        extract_text=_anthropic_extract_text,
+    ),
+})
+ENDPOINTS = {name: ops.endpoint for name, ops in PROVIDERS.items()}
 MAX_BYTES = 1024 * 1024
 
 
 def validate_gateway(config: dict) -> dict:
     fields(config, ("provider", "model", "api_key_env", "max_output_tokens"), ("api_version",))
-    require(isinstance(config["provider"], str) and config["provider"] in ENDPOINTS,
+    require(isinstance(config["provider"], str) and config["provider"] in PROVIDERS,
             "Unsupported native planning provider")
     text(config["model"], "model", 200)
     require(isinstance(config["api_key_env"], str)
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", config["api_key_env"]) is not None,
             "api_key_env must name an environment variable, not contain a credential")
     integer(config["max_output_tokens"], "max_output_tokens", 256, 100000)
-    if config["provider"] == "anthropic":
-        require(isinstance(config.get("api_version"), str)
-                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", config["api_version"]) is not None,
-                "Anthropic planning requires an explicitly selected API version")
-    else:
-        require("api_version" not in config, "api_version is only supported by the Anthropic gateway")
+    PROVIDERS[config["provider"]].validate_config(config)
     return clone(config)
 
 
@@ -62,19 +151,7 @@ def proposal_schema() -> dict:
 def request_payload(config: dict, request: dict) -> dict:
     text(request.get("system"), "planner system")
     data = canonical({key: value for key, value in request.items() if key != "system"})
-    if config["provider"] == "openai":
-        return {
-            "model": config["model"], "instructions": request["system"],
-            "input": [{"role": "user", "content": data}], "max_output_tokens": config["max_output_tokens"],
-            "store": False, "text": {"format": {
-                "type": "json_schema", "name": "workflow_proposal", "strict": True, "schema": proposal_schema(),
-            }},
-        }
-    return {
-        "model": config["model"], "system": request["system"], "max_tokens": config["max_output_tokens"],
-        "messages": [{"role": "user", "content": data}],
-        "output_config": {"format": {"type": "json_schema", "schema": proposal_schema()}},
-    }
+    return PROVIDERS[config["provider"]].build_payload(config, request["system"], data)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -88,15 +165,13 @@ def post(config: dict, request: dict, timeout: int) -> dict:
         raise BlockedError("Native planning credential is missing or invalid")
     payload = canonical(request_payload(config, request)).encode("utf-8")
     require(len(payload) <= MAX_BYTES, "Native planning request exceeds its byte budget")
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if config["provider"] == "openai":
-        headers["Authorization"] = "Bearer " + credential
-    else:
-        headers.update({"x-api-key": credential, "anthropic-version": config["api_version"]})
-    operation = Request(ENDPOINTS[config["provider"]], data=payload, headers=headers, method="POST")
+    ops = PROVIDERS[config["provider"]]
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               **ops.build_headers(config, credential)}
+    operation = Request(ops.endpoint, data=payload, headers=headers, method="POST")
     try:
         with build_opener(NoRedirect()).open(operation, timeout=timeout) as response:
-            require(response.geturl() == ENDPOINTS[config["provider"]], "Native planning endpoint changed")
+            require(response.geturl() == ops.endpoint, "Native planning endpoint changed")
             raw = response.read(MAX_BYTES + 1)
     except HTTPError as error:
         raise BlockedError("Native planning HTTP request failed", details={"http_status": error.code}) from None
@@ -132,29 +207,7 @@ def usage_record(config: dict, response: dict) -> dict:
 def decode(config: dict, response: dict) -> dict:
     meter = usage_record(config, response)
     try:
-        if config["provider"] == "openai":
-            require(response.get("status") == "completed", "Native planning response is incomplete or unsuccessful")
-            require(isinstance(response.get("output"), list), "Native planning output is missing")
-            contents = []
-            for item in response["output"]:
-                require(isinstance(item, dict), "Invalid native output item")
-                if item.get("type") == "reasoning":
-                    continue
-                require(item.get("type") == "message" and item.get("role") == "assistant"
-                        and item.get("status") == "completed", "Unexpected native output item")
-                require(isinstance(item.get("content"), list), "Invalid native message content")
-                contents.extend(item["content"])
-            require(len(contents) == 1 and isinstance(contents[0], dict)
-                    and contents[0].get("type") == "output_text", "Native planning refused or returned non-text output")
-        else:
-            require(response.get("stop_reason") == "end_turn", "Native planning response did not finish normally")
-            require(response.get("role") == "assistant" and isinstance(response.get("content"), list),
-                    "Invalid native planning message")
-            contents = response["content"]
-            require(len(contents) == 1 and isinstance(contents[0], dict) and contents[0].get("type") == "text",
-                    "Native planning returned non-text output")
-        require(isinstance(contents[0].get("text"), str), "Native planning text is missing")
-        proposal = outcome.parse_json(contents[0]["text"])
+        proposal = outcome.parse_json(PROVIDERS[config["provider"]].extract_text(response))
         fields(proposal, ("template", "rationale", "nodes"))
         return {"response": proposal, "usage": meter}
     except MaoError as error:

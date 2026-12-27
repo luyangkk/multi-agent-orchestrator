@@ -4,12 +4,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 from tempfile import NamedTemporaryFile
 
 
 def record_path(root, key):
     return root / hashlib.sha256(key.encode()).hexdigest()
+
+
+_MAX_RECORD_BYTES = 8192
 
 
 def read(root, request):
@@ -19,7 +23,12 @@ def read(root, request):
     except FileNotFoundError:
         return {**request, "state": "unknown"}
     with os.fdopen(fd, "rb") as stream:
-        return json.loads(stream.read(8192))
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Fixture record must be a regular file")
+        raw = stream.read(_MAX_RECORD_BYTES + 1)
+    if len(raw) > _MAX_RECORD_BYTES:
+        raise ValueError("Fixture record exceeds size limit")
+    return json.loads(raw)
 
 
 def apply(root, request, state):

@@ -12,7 +12,8 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryFile
-from typing import Any, Iterator
+from types import MappingProxyType
+from typing import Any, Callable, Iterator
 from urllib.parse import urlencode, urlsplit
 
 from mao import effect_fixture, outcome
@@ -42,23 +43,41 @@ def _local_http(target: str):
     return url
 
 
+def _validate_mock_effect(effect: dict[str, Any]) -> frozenset[str]:
+    if effect.get("params", {}).get("response", "ack") not in ("ack", "drop", "reject"):
+        raise ValidationError("Invalid mock effect response mode")
+    return frozenset({"args", "response"})
+
+
+def _validate_http_effect(effect: dict[str, Any]) -> frozenset[str]:
+    _local_http(effect["target"])
+    return frozenset({"args", "credential_ref"})
+
+
+def _validate_command_effect(effect: dict[str, Any]) -> frozenset[str]:
+    _command_action(effect.get("params", {}))
+    return frozenset({"args", "argv", "readback_argv"})
+
+
+def _validate_broker_effect(_effect: dict[str, Any]) -> frozenset[str]:
+    return frozenset({"args", "credential_ref"})
+
+
+EFFECT_VALIDATORS: MappingProxyType[str, Callable[[dict[str, Any]], frozenset[str]]] = MappingProxyType({
+    "mock": _validate_mock_effect,
+    "http": _validate_http_effect,
+    "command": _validate_command_effect,
+    "broker": _validate_broker_effect,
+})
+
+
 def validate_effect(effect: dict[str, Any]) -> None:
-    kind, params = effect["kind"], effect.get("params", {})
-    if kind == "mock":
-        allowed = {"args", "response"}
-        if params.get("response", "ack") not in ("ack", "drop", "reject"):
-            raise ValidationError("Invalid mock effect response mode")
-    elif kind == "http":
-        allowed = {"args", "credential_ref"}
-        _local_http(effect["target"])
-    elif kind == "command":
-        allowed = {"args", "argv", "readback_argv"}
-        _command_action(params)
-    elif kind == "broker":
-        allowed = {"args", "credential_ref"}
-    else:
+    validator = EFFECT_VALIDATORS.get(effect["kind"])
+    if validator is None:
         # Existing TaskSpecs can carry other provider names. A managed intent requires a registered kind.
         return
+    allowed = validator(effect)
+    params = effect.get("params", {})
     if params.keys() - allowed - {"compensates"}:
         raise ValidationError("Unsupported effect params")
     if "args" in params and not isinstance(params["args"], dict):

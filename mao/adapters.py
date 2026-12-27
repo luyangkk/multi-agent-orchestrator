@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import posixpath
 import re
-from typing import Any, Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
 
 from mao.errors import ConflictError, SafetyError, ValidationError
 from mao.models import ADAPTER_NAMES, DEFAULT_TIMEOUT_SEC, normalize_system_alias, validate_safe_id
@@ -69,36 +70,49 @@ class AdapterDescriptor:
         return dict(asdict(self), capabilities=list(self.capabilities))
 
 
+@dataclass(frozen=True)
+class AdapterOps:
+    """Flat, immutable registration record describing one local adapter."""
+
+    name: str
+    managed: bool
+    launch_owner: str
+    output_protocol: str
+    default_binary: str | None
+    config_dir_env: str | None
+    default_config_dir: str | None
+    probe_mode: tuple[str, ...] | None
+    extra_cache_keys: tuple[str, ...]
+    describe_sandbox: Callable[[str, str | None, bool], str]
+    describe_capabilities: Callable[[str, str | None, bool, bool], tuple[str, ...]]
+    build_command: Callable[[dict[str, Any]], tuple[list[str], str | None, list[str], list[str], bool]]
+    probe_extra: Callable[
+        [str, str, str, Callable[[str, tuple[str, ...], str], str]],
+        tuple[bool | None, dict[str, Any]],
+    ] | None = None
+    validate_cache_extra: Callable[[dict[str, Any]], bool] | None = None
+
+
 def describe_adapter(
     adapter: str, *, host: str = "local", codex_sandbox: str = "workspace-write",
     permission_mode: str | None = None, skip_permissions: bool = False,
     allow_interactive_tools: bool = False,
 ) -> AdapterDescriptor:
-    if adapter not in ADAPTER_NAMES:
+    ops = ADAPTERS.get(adapter)
+    if ops is None:
         raise ValidationError(f"Unsupported adapter {adapter!r}")
     if host != "local":
         raise ValidationError("Use dispatch ssh for managed remote report execution")
     if adapter == "codex" and codex_sandbox not in CODEX_SANDBOX_MODES:
         raise SafetyError(f"Unsupported Codex sandbox {codex_sandbox!r}")
-    sandbox = {
-        "claude": f"claude:{permission_mode or DEFAULT_CLAUDE_PERMISSION_MODE}",
-        "agy": "agy:sandboxed" if not allow_interactive_tools else "agy:unsandboxed",
-        "codex": codex_sandbox,
-        "generic": "caller-controlled",
-    }[adapter]
-    capabilities: tuple[str, ...] = ()
-    if adapter == "codex":
-        access = "read" if codex_sandbox == "read-only" else "write"
-        capabilities += (f"workspace-{access}", "effects")
-    elif adapter in ("claude", "agy") and not skip_permissions and not allow_interactive_tools:
-        if permission_mode != "plan":
-            capabilities += ("workspace-write", "effects")
-    elif adapter == "generic" and not skip_permissions:
-        capabilities += ("unowned-launch",)
+    sandbox = ops.describe_sandbox(codex_sandbox, permission_mode, allow_interactive_tools)
+    capabilities = ops.describe_capabilities(
+        codex_sandbox, permission_mode, skip_permissions, allow_interactive_tools
+    )
     return AdapterDescriptor(
-        launch_owner="unowned_launch" if adapter == "generic" else "mao",
+        launch_owner=ops.launch_owner,
         transport="local-argv",
-        output_protocol="jsonl+last-message" if adapter == "codex" else "log+receipt",
+        output_protocol=ops.output_protocol,
         sandbox="bypassed" if skip_permissions else sandbox,
         cancel="process-group",
         liveness="pid+process-group",
@@ -127,7 +141,7 @@ def validate_minimal_protocol_eligibility(
     result_file: str | None,
 ) -> None:
     """Enforce the hard deterministic boundary for zero-protocol minimal report launches."""
-    if adapter not in ("claude", "agy", "codex"):
+    if adapter not in MANAGED_ADAPTERS:
         raise ValidationError("Minimal protocol requires a managed adapter (claude, agy, or codex)")
     if allow_interactive_tools:
         raise SafetyError(
@@ -868,6 +882,185 @@ def _build_codex_command(
     return [*cmd, "--", prompt]
 
 
+def _managed_capabilities(
+    _codex_sandbox: str,
+    permission_mode: str | None,
+    skip_permissions: bool,
+    allow_interactive_tools: bool,
+) -> tuple[str, ...]:
+    if not skip_permissions and not allow_interactive_tools and permission_mode != "plan":
+        return ("workspace-write", "effects")
+    return ()
+
+
+def _codex_capabilities(
+    codex_sandbox: str,
+    _permission_mode: str | None,
+    _skip_permissions: bool,
+    _allow_interactive_tools: bool,
+) -> tuple[str, ...]:
+    access = "read" if codex_sandbox == "read-only" else "write"
+    return (f"workspace-{access}", "effects")
+
+
+def _generic_capabilities(
+    _codex_sandbox: str,
+    _permission_mode: str | None,
+    skip_permissions: bool,
+    _allow_interactive_tools: bool,
+) -> tuple[str, ...]:
+    return ("unowned-launch",) if not skip_permissions else ()
+
+
+def _build_claude_from_ctx(
+    ctx: dict[str, Any],
+) -> tuple[list[str], str | None, list[str], list[str], bool]:
+    return _build_claude_command(
+        binary=ctx["binary"],
+        prompt=ctx["prompt"],
+        task_dir=ctx["additional_dir"],
+        model=ctx["model"],
+        effort=ctx["effort"],
+        permission_mode=ctx["permission_mode"],
+        allowed_tools=ctx["allowed_tools"],
+        disallowed_tools=ctx["disallowed_tools"],
+        allow_interactive_tools=ctx["allow_interactive_tools"],
+    )
+
+
+def _build_agy_from_ctx(
+    ctx: dict[str, Any],
+) -> tuple[list[str], str | None, list[str], list[str], bool]:
+    return _build_agy_command(
+        binary=ctx["binary"],
+        prompt=ctx["prompt"],
+        task_dir=ctx["additional_dir"],
+        model=ctx["model"],
+        effort=ctx["effort"],
+        permission_mode=ctx["permission_mode"],
+        allow_interactive_tools=ctx["allow_interactive_tools"],
+        timeout_sec=ctx["timeout_sec"],
+    )
+
+
+def _build_codex_from_ctx(
+    ctx: dict[str, Any],
+) -> tuple[list[str], str | None, list[str], list[str], bool]:
+    last_message_file = ctx["last_message_file"]
+    assert last_message_file is not None
+    cmd = _build_codex_command(
+        binary=ctx["binary"],
+        model=ctx["model"],
+        effort=ctx["effort"],
+        sandbox=ctx["sandbox"],
+        workdir=ctx["workdir"],
+        last_message_file=last_message_file,
+        prompt=ctx["prompt"],
+        writable_roots=ctx["writable_roots"],
+    )
+    return cmd, None, [], [], False
+
+
+def _build_generic_from_ctx(
+    ctx: dict[str, Any],
+) -> tuple[list[str], str | None, list[str], list[str], bool]:
+    return _build_generic_command(
+        command_template=ctx["command_template"],
+        brief_path=ctx["brief_path"],
+        dispatch_id=ctx["dispatch_id"],
+        task_id=ctx["task_id"],
+        task_dir=ctx["task_dir"],
+        result_file=ctx["result_file"],
+        receipt_file=ctx["receipt_file"],
+        prompt=ctx["prompt"],
+        launch_token=ctx["launch_token"],
+    )
+
+
+def _probe_codex_extra(
+    path: str,
+    help_text: str,
+    home: str,
+    probe_output: Callable[[str, tuple[str, ...], str], str],
+) -> tuple[bool | None, dict[str, Any]]:
+    if not re.search(r"\bexec\b", help_text):
+        return False, {"exec_flags": None}
+    exec_help = probe_output(path, ("exec", "--help"), home)
+    tokens = set(re.findall(r"[\w-]+", exec_help))
+    flags = [aliases[0] for aliases in CODEX_EXEC_FLAGS if tokens.intersection(aliases)]
+    supported = len(flags) == len(CODEX_EXEC_FLAGS) and {"workspace-write", "read-only"} <= tokens
+    return supported, {"exec_flags": flags}
+
+
+def _validate_codex_cache_extra(item: dict[str, Any]) -> bool:
+    flags = item["exec_flags"]
+    known_flags = tuple(aliases[0] for aliases in CODEX_EXEC_FLAGS)
+    return flags is None or (isinstance(flags, list) and all(flag in known_flags for flag in flags))
+
+
+ADAPTERS: MappingProxyType[str, AdapterOps] = MappingProxyType({
+    "claude": AdapterOps(
+        name="claude",
+        managed=True,
+        launch_owner="mao",
+        output_protocol="log+receipt",
+        default_binary="claude",
+        config_dir_env="CLAUDE_CONFIG_DIR",
+        default_config_dir="~/.claude",
+        probe_mode=("-p", "--permission-mode", DEFAULT_CLAUDE_PERMISSION_MODE),
+        extra_cache_keys=(),
+        describe_sandbox=lambda _sb, pm, _ai: f"claude:{pm or DEFAULT_CLAUDE_PERMISSION_MODE}",
+        describe_capabilities=_managed_capabilities,
+        build_command=_build_claude_from_ctx,
+    ),
+    "agy": AdapterOps(
+        name="agy",
+        managed=True,
+        launch_owner="mao",
+        output_protocol="log+receipt",
+        default_binary="agy",
+        config_dir_env=None,
+        default_config_dir="~/.gemini/antigravity-cli",
+        probe_mode=("-p", "--mode", DEFAULT_AGY_MODE, "--sandbox"),
+        extra_cache_keys=(),
+        describe_sandbox=lambda _sb, _pm, ai: "agy:sandboxed" if not ai else "agy:unsandboxed",
+        describe_capabilities=_managed_capabilities,
+        build_command=_build_agy_from_ctx,
+    ),
+    "codex": AdapterOps(
+        name="codex",
+        managed=True,
+        launch_owner="mao",
+        output_protocol="jsonl+last-message",
+        default_binary="codex",
+        config_dir_env="CODEX_HOME",
+        default_config_dir="~/.codex",
+        probe_mode=("exec", "--sandbox", "read-only"),
+        extra_cache_keys=("exec_flags",),
+        describe_sandbox=lambda sb, _pm, _ai: sb,
+        describe_capabilities=_codex_capabilities,
+        build_command=_build_codex_from_ctx,
+        probe_extra=_probe_codex_extra,
+        validate_cache_extra=_validate_codex_cache_extra,
+    ),
+    "generic": AdapterOps(
+        name="generic",
+        managed=False,
+        launch_owner="unowned_launch",
+        output_protocol="log+receipt",
+        default_binary=None,
+        config_dir_env=None,
+        default_config_dir=None,
+        probe_mode=None,
+        extra_cache_keys=(),
+        describe_sandbox=lambda _sb, _pm, _ai: "caller-controlled",
+        describe_capabilities=_generic_capabilities,
+        build_command=_build_generic_from_ctx,
+    ),
+})
+MANAGED_ADAPTERS: tuple[str, ...] = tuple(name for name, ops in ADAPTERS.items() if ops.managed)
+
+
 _GENERIC_OUTPUT_FLAGS = frozenset((
     "-o", "--output", "--output-file", "--output-path", "--output-last-message",
 ))
@@ -992,7 +1185,7 @@ def render_launch_spec(
         raise ValidationError("Bind a coding TaskSpec and registered git_worktree workspace")
     if dangerously_skip_permissions:
         raise SafetyError("Managed dispatch does not allow skipping worker permissions")
-    if adapter not in ADAPTER_NAMES:
+    if adapter not in ADAPTERS:
         raise ValidationError(
             f"Unsupported adapter {adapter!r}; expected one of {', '.join(ADAPTER_NAMES)}",
             details={"adapter": adapter, "allowed": list(ADAPTER_NAMES)},
@@ -1038,13 +1231,16 @@ def render_launch_spec(
     elif adapter != "generic" and command_template is not None:
         raise ValidationError("Command passthrough requires the generic adapter")
     if protocol_mode == "minimal":
-        if adapter not in ("claude", "agy", "codex"):
+        if adapter not in MANAGED_ADAPTERS:
             raise ValidationError("Minimal protocol requires a managed adapter (claude, agy, or codex)")
         if adapter == "codex" and codex_sandbox == "read-only":
             raise ValidationError("Minimal protocol does not apply to read-only Codex launches")
         if not result_file or not str(result_file).strip():
             raise ValidationError("Minimal protocol requires an explicit result_file")
-    private_protocol = adapter in ("claude", "agy") or (adapter == "codex" and codex_sandbox == "workspace-write")
+    private_protocol = (
+        adapter in ("claude", "agy")
+        or (adapter == "codex" and codex_sandbox == "workspace-write")
+    )
     additional_dir = task_dir_str
     if private_protocol:
         state_root = Path(state_dir_str).resolve()
@@ -1095,67 +1291,30 @@ def render_launch_spec(
         workdir=workdir_str,
     )
 
-    if adapter == "claude":
-        (
-            inner_command,
-            eff_mode,
-            eff_allowed,
-            eff_disallowed,
-            skip_perms,
-        ) = _build_claude_command(
-            binary=binary,
-            prompt=prompt,
-            task_dir=additional_dir,
-            model=model,
-            effort=effort,
-            permission_mode=permission_mode,
-            allowed_tools=allowed_tools,
-            disallowed_tools=disallowed_tools,
-            allow_interactive_tools=allow_interactive_tools,
-        )
-    elif adapter == "agy":
-        (
-            inner_command,
-            eff_mode,
-            eff_allowed,
-            eff_disallowed,
-            skip_perms,
-        ) = _build_agy_command(
-            binary=binary,
-            prompt=prompt,
-            task_dir=additional_dir,
-            model=model,
-            effort=effort,
-            permission_mode=permission_mode,
-            allow_interactive_tools=allow_interactive_tools,
-            timeout_sec=timeout_sec,
-        )
-    elif adapter == "codex":
-        assert last_message_file is not None
-        inner_command = _build_codex_command(
-            binary=binary, model=model, effort=effort, sandbox=codex_sandbox, workdir=workdir_str,
-            last_message_file=last_message_file, prompt=prompt,
-            writable_roots=(additional_dir,) if private_protocol else (),
-        )
-        eff_mode, eff_allowed, eff_disallowed, skip_perms = None, [], [], False
-    else:
-        (
-            inner_command,
-            eff_mode,
-            eff_allowed,
-            eff_disallowed,
-            skip_perms,
-        ) = _build_generic_command(
-            command_template=command_template,
-            brief_path=brief_str,
-            dispatch_id=dispatch_str,
-            task_id=task_str,
-            task_dir=task_dir_str,
-            result_file=result_file,
-            receipt_file=receipt_file,
-            prompt=prompt,
-            launch_token=token_clean,
-        )
+    inner_command, eff_mode, eff_allowed, eff_disallowed, skip_perms = ADAPTERS[adapter].build_command({
+        "binary": binary,
+        "prompt": prompt,
+        "task_dir": task_dir_str,
+        "additional_dir": additional_dir,
+        "workdir": workdir_str,
+        "model": model,
+        "effort": effort,
+        "permission_mode": permission_mode,
+        "allowed_tools": allowed_tools,
+        "disallowed_tools": disallowed_tools,
+        "allow_interactive_tools": allow_interactive_tools,
+        "timeout_sec": timeout_sec,
+        "sandbox": codex_sandbox,
+        "last_message_file": last_message_file,
+        "writable_roots": (additional_dir,) if private_protocol else (),
+        "command_template": command_template,
+        "brief_path": brief_str,
+        "dispatch_id": dispatch_str,
+        "task_id": task_str,
+        "result_file": result_file,
+        "receipt_file": receipt_file,
+        "launch_token": token_clean,
+    })
 
     env: dict[str, str] = {
         "MAO_STATE_DIR": state_dir_str,

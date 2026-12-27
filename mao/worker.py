@@ -235,6 +235,38 @@ def _track_spawned_supervisor(proc: Any) -> None:
         pass
 
 
+def _read_log_tail(fh: Any, byte_size: int, tail: int) -> tuple[str, int]:
+    """Count total lines in O(1) memory and read only the trailing `tail` lines from EOF."""
+    if byte_size <= 0:
+        return "", 0
+    chunk_size = 64 * 1024
+    # Count lines via streaming chunks so large logs are never loaded into RAM.
+    fh.seek(0)
+    newline_count = 0
+    last_byte = b""
+    while True:
+        chunk = fh.read(chunk_size)
+        if not chunk:
+            break
+        newline_count += chunk.count(b"\n")
+        last_byte = chunk[-1:]
+    log_lines = newline_count if last_byte == b"\n" else newline_count + 1
+    if tail <= 0:
+        return "", log_lines
+
+    pos = byte_size
+    buf = b""
+    while pos > 0:
+        read_len = min(chunk_size, pos)
+        pos -= read_len
+        fh.seek(pos)
+        buf = fh.read(read_len) + buf
+        if buf.count(b"\n") >= tail + 1:
+            break
+    lines = buf.decode("utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-tail:]), log_lines
+
+
 class WorkerManager:
     """Manages detached local/SSH headless workers backed by MaoStore."""
 
@@ -523,6 +555,7 @@ class WorkerManager:
         ]
 
         spec_written = False
+        created_protocol_dir: Path | None = None
         try:
             assert_distinct_launch_paths(launch_paths(supervisor_payload))
             ensure_private_dir(specs_dir, reject_symlink=True)
@@ -530,6 +563,7 @@ class WorkerManager:
                 protocol_dir = Path(spec.receipt_file).parent
                 ensure_private_dir(protocol_dir.parent, reject_symlink=True)
                 protocol_dir.mkdir(mode=0o700)
+                created_protocol_dir = protocol_dir
             managed_logs_dir = Path(canonicalize_local_path(str(self.store.state_dir), "state_dir")) / "logs"
             if Path(effective_log_file).parent == managed_logs_dir:
                 ensure_private_dir(managed_logs_dir, reject_symlink=True)
@@ -554,6 +588,11 @@ class WorkerManager:
             if spec_written:
                 try:
                     spec_path.unlink()
+                except OSError:
+                    pass
+            if created_protocol_dir is not None:
+                try:
+                    created_protocol_dir.rmdir()
                 except OSError:
                     pass
             now = utc_now_iso()
@@ -837,7 +876,7 @@ class WorkerManager:
                         sup_pgid = _safe_getpgid(sup_pid)
                         terminate_process_group(
                             sup_pid,
-                            sup_pgid if sup_pgid == sup_pid else None,
+                            sup_pgid if sup_pgid is not None and sup_pgid == sup_pid else None,
                             grace_sec=_STOP_GRACE_SEC,
                         )
                         self._reap_supervisor_pid(sup_pid, wait_timeout=0.5)
@@ -1074,7 +1113,7 @@ class WorkerManager:
                             sup_pgid = _safe_getpgid(cur_sup_pid)
                             terminate_process_group(
                                 cur_sup_pid,
-                                sup_pgid if sup_pgid == cur_sup_pid else None,
+                                sup_pgid if sup_pgid is not None and sup_pgid == cur_sup_pid else None,
                                 grace_sec=_STOP_GRACE_SEC,
                             )
                             self._reap_supervisor_pid(cur_sup_pid, wait_timeout=0.5)
@@ -1479,10 +1518,7 @@ class WorkerManager:
                     log_tail = raw.decode("utf-8", errors="replace")
                     log_lines = len(log_tail.splitlines())
                 else:
-                    content = fh.read().decode("utf-8", errors="replace")
-                    lines = content.splitlines()
-                    log_lines = len(lines)
-                    log_tail = "\n".join(lines[-tail:]) if tail > 0 else ""
+                    log_tail, log_lines = _read_log_tail(fh, byte_size, tail)
                     next_cursor = byte_size
         except OSError:
             byte_size = 0
@@ -1571,7 +1607,7 @@ class WorkerManager:
                         sup_pgid = _safe_getpgid(sup_pid_local)
                         terminate_process_group(
                             sup_pid_local,
-                            sup_pgid if sup_pgid == sup_pid_local else None,
+                            sup_pgid if sup_pgid is not None and sup_pgid == sup_pid_local else None,
                             grace_sec=_STOP_GRACE_SEC,
                         )
                     else:

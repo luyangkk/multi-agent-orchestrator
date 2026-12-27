@@ -114,14 +114,19 @@ def execute_json(command: list[str], request: dict, directory: Path, timeout: in
         deadline = time.monotonic() + timeout
         failure = None
         try:
-            while process.poll() is None:
+            while True:
                 if output.tell() > MAX_JSON_BYTES or errors.tell() > MAX_JSON_BYTES:
                     failure = "Command exceeded its output byte budget"
                     break
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     failure = "Command exceeded its timeout"
                     break
-                time.sleep(0.02)
+                try:
+                    process.wait(timeout=min(0.2, max(0.01, remaining)))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -176,19 +181,21 @@ class Journal:
             raise BlockedError("Automation command-call budget exhausted", details={"purpose": purpose})
         reservation = "auto-" + digest({"session": self.data["identity"], "command": key})[:32]
         store.reserve_pool(config["pool_id"], reservation, wave_id=self.data["identity"]["wave_id"])
-        commands = self.directory / "commands"
-        commands.mkdir(exist_ok=True)
-        require(not commands.is_symlink(), "Command journal directory cannot be a symlink")
-        atomic_json(commands / (key + ".request.json"), request)
-        self.data["commands"][key] = {"purpose": purpose, "status": "started", "request_digest": digest(request),
-                                     "reservation": reservation}
-        if "gateway" in config:
-            self.data["commands"][key]["usage"] = {
-                "provider": config["gateway"]["provider"], "requested_model": config["gateway"]["model"],
-                "reported": False, "source": "unavailable",
-            }
-        self.save()
+        command_recorded = False
         try:
+            commands = self.directory / "commands"
+            commands.mkdir(exist_ok=True)
+            require(not commands.is_symlink(), "Command journal directory cannot be a symlink")
+            atomic_json(commands / (key + ".request.json"), request)
+            self.data["commands"][key] = {"purpose": purpose, "status": "started", "request_digest": digest(request),
+                                         "reservation": reservation}
+            command_recorded = True
+            if "gateway" in config:
+                self.data["commands"][key]["usage"] = {
+                    "provider": config["gateway"]["provider"], "requested_model": config["gateway"]["model"],
+                    "reported": False, "source": "unavailable",
+                }
+            self.save()
             if "gateway" in config:
                 require(purpose == "planner", "Native model output cannot replace independent verification")
                 result = execute_json(
@@ -205,8 +212,9 @@ class Journal:
             else:
                 response = execute_json(config["command"], request, self.directory, config["timeout_sec"])
         except BaseException:
-            self.data["commands"][key]["status"] = "interrupted_or_failed"
-            self.save()
+            if command_recorded:
+                self.data["commands"][key]["status"] = "interrupted_or_failed"
+                self.save()
             raise
         finally:
             store.release_pool(config["pool_id"], reservation)

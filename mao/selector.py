@@ -396,9 +396,7 @@ def _shadow(req: dict, pick: dict, shadows: list, data: dict, pools: dict) -> di
     }
 
 
-def _hash(value: Any) -> str:
-    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(canonical.encode()).hexdigest()
+from mao.canonical import sha256_digest as _hash
 
 
 def plan(requirement: dict, strategy_version: str, snapshot: dict) -> dict:

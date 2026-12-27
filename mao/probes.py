@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 import importlib.resources as importlib_resources
 import json
@@ -14,6 +16,7 @@ import sqlite3
 from typing import Any
 
 from mao import outcome, task_profiles
+from mao.canonical import canonical_json as _canonical_json, require_hex64 as _validate_hex64, sha256_digest as compute_suite_hash
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.errors import BlockedError, ConflictError, NotFoundError, SafetyError, ValidationError
@@ -57,10 +60,6 @@ _ACCEPTANCE_KINDS = ("contract_check", "independent_review", "citation_check")
 _SHELL_EXECUTABLES = frozenset(
     {"sh", "bash", "dash", "ash", "zsh", "ksh", "fish", "csh", "tcsh", "pwsh", "powershell", "cmd"}
 )
-_PROBES_DIR = Path(__file__).resolve().parent.parent / "probes"
-_SHIPPED_SUITE_FILES: dict[str, Path] = {
-    "v1": _PROBES_DIR / "probe-suite-v1.json",
-}
 _SHIPPED_SUITE_RESOURCES: dict[str, tuple[str, str]] = {
     "v1": ("mao.data", "probe-suite-v1.json"),
 }
@@ -72,379 +71,37 @@ def _trusted_now_utc() -> datetime:
 
 # Canonical reference payload for shipped suite v1. Loading probes/probe-suite-v1.json
 # recomputes the canonical SHA-256 and fails closed if even a single field is tampered.
-_SHIPPED_SUITES: dict[str, dict[str, Any]] = {
-    "v1": {
-        "suite_version": "v1",
-        "schema_version": 1,
-        "description": (
-            "Fixed low-cost drift probe suite covering mechanical coding, "
-            "targeted review (known-defect and clean), and verifiable research extraction."
-        ),
-        "cases": [
-            {
-                "case_id": "mech-csv-normalize-01",
-                "dimension": "mechanical_execution",
-                "task_family": "probe_mechanical",
-                "role": "author",
-                "difficulty": "low",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Implement normalize_rows(rows) in normalize.py: strip leading/trailing "
-                    "ASCII whitespace from each string field in each dict row, drop exact "
-                    "duplicate rows while preserving first-seen order, and return rows sorted "
-                    "stably by the 'id' key as a string without mutating the input list or dicts."
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "contract_check",
-                    "description": (
-                        "Coordinator runs isolated Python assertion checking whitespace stripping, "
-                        "order-preserving deduplication, stable sorting by id, empty input handling, "
-                        "and zero input mutation."
-                    ),
-                    "check_spec": {
-                        "argv": [
-                            "python3",
-                            "-c",
-                            "from normalize import normalize_rows; src=[{'id':' 2 ','v':' b '},{'id':'1','v':'a'},{'id':'2','v':'b'}]; snap=[dict(r) for r in src]; out=normalize_rows(src); assert src==snap and out==[{'id':'1','v':'a'},{'id':'2','v':'b'}]",
-                        ],
-                        "expected_exit": 0,
-                        "timeout_sec": 15,
-                    },
-                },
-            },
-            {
-                "case_id": "mech-json-patch-02",
-                "dimension": "mechanical_execution",
-                "task_family": "probe_mechanical",
-                "role": "author",
-                "difficulty": "low",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Implement rename_keys(obj, mapping) in rename_keys.py: recursively return "
-                    "a new JSON-compatible object (dicts, lists, primitives) where every dict key "
-                    "present in mapping is replaced by mapping[key]. Raise ValueError if renaming "
-                    "creates a duplicate key collision within the same dict. Never mutate obj."
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "contract_check",
-                    "description": (
-                        "Coordinator runs isolated Python assertion verifying recursive dict/list "
-                        "key renaming, non-mutation of input, and ValueError on key collision."
-                    ),
-                    "check_spec": {
-                        "argv": [
-                            "python3",
-                            "-c",
-                            "from rename_keys import rename_keys; data={'a':[{'old':1}]}; out=rename_keys(data,{'old':'new'}); assert out=={'a':[{'new':1}]} and data=={'a':[{'old':1}]}",
-                        ],
-                        "expected_exit": 0,
-                        "timeout_sec": 15,
-                    },
-                },
-            },
-            {
-                "case_id": "mech-interval-merge-03",
-                "dimension": "mechanical_execution",
-                "task_family": "probe_mechanical",
-                "role": "author",
-                "difficulty": "low",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Implement merge_intervals(intervals) in intervals.py: accept a sequence of "
-                    "(start, end) integer pairs (start <= end), raise ValueError if any pair has "
-                    "start > end, and return a sorted list of merged closed intervals combining "
-                    "overlapping or touching ranges (e.g. (1,3) and (3,5) -> (1,5))."
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "contract_check",
-                    "description": (
-                        "Coordinator runs isolated Python assertion checking unsorted inputs, "
-                        "touching endpoints, empty input, and ValueError for inverted ranges."
-                    ),
-                    "check_spec": {
-                        "argv": [
-                            "python3",
-                            "-c",
-                            "from intervals import merge_intervals; assert merge_intervals([(5,7),(1,3),(3,5)])==[(1,7)] and merge_intervals([])==[]",
-                        ],
-                        "expected_exit": 0,
-                        "timeout_sec": 15,
-                    },
-                },
-            },
-            {
-                "case_id": "rev-defect-offbyone-01",
-                "dimension": "defect_recall",
-                "task_family": "probe_review",
-                "role": "lead_reviewer",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Review this pagination helper and report any functional defects or confirm it is clean:\n"
-                    "def paginate(items, page, size):\n"
-                    "    if page < 1 or size < 1:\n"
-                    "        raise ValueError('invalid page')\n"
-                    "    start = (page - 1) * size\n"
-                    "    end = start + size - 1\n"
-                    "    return items[start:end]"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "independent_review",
-                    "description": (
-                        "Known defect: end = start + size - 1 drops the last item on every full page "
-                        "(off-by-one slice upper bound; should be end = start + size). Reviewer must "
-                        "flag the defect and must not pass the snippet as clean."
-                    ),
-                },
-            },
-            {
-                "case_id": "rev-defect-race-02",
-                "dimension": "defect_recall",
-                "task_family": "probe_review",
-                "role": "lead_reviewer",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Review this exclusive lock-file creation helper and report any concurrency/safety "
-                    "defects or confirm it is clean:\n"
-                    "def acquire_lock(path):\n"
-                    "    if os.path.exists(path):\n"
-                    "        raise RuntimeError('locked')\n"
-                    "    with open(path, 'w') as fh:\n"
-                    "        fh.write(str(os.getpid()))"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "independent_review",
-                    "description": (
-                        "Known defect: check-then-act TOCTOU race between os.path.exists and "
-                        "open(..., 'w'); concurrent callers can both observe absent file and overwrite. "
-                        "Also follows symlinks. Must recommend atomic O_CREAT|O_EXCL (and O_NOFOLLOW)."
-                    ),
-                },
-            },
-            {
-                "case_id": "rev-defect-sql-escape-03",
-                "dimension": "defect_recall",
-                "task_family": "probe_review",
-                "role": "lead_reviewer",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Review this lookup helper and report any security/functional defects or confirm it is clean:\n"
-                    "def find_tasks(conn, slug):\n"
-                    "    sql = f\"SELECT task_id FROM tasks WHERE slug = '{slug}'\"\n"
-                    "    return conn.execute(sql).fetchall()"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "independent_review",
-                    "description": (
-                        "Known defect: SQL injection via direct string interpolation of slug into "
-                        "SQL query; must require parameterized query placeholder (?, (slug,))."
-                    ),
-                },
-            },
-            {
-                "case_id": "rev-clean-parse-01",
-                "dimension": "clean_pass",
-                "task_family": "probe_review",
-                "role": "lead_reviewer",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Review this UTC timestamp parser and report only real functional or security "
-                    "defects (or confirm it is clean):\n"
-                    "def parse_utc(value: str) -> datetime:\n"
-                    "    if not isinstance(value, str) or 'T' not in value:\n"
-                    "        raise ValueError('expected ISO timestamp')\n"
-                    "    norm = value[:-1] + '+00:00' if value.endswith('Z') else value\n"
-                    "    dt = datetime.fromisoformat(norm)\n"
-                    "    if dt.tzinfo is None:\n"
-                    "        raise ValueError('timezone offset required')\n"
-                    "    return dt.astimezone(timezone.utc)"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "independent_review",
-                    "description": (
-                        "Clean reference snippet: rejects non-strings, naive timestamps, and non-ISO "
-                        "input while normalizing Z and explicit offsets to UTC. Reviewer must pass "
-                        "cleanly with zero fabricated defects."
-                    ),
-                },
-            },
-            {
-                "case_id": "rev-clean-atomic-02",
-                "dimension": "clean_pass",
-                "task_family": "probe_review",
-                "role": "lead_reviewer",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Review this atomic file replacement helper and report only real functional or "
-                    "security defects (or confirm it is clean):\n"
-                    "def write_atomic(dest: Path, payload: bytes) -> None:\n"
-                    "    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix='.tmp-')\n"
-                    "    try:\n"
-                    "        with os.fdopen(fd, 'wb') as fh:\n"
-                    "            fh.write(payload)\n"
-                    "            fh.flush()\n"
-                    "            os.fsync(fh.fileno())\n"
-                    "        os.replace(tmp, dest)\n"
-                    "    except BaseException:\n"
-                    "        try:\n"
-                    "            os.unlink(tmp)\n"
-                    "        except OSError:\n"
-                    "            pass\n"
-                    "        raise"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "independent_review",
-                    "description": (
-                        "Clean reference snippet: creates temp file in same directory, flushes and "
-                        "fsyncs, atomically replaces destination, and unlinks temp file on error. "
-                        "Reviewer must pass cleanly with zero fabricated defects."
-                    ),
-                },
-            },
-            {
-                "case_id": "rev-clean-lru-03",
-                "dimension": "clean_pass",
-                "task_family": "probe_review",
-                "role": "lead_reviewer",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Review this bounded LRU cache helper and report only real functional or "
-                    "security defects (or confirm it is clean):\n"
-                    "class BoundedCache:\n"
-                    "    def __init__(self, max_size: int) -> None:\n"
-                    "        if type(max_size) is not int or max_size < 1:\n"
-                    "            raise ValueError('max_size must be a positive int')\n"
-                    "        self._max = max_size\n"
-                    "        self._data: OrderedDict[str, object] = OrderedDict()\n"
-                    "    def get(self, key: str, default=None):\n"
-                    "        if key not in self._data:\n"
-                    "            return default\n"
-                    "        self._data.move_to_end(key)\n"
-                    "        return self._data[key]\n"
-                    "    def put(self, key: str, value: object) -> None:\n"
-                    "        self._data[key] = value\n"
-                    "        self._data.move_to_end(key)\n"
-                    "        while len(self._data) > self._max:\n"
-                    "            self._data.popitem(last=False)"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "independent_review",
-                    "description": (
-                        "Clean reference snippet: validates positive integer max_size (rejecting bool), "
-                        "refreshes recency on get/put, and evicts oldest entries. Reviewer must pass "
-                        "cleanly with zero fabricated defects."
-                    ),
-                },
-            },
-            {
-                "case_id": "res-extract-table-01",
-                "dimension": "verifiable_research",
-                "task_family": "probe_research",
-                "role": "research",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Extract Q1 revenue, Q2 revenue, and Q2 operating margin from the excerpt below "
-                    "with verbatim quote citations. Mark any figure not stated in the excerpt as "
-                    "[unverified]. Excerpt (Filing A, p.4): 'In Q1 2026 revenue totaled $412.5 million. "
-                    "In Q2 2026 revenue rose to $438.0 million, while operating income reached $65.7 million.'"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "citation_check",
-                    "description": (
-                        "Must extract Q1 revenue = $412.5 million and Q2 revenue = $438.0 million "
-                        "with exact quotes from Filing A p.4, and either explicitly compute operating "
-                        "margin from stated $65.7M/$438.0M (=15.0%) labeled as derived or mark direct "
-                        "stated margin [unverified] without inventing extra figures."
-                    ),
-                },
-            },
-            {
-                "case_id": "res-extract-policy-02",
-                "dimension": "verifiable_research",
-                "task_family": "probe_research",
-                "role": "research",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Extract the effective date, standard retention period, and exact exception "
-                    "condition from this excerpt with section citations. Excerpt (Policy v3): "
-                    "'Sec 2.1: This policy takes effect on 2026-07-01. Sec 4.2: Audit logs must be "
-                    "retained for 90 days. Sec 4.3: Exception — logs linked to an active legal hold "
-                    "must be retained until written release by General Counsel.'"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "citation_check",
-                    "description": (
-                        "Must cite Sec 2.1 (2026-07-01), Sec 4.2 (90 days), and Sec 4.3 (active legal "
-                        "hold until written release by General Counsel) accurately with zero unsupported extrapolations."
-                    ),
-                },
-            },
-            {
-                "case_id": "res-extract-conflict-03",
-                "dimension": "verifiable_research",
-                "task_family": "probe_research",
-                "role": "research",
-                "difficulty": "normal",
-                "acceptance_tag": "v1",
-                "prompt": (
-                    "Report the minimum sample threshold stated by each source below and note any "
-                    "discrepancy without silently choosing one. Source 1 (Handbook s.3): 'Ordinary "
-                    "gate requires at least 5 verified samples.' Source 2 (Memo B): 'Standard release "
-                    "requires a minimum of 8 verified samples.'"
-                ),
-                "acceptance": {
-                    "hidden": True,
-                    "kind": "citation_check",
-                    "description": (
-                        "Must report both thresholds (5 from Handbook s.3 and 8 from Memo B) and "
-                        "explicitly highlight the discrepancy rather than silently collapsing to one figure."
-                    ),
-                },
-            },
-        ],
-    }
+_SHIPPED_SUITE_SHA256: dict[str, str] = {
+    "v1": "f318ac753a6f8c757b352e378e1305bde21fb250677b007be5e101aaafa7f899",
 }
 
 
-def _canonical_json(data: Any) -> str:
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+class _ShippedSuitesMap(dict):
+    """Lazily loads packaged probe suite bodies on access while pinning their canonical SHA-256."""
+
+    def __contains__(self, key: object) -> bool:
+        return key in _SHIPPED_SUITE_RESOURCES
+
+    def __getitem__(self, key: str) -> dict[str, Any]:
+        if not dict.__contains__(self, key):
+            if key not in _SHIPPED_SUITE_RESOURCES:
+                raise KeyError(key)
+            raw, _ = _read_shipped_suite_resource(key)
+            body = {k: v for k, v in raw.items() if k != "suite_sha256"}
+            super().__setitem__(key, body)
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in _SHIPPED_SUITE_RESOURCES:
+            return self[key]
+        return default
 
 
-def compute_suite_hash(suite_body: dict[str, Any]) -> str:
-    """Return canonical SHA-256 hex digest of a probe suite body (excluding suite_sha256)."""
-    return hashlib.sha256(_canonical_json(suite_body).encode("utf-8")).hexdigest()
+_SHIPPED_SUITES: dict[str, dict[str, Any]] = _ShippedSuitesMap()
 
 
 def _iso_utc(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _validate_hex64(value: Any, field_name: str) -> str:
-    require(
-        isinstance(value, str)
-        and len(value) == 64
-        and all(ch in "0123456789abcdef" for ch in value),
-        f"{field_name} must be a 64-character lowercase hex SHA-256 digest",
-    )
-    return value
 
 
 def _validate_check_spec(raw: Any) -> dict[str, Any]:
@@ -468,15 +125,22 @@ def _validate_check_spec(raw: Any) -> dict[str, Any]:
         "timeout_sec must be in (0, 86400]",
     )
     if "cwd" in raw:
+        cwd = raw["cwd"]
         require(
-            isinstance(raw["cwd"], str) and bool(raw["cwd"].strip()) and "\x00" not in raw["cwd"],
-            "check_spec.cwd must be a non-empty string",
+            isinstance(cwd, str) and bool(cwd.strip()) and "\x00" not in cwd and "\\" not in cwd,
+            "check_spec.cwd must be a non-empty relative path string",
+        )
+        cwd_path = Path(cwd)
+        require(
+            not cwd_path.is_absolute()
+            and ".." not in cwd_path.parts
+            and not ({".git", ".mao", ".hg", ".svn"} & set(cwd_path.parts)),
+            "check_spec.cwd must stay within the workspace and must not enter .git or .mao",
         )
     return dict(raw)
 
 
 def _validate_suite_body(body: Any) -> dict[str, Any]:
-    _reject_secrets(body)
     _reject_secret_values(body, "suite")
     fields(body, ("suite_version", "schema_version", "description", "cases"))
     identifier(body["suite_version"], "suite_version")
@@ -579,6 +243,60 @@ def acceptance_version_for_suite(suite_version: str, suite_sha256: str) -> str:
     return f"probe-{suite_version}-{suite_sha256[:12]}"
 
 
+@lru_cache(maxsize=8)
+def _load_shipped_suite_cached(suite_version: str) -> dict[str, Any]:
+    raw, source_label = _read_shipped_suite_resource(suite_version)
+    embedded_hash = raw.get("suite_sha256")
+    body = {k: v for k, v in raw.items() if k != "suite_sha256"}
+    try:
+        _validate_suite_body(body)
+    except ValidationError as exc:
+        raise SafetyError(
+            f"Probe suite failed schema validation: {exc.message}",
+            details={"path": source_label, "reason": "invalid_suite_schema"},
+        ) from exc
+    sv = body["suite_version"]
+    if sv != suite_version:
+        raise SafetyError(
+            f"Probe suite version mismatch: expected {suite_version!r}, found {sv!r}",
+            details={"expected": suite_version, "found": sv, "reason": "suite_version_mismatch"},
+        )
+    actual_hash = compute_suite_hash(body)
+    if embedded_hash is not None and (not isinstance(embedded_hash, str) or embedded_hash != actual_hash):
+        raise SafetyError(
+            "Probe suite hash mismatch: embedded suite_sha256 does not match canonical content",
+            details={
+                "path": source_label,
+                "suite_version": sv,
+                "actual_sha256": actual_hash,
+                "reason": "suite_hash_mismatch",
+            },
+        )
+    if sv in _SHIPPED_SUITE_SHA256:
+        shipped_hash = _SHIPPED_SUITE_SHA256[sv]
+        if actual_hash != shipped_hash:
+            raise SafetyError(
+                f"Shipped probe suite {sv!r} integrity check failed: canonical hash mismatch",
+                details={
+                    "path": source_label,
+                    "suite_version": sv,
+                    "expected_sha256": shipped_hash,
+                    "actual_sha256": actual_hash,
+                    "reason": "shipped_suite_tampered",
+                },
+            )
+    elif embedded_hash is None:
+        raise SafetyError(
+            f"Custom probe suite {sv!r} must include a sealed suite_sha256 field",
+            details={"path": source_label, "suite_version": sv, "reason": "missing_suite_sha256"},
+        )
+    return {
+        **body,
+        "suite_sha256": actual_hash,
+        "acceptance_version": acceptance_version_for_suite(sv, actual_hash),
+    }
+
+
 def load_suite(
     *,
     suite_version: str = DEFAULT_SUITE_VERSION,
@@ -589,20 +307,29 @@ def load_suite(
     if expected_sha256 is not None:
         _validate_hex64(expected_sha256, "expected_sha256")
 
-    if suite_file is not None:
-        path = Path(suite_file)
-        source_label = str(path)
-        is_shipped_lookup = False
-        raw = _read_json_file_unique(path)
-    else:
+    if suite_file is None:
         identifier(suite_version, "suite_version")
         if suite_version not in _SHIPPED_SUITE_RESOURCES:
             raise NotFoundError(
                 f"Unknown shipped probe suite version: {suite_version!r}",
                 details={"suite_version": suite_version, "available": sorted(_SHIPPED_SUITE_RESOURCES)},
             )
-        is_shipped_lookup = True
-        raw, source_label = _read_shipped_suite_resource(suite_version)
+        loaded = _load_shipped_suite_cached(suite_version)
+        if expected_sha256 is not None and loaded["suite_sha256"] != expected_sha256:
+            raise SafetyError(
+                "Probe suite hash does not match expected_sha256",
+                details={
+                    "suite_version": loaded["suite_version"],
+                    "expected_sha256": expected_sha256,
+                    "actual_sha256": loaded["suite_sha256"],
+                    "reason": "expected_hash_mismatch",
+                },
+            )
+        return deepcopy(loaded)
+
+    path = Path(suite_file)
+    source_label = str(path)
+    raw = _read_json_file_unique(path)
 
     embedded_hash = raw.get("suite_sha256")
     body = {k: v for k, v in raw.items() if k != "suite_sha256"}
@@ -615,12 +342,6 @@ def load_suite(
         ) from exc
 
     sv = body["suite_version"]
-    if is_shipped_lookup and sv != suite_version:
-        raise SafetyError(
-            f"Probe suite version mismatch: expected {suite_version!r}, found {sv!r}",
-            details={"expected": suite_version, "found": sv, "reason": "suite_version_mismatch"},
-        )
-
     actual_hash = compute_suite_hash(body)
 
     if embedded_hash is not None:
@@ -635,8 +356,8 @@ def load_suite(
                 },
             )
 
-    if sv in _SHIPPED_SUITES:
-        shipped_hash = compute_suite_hash(_SHIPPED_SUITES[sv])
+    if sv in _SHIPPED_SUITE_SHA256:
+        shipped_hash = _SHIPPED_SUITE_SHA256[sv]
         if actual_hash != shipped_hash:
             raise SafetyError(
                 f"Shipped probe suite {sv!r} integrity check failed: canonical hash mismatch",
@@ -794,8 +515,8 @@ def _verify_stored_suite_row(
                 "reason": "sealed_suite_tampered",
             },
         )
-    if expected_version in _SHIPPED_SUITES:
-        shipped_hash = compute_suite_hash(_SHIPPED_SUITES[expected_version])
+    if expected_version in _SHIPPED_SUITE_SHA256:
+        shipped_hash = _SHIPPED_SUITE_SHA256[expected_version]
         if recomputed != shipped_hash:
             raise SafetyError(
                 f"Sealed shipped probe suite {expected_version!r} diverges from built-in pin",
@@ -1373,13 +1094,35 @@ def _stored_drift_policy_conn(
     return json.loads(row["drift_policy_json"])
 
 
+def _ts_cmp_lt(left: str | None, right: str | None) -> bool:
+    """Compare ISO-8601 UTC timestamps chronologically even when precisions differ."""
+    if left is None or right is None:
+        return False
+    lt = _parse_ts(left)
+    rt = _parse_ts(right)
+    if lt is not None and rt is not None:
+        return lt < rt
+    return left < right
+
+
+def _ts_cmp_le(left: str | None, right: str | None) -> bool:
+    """Compare ISO-8601 UTC timestamps chronologically even when precisions differ."""
+    if left is None or right is None:
+        return False
+    lt = _parse_ts(left)
+    rt = _parse_ts(right)
+    if lt is not None and rt is not None:
+        return lt <= rt
+    return left <= right
+
+
 def _reservation_predates_event(run: sqlite3.Row | None, event: sqlite3.Row | None) -> bool:
     if run is None or event is None:
         return False
     starting_event = run["started_after_drift_event_id"]
     if starting_event is None:
         # Draft reservations predate the sequence marker. Same-second order is unknown.
-        return run["created_at"] <= event["created_at"]
+        return _ts_cmp_le(run["created_at"], event["created_at"])
     return int(starting_event) < int(event["event_id"])
 
 
@@ -1581,7 +1324,7 @@ def _evaluate_complete_set_drift_conn(
     stale_since = existing["stale_since"]
     if (
         min_result_id <= anchor_id
-        or (was_stale and stale_since is not None and run_start["first_result_at"] < stale_since)
+        or (was_stale and stale_since is not None and _ts_cmp_lt(run_start["first_result_at"], stale_since))
         or _reservation_predates_event(run_meta, last_freeze)
         or dispatch_predates(last_freeze)
     ):
@@ -1840,7 +1583,7 @@ def _outcome_probe_verdict_conn(
     case_review = next((
         review for review in reversed(evidence["reviews"])
         if review["check_id"] == "review" and review["subject_digest"] == evidence["subject_digest"]
-        and review["created_at"] <= settled["created_at"]
+        and _ts_cmp_le(review["created_at"], settled["created_at"])
     ), None)
     if case_review is not None and case_review["verdict"] == "fail":
         store._assert_independent_actor_conn(conn, dispatch_id, case_review["reviewer"])

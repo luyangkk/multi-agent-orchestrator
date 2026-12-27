@@ -12,26 +12,11 @@ import sqlite3
 import time
 from typing import Any
 
+from mao.canonical import canonical_json as _canonical, sha256_digest as _digest
 from mao.contract_runner import protected_state, relative_path, run_check, snapshot, validate_check
 from mao.db import MaoStore
 from mao.errors import ConflictError, NotFoundError, SafetyError, ValidationError
-from mao.models import utc_now_iso, validate_safe_id
-
-
-def _canonical(data: Any) -> str:
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def _digest(data: Any) -> str:
-    return hashlib.sha256(_canonical(data).encode()).hexdigest()
-
-
-def _coordinator_only(
-    message: str = "Contract creation and evaluation require a coordinator process",
-) -> None:
-    # A guard against worker calls, not authentication of the OS user.
-    if any(key in os.environ for key in ("MAO_DISPATCH_ID", "MAO_LAUNCH_TOKEN", "MAO_TASK_ID")):
-        raise SafetyError(message)
+from mao.models import _coordinator_only, utc_now_iso, validate_safe_id
 
 
 def _prepare(root: Path, state: Path, spec: Any) -> dict[str, Any]:
@@ -173,19 +158,29 @@ def show_contract(store: MaoStore, contract_id: str) -> dict[str, Any]:
 def list_contracts(store: MaoStore, task_id: str | None, dispatch_id: str | None) -> list[dict]:
     with store._connect() as conn:
         rows = conn.execute(
-            "SELECT contract_id FROM contracts WHERE (? IS NULL OR task_id = ?) "
-            "AND (? IS NULL OR dispatch_id = ?) ORDER BY rowid DESC",
+            "SELECT c.contract_id, c.contract_hash, c.task_id, c.dispatch_id, c.supersedes, "
+            "json_extract(c.content_json, '$.risk') AS risk, "
+            "json_extract(c.content_json, '$.created_at') AS created_at, "
+            "s.contract_id AS superseded_by "
+            "FROM contracts c "
+            "LEFT JOIN contracts s ON s.supersedes = c.contract_id "
+            "WHERE (? IS NULL OR c.task_id = ?) "
+            "AND (? IS NULL OR c.dispatch_id = ?) ORDER BY c.rowid DESC",
             (task_id, task_id, dispatch_id, dispatch_id),
-        )
-        results = []
-        for row in rows:
-            contract = _load_contract(conn, row[0])
-            summary = {key: contract[key] for key in (
-                "contract_id", "contract_hash", "task_id", "dispatch_id", "risk",
-                "created_at", "supersedes", "superseded_by",
-            )}
-            results.append(summary)
-        return results
+        ).fetchall()
+        return [
+            {
+                "contract_id": r["contract_id"],
+                "contract_hash": r["contract_hash"],
+                "task_id": r["task_id"],
+                "dispatch_id": r["dispatch_id"],
+                "risk": r["risk"],
+                "created_at": r["created_at"],
+                "supersedes": r["supersedes"],
+                "superseded_by": r["superseded_by"],
+            }
+            for r in rows
+        ]
 
 
 def _in_window(mtime_ns: int | None, window: dict | None) -> bool:

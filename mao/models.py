@@ -366,6 +366,9 @@ def inspect_worker_process(
             pid_recycled = True
             identity_verified = False
             leader_alive = False
+        elif current_token is None:
+            leader_alive = is_pid_alive(pid)
+            identity_verified = False
         else:
             leader_alive = True
     else:
@@ -655,3 +658,11 @@ def read_bounded_utf8_fd(
                 "error": str(exc),
             },
         ) from exc
+
+
+def _coordinator_only(
+    message: str = "Contract creation and evaluation require a coordinator process",
+) -> None:
+    """Guard against worker calls; not authentication of the OS user."""
+    if any(key in os.environ for key in ("MAO_DISPATCH_ID", "MAO_LAUNCH_TOKEN", "MAO_TASK_ID")):
+        raise SafetyError(message)

@@ -154,11 +154,11 @@ def _read_exec_err_pipe(err_r: int, *, timeout_sec: float = 5.0) -> bytes:
     return b"".join(chunks)
 
 
-def _safe_getpgid(pid: int) -> int:
+def _safe_getpgid(pid: int) -> int | None:
     try:
         return os.getpgid(pid)
     except OSError:
-        return pid
+        return None
 
 
 def _signal_target(pid: int | None, pgid: int | None, sig: int) -> bool:
@@ -615,20 +615,37 @@ def reconcile_stranded_worker(
         }
 
 
+def _load_supervisor_manifest(
+    store: MaoStore, worker_id: str, spec_file: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read and validate the transient launch manifest against the frozen LaunchSpec."""
+    spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
+    with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
+        raw_spec = json.load(spec_fh)
+    frozen = store.get_worker_launch_spec(worker_id)
+    if frozen is None:
+        raise ConflictError("Worker has no frozen LaunchSpec")
+    if raw_spec != frozen or str(spec_file.absolute()) != frozen["manifest_file"]:
+        raise ConflictError("Supervisor manifest does not match the frozen LaunchSpec")
+    assert_distinct_launch_paths(launch_paths(frozen))
+    return raw_spec, frozen
+
+
 def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     """Load the launch spec, run and supervise the worker process, and settle state on exit."""
+    stop_requested = False
+
+    def _handle_stop_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+
     store = MaoStore(state_dir)
     store.get_dispatch(store.get_worker(worker_id)["dispatch_id"])
     try:
-        spec_fd = open_regular_nofollow(spec_file, os.O_RDONLY)
-        with os.fdopen(spec_fd, "r", encoding="utf-8") as spec_fh:
-            raw_spec = json.load(spec_fh)
-        frozen = store.get_worker_launch_spec(worker_id)
-        if frozen is None:
-            raise ConflictError("Worker has no frozen LaunchSpec")
-        if raw_spec != frozen or str(spec_file.absolute()) != frozen["manifest_file"]:
-            raise ConflictError("Supervisor manifest does not match the frozen LaunchSpec")
-        assert_distinct_launch_paths(launch_paths(frozen))
+        raw_spec, frozen = _load_supervisor_manifest(store, worker_id, spec_file)
     except (MaoError, OSError, ValueError) as exc:
         now = utc_now_iso()
         store.settle_worker_and_dispatch(
@@ -662,15 +679,6 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
 
     merged_env = os.environ.copy()
     merged_env.update(spec_env)
-
-    stop_requested = False
-
-    def _handle_stop_signal(_signum: int, _frame: Any) -> None:
-        nonlocal stop_requested
-        stop_requested = True
-
-    signal.signal(signal.SIGTERM, _handle_stop_signal)
-    signal.signal(signal.SIGINT, _handle_stop_signal)
 
     def _local_result_size() -> int:
         return _stat_size(result_file)
@@ -863,6 +871,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         err_r: int | None = None
         err_w: int | None = None
         cwd_fd: int | None = None
+        created_last_message_file: Path | None = None
         try:
             with store._connect() as conn:
                 dispatch_row, workspace = store._active_outcome_dispatch(conn, dispatch_id)
@@ -889,9 +898,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             _preflight_exec_target(exec_command, cwd=workdir, env=merged_env)
             assert_distinct_launch_paths(launch_paths(frozen))
             if last_message_file is not None:
+                msg_path = Path(last_message_file)
                 os.close(open_regular_nofollow(
-                    Path(last_message_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                    msg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
                 ))
+                created_last_message_file = msg_path
             ack_r, ack_w = os.pipe()
             err_r, err_w = os.pipe()
             helper_cmd = [
@@ -919,6 +930,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             _close_fd(err_r)
             _close_fd(err_w)
             _close_fd(cwd_fd)
+            if created_last_message_file is not None:
+                try:
+                    created_last_message_file.unlink()
+                except OSError:
+                    pass
             rc_sf = 127 if isinstance(exc, FileNotFoundError) else 126
             _settle_spawn_failure(str(exc), rc_sf, allowed_from=("starting",))
             return 1
@@ -945,6 +961,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         except Exception as exc:
             _close_fd(ack_w)
             _close_fd(err_r)
+            if created_last_message_file is not None:
+                try:
+                    created_last_message_file.unlink()
+                except OSError:
+                    pass
             _write_log_line(
                 log_fh,
                 (
@@ -962,6 +983,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             # Close ack_w without sending ACK so the helper exits without ever executing the agent.
             _close_fd(ack_w)
             _close_fd(err_r)
+            if created_last_message_file is not None:
+                try:
+                    created_last_message_file.unlink()
+                except OSError:
+                    pass
             current_before = store.get_worker(worker_id)
             rc = terminate_process_group(
                 child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
@@ -987,14 +1013,69 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             reconcile_stranded_worker(store, worker_id)
             return 0
 
+        # Abort before releasing the pre-exec helper if a stop signal arrived during startup.
+        if stop_requested:
+            _close_fd(ack_w)
+            _close_fd(err_r)
+            if created_last_message_file is not None:
+                try:
+                    created_last_message_file.unlink()
+                except OSError:
+                    pass
+            store.settle_worker_and_dispatch(
+                worker_id,
+                "stopped",
+                allowed_from=ACTIVE_WORKER_STATUSES,
+                ended_at=utc_now_iso(),
+                termination_reason="stopped_by_signal",
+                termination_pending=True,
+                last_failure="Stopped by signal before exec",
+            )
+            _write_log_line(
+                log_fh,
+                "[mao supervisor] received stop signal before exec; aborted pre-exec helper.\n",
+            )
+            rc = terminate_process_group(
+                child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
+            )
+            _backfill_worker_meta(rc)
+            if not (is_pid_alive(child_pid) or is_pgid_alive(child_pgid)):
+                store.confirm_worker_exit(
+                    worker_id,
+                    clear_termination_pending=True,
+                    mark_exit_confirmed=True,
+                )
+            reconcile_stranded_worker(store, worker_id)
+            return 0
+
         # Claim committed to SQLite: release pre-exec helper to os.execvp the agent.
+        ack_sent = False
+        ack_exc: OSError | None = None
         try:
             assert ack_w is not None
             os.write(ack_w, b"G")
-        except OSError:
-            pass
+            ack_sent = True
+        except OSError as exc:
+            ack_exc = exc
         finally:
             _close_fd(ack_w)
+
+        if not ack_sent:
+            err_bytes = _read_exec_err_pipe(err_r) if err_r is not None else b""
+            _close_fd(err_r)
+            terminate_process_group(child_pid, child_pgid, grace_sec=1.0, proc=proc)
+            if created_last_message_file is not None:
+                try:
+                    created_last_message_file.unlink()
+                except OSError:
+                    pass
+            err_detail = err_bytes.decode("utf-8", errors="replace").strip() if err_bytes else str(ack_exc)
+            _settle_spawn_failure(
+                f"Pre-exec ACK failed: {err_detail}",
+                126,
+                allowed_from=("starting", "running"),
+            )
+            return 1
 
         exec_err_bytes = _read_exec_err_pipe(err_r) if err_r is not None else b""
         _close_fd(err_r)
@@ -1002,6 +1083,11 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
             terminate_process_group(
                 child_pid, child_pgid, grace_sec=1.0, proc=proc
             )
+            if created_last_message_file is not None:
+                try:
+                    created_last_message_file.unlink()
+                except OSError:
+                    pass
             err_decoded = exec_err_bytes.decode("utf-8", errors="replace").strip()
             parts = err_decoded.split(":", 2)
             exc_type = parts[1] if len(parts) >= 2 else "OSError"
@@ -1154,7 +1240,10 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 )
                 break
 
-            time.sleep(min(_POLL_INTERVAL_SEC, max(0.01, remaining)))
+            try:
+                proc.wait(timeout=min(_POLL_INTERVAL_SEC, max(0.01, remaining)))
+            except subprocess.TimeoutExpired:
+                pass
 
     end_now = utc_now_iso()
     final_log_size = _stat_size(log_file, follow_symlinks=False)

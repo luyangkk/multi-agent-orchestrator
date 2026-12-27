@@ -6,8 +6,12 @@ import hashlib
 import json
 from typing import Any
 
-from mao.errors import ValidationError
+from mao.canonical import canonical_json as _canonical_json, sha256_digest as _sha256_digest
+from mao.errors import ConflictError, ValidationError
 from mao.models import validate_safe_id
+
+STATUSES = ("pending", "running", "accepted", "failed", "blocked")
+FAILURES = ("INFRA", "QUOTA", "TRUNCATION", "QUALITY", "CONTRACT_VIOLATION")
 
 
 def require(condition: bool, message: str) -> None:
@@ -55,15 +59,13 @@ def strings(value: Any, label: str, *, ids: bool = False, minimum: int = 0) -> l
 
 def canonical(value: Any) -> str:
     try:
-        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-        raw.encode("utf-8")
-        return raw
-    except (ValueError, TypeError, RecursionError) as exc:
+        return _canonical_json(value)
+    except ValidationError as exc:
         raise ValidationError("Expected finite, JSON-serializable workflow data") from exc
 
 
 def digest(value: Any) -> str:
-    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+    return _sha256_digest(value)
 
 
 def clone(value: Any) -> Any:
@@ -148,6 +150,78 @@ def acceptance_checks(contract: dict, acceptance_ids: list[str]) -> list[dict]:
          "params": {"contract_digest": contract_digest, "requirement_ids": item["requirement_ids"]}}
         for item in contract["acceptance"] if item["id"] in acceptance_ids
     ]
+
+
+def managed_task_checks(managed: object, task_id: str) -> list[dict]:
+    plan = managed.get("plan") if isinstance(managed, dict) else None
+    contract = plan.get("contract") if isinstance(plan, dict) else None
+    if not isinstance(contract, dict) or "requirements" not in contract:
+        return []
+    for node in plan["nodes"]:
+        if managed["tasks"][node["id"]]["task_id"] == task_id:
+            return acceptance_checks(contract, node["acceptance_ids"])
+    raise ConflictError("Task is not an active node of the requirement-linked workflow")
+
+
+def validate_principals(plan: dict, principals: dict[str, str | None]) -> None:
+    nodes = {node["id"]: node for node in plan["nodes"]}
+    contributors = {principals[name] for name, node in nodes.items()
+                    if node["role"] not in ("reviewer", "adjudicator") and principals[name] is not None}
+    adjudicators = {principals[name] for name, node in nodes.items()
+                    if node["role"] == "adjudicator" and principals[name] is not None}
+    reviewers = {principals[name] for name, node in nodes.items()
+                 if node["role"] == "reviewer" and principals[name] is not None}
+    for record in plan["retired"]:
+        if record["node"]["role"] == "reviewer":
+            reviewers.add(record["principal_id"])
+        elif record["node"]["role"] == "adjudicator":
+            adjudicators.add(record["principal_id"])
+        else:
+            contributors.add(record["principal_id"])
+    require(not (contributors & adjudicators or contributors & reviewers or adjudicators & reviewers),
+            "Author, adjudicator, and final reviewer principals must be independent")
+    proposal_principals = [principals[name] for name, node in nodes.items()
+                          if node["role"] == "proposer" and principals[name] is not None]
+    require(len(set(proposal_principals)) == len(proposal_principals), "Independent proposals need distinct principals")
+
+
+def validate_snapshot(plan: dict, snapshot: dict) -> dict:
+    fields(snapshot, ("plan_digest", "source", "nodes"))
+    require(snapshot["plan_digest"] == plan["plan_digest"], "Snapshot is for a different plan revision")
+    text(snapshot["source"], "snapshot source")
+    nodes = {node["id"]: node for node in plan["nodes"]}
+    fields(snapshot["nodes"], tuple(nodes))
+    for name, state in snapshot["nodes"].items():
+        fields(state, ("status", "attempts"), ("principal_id", "settlement_ref", "failure_class"))
+        require(state["status"] in STATUSES, "Unknown node status")
+        integer(state["attempts"], "attempts", plan["attempts"][name],
+                plan["contract"]["budget"]["max_agent_calls"])
+        if state["status"] == "pending":
+            require(state["attempts"] == 0, "An attempted node cannot become pending again")
+        else:
+            require(state["attempts"] >= 1, "Started nodes must account for their agent calls")
+            text(state.get("principal_id"), "started node principal_id", 200)
+        if "principal_id" in state:
+            text(state["principal_id"], "principal_id", 200)
+        if name in plan["bindings"]:
+            require(state.get("principal_id") == plan["bindings"][name],
+                    "A revision cannot rewrite started-node attribution")
+        if state["status"] == "accepted":
+            text(state.get("settlement_ref"), "independent settlement reference")
+        else:
+            require("settlement_ref" not in state, "Only accepted nodes can carry a settlement reference")
+        if "failure_class" in state:
+            require(state["status"] in ("failed", "blocked") and state["failure_class"] in FAILURES,
+                    "Invalid failure classification")
+    for name, state in snapshot["nodes"].items():
+        if state["status"] in ("running", "accepted"):
+            require(all(snapshot["nodes"][parent]["status"] == "accepted" for parent in nodes[name]["depends_on"]),
+                    f"Started node {name} has unsettled dependencies")
+    validate_principals(plan, {name: state.get("principal_id") for name, state in snapshot["nodes"].items()})
+    calls = sum(state["attempts"] for state in snapshot["nodes"].values())
+    calls += sum(record["attempts"] for record in plan["retired"])
+    require(calls <= plan["contract"]["budget"]["max_agent_calls"], "Observed agent-call budget exhausted")
+    return clone(snapshot)
 
 
 def example_contract() -> dict:

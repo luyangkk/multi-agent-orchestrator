@@ -87,11 +87,16 @@ def _decode(value: bytes) -> str:
 
 
 def git_identity(git: Git) -> dict[str, Any]:
-    root = git.text("rev-parse", "--show-toplevel")
+    parts = git.text(
+        "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"
+    ).splitlines()
+    if len(parts) != 3:
+        raise CollectionError("Could not resolve Git checkout identity")
+    root = parts[0]
     if root != git.path:
         raise CollectionError("git_worktree workspace must be the root of a Git checkout")
-    common = os.path.realpath(git.text("rev-parse", "--path-format=absolute", "--git-common-dir"))
-    admin = os.path.realpath(git.text("rev-parse", "--absolute-git-dir"))
+    common = os.path.realpath(parts[1])
+    admin = os.path.realpath(parts[2])
     worktrees = git.worktree_roots()
     if os.fsencode(root) not in worktrees:
         raise CollectionError("Git checkout is not registered as a worktree")
@@ -281,6 +286,8 @@ def _diff(git: Git, before: str, after: str) -> dict[str, Any]:
         "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
         "--src-prefix=a/", "--dst-prefix=b/", before, after, "--",
     ).stdout
+    if len(patch) > 64 * 1024 * 1024:
+        raise CollectionError("Git diff exceeds maximum observation byte limit")
     try:
         rendered = patch.decode("utf-8")
         encoding = "utf-8"

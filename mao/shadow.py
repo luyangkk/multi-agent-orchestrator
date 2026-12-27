@@ -27,19 +27,13 @@ from mao.routing_data import (
     integer,
     require,
 )
+from mao.canonical import require_hex64 as _validate_hex64
 from mao.selector import BASE_GATES, ROLES
 
 
 SHADOW_OUTCOMES = ("verified", "refuted", "unverified", "cancelled")
 PLAN_STATUSES = ("planned", "frozen")
 VALID_PATHS = (DIRECT, PATCH)
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _validate_hex64(value: Any, name: str) -> str:
-    require(isinstance(value, str) and _HEX64.fullmatch(value) is not None,
-            f"{name} must be a 64-character lowercase hex SHA-256 digest")
-    return value
 
 
 def _validate_role_map(raw: Any, name: str) -> dict[str, dict[str, str]]:
@@ -402,6 +396,8 @@ def _query_comparisons(
     plan_status: str | None = None,
     outcome: str | None = None,
     disagreements_only: bool = False,
+    created_after: str | None = None,
+    created_before: str | None = None,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
@@ -424,6 +420,12 @@ def _query_comparisons(
         params.append(outcome)
     if disagreements_only:
         clauses.append("exact_match = 0")
+    if created_after is not None:
+        clauses.append("created_at >= ?")
+        params.append(created_after)
+    if created_before is not None:
+        clauses.append("created_at <= ?")
+        params.append(created_before)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     limit_sql = ""
     if limit is not None:
@@ -477,6 +479,16 @@ def comparison_report(
         since_dt, as_of_dt, since_iso, as_of_iso = _resolve_window(days, as_of)
         window_info = {"window_days": days, "as_of": as_of_iso, "since": since_iso}
 
+    created_after = None
+    created_before = None
+    if since_dt is not None and as_of_dt is not None:
+        # Pad by 1 day so index-friendly string bounds never drop offset-formatted rows;
+        # exact timestamp filtering runs below via _in_range(_parse_ts(...)).
+        from datetime import timedelta
+
+        created_after = (since_dt - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        created_before = (as_of_dt + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     with store._connect() as conn:
         rows = _query_comparisons(
             conn,
@@ -484,6 +496,8 @@ def comparison_report(
             strategy_version=strategy_version,
             plan_status=plan_status,
             outcome=outcome,
+            created_after=created_after,
+            created_before=created_before,
         )
 
     if since_dt is not None and as_of_dt is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 import os
@@ -115,10 +116,10 @@ def _validate_links(root: str, links: dict[str, str], excluded: set[str]) -> Non
 
     for rel, target in links.items():
         prefix = [] if target.startswith("/") else rel.split("/")[:-1]
-        remaining = components(target)
+        remaining = deque(components(target))
         expansions = 0
         while remaining:
-            part, *remaining = remaining
+            part = remaining.popleft()
             if not part or part == ".":
                 continue
             if part == "..":
@@ -138,7 +139,7 @@ def _validate_links(root: str, links: dict[str, str], excluded: set[str]) -> Non
                 raise CollectionError(f"Symlink chain cannot be resolved within workspace: {rel!r}")
             if link.startswith("/"):
                 prefix = []
-            remaining = components(link) + remaining
+            remaining.extendleft(reversed(components(link)))
 
 
 def inventory(
@@ -160,7 +161,7 @@ def inventory(
                 count += 1
                 if count > budget["max_entries"]:
                     raise CollectionError("Workspace collection exceeds max_entries")
-                info = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
+                info = entry.stat(follow_symlinks=False)
                 mode = info.st_mode
                 if stat.S_ISDIR(mode):
                     if not mode & 0o444 or not mode & 0o111:

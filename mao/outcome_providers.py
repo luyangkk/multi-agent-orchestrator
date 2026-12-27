@@ -6,10 +6,28 @@ from dataclasses import dataclass
 import os
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from mao import outcome, outcome_files as files, outcome_git as git
 from mao.errors import ValidationError
+
+
+class WorkspaceProvider(Protocol):
+    """Captures a pre-claim workspace baseline for later outcome collection."""
+
+    def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]: ...
+
+
+class OutcomeCollector(Protocol):
+    """Collects deterministic evidence for a required outcome item."""
+
+    def __call__(self, ctx: dict[str, Any], item: dict[str, Any], dry: bool) -> dict[str, Any]: ...
+
+
+class CheckProvider(Protocol):
+    """Validates and normalizes a check verdict and its evidence notes."""
+
+    def __call__(self, verdict: str, notes: str) -> tuple[str, str]: ...
 
 
 @dataclass(frozen=True)
@@ -34,17 +52,18 @@ def _inventory_baseline(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def _git_baseline(ctx: dict[str, Any]) -> dict[str, Any]:
-    separate = set(ctx.get("git_excluded", []))
+    separate = sorted(set(ctx.get("git_excluded", [])))
     if separate:
         probe = git.Git(ctx["root"])
         original = (ctx["prior"] or {}).get("git", {}).get("base", "HEAD")
         for path in separate:
-            existing = ctx["prior"] is None and os.path.lexists(os.path.join(ctx["root"], path))
-            if existing or probe.run("ls-tree", "-r", "-z", original, "--", path).stdout:
+            if ctx["prior"] is None and os.path.lexists(os.path.join(ctx["root"], path)):
                 raise files.CollectionError("Separately collected Git outputs must not replace source files")
+        if probe.run("ls-tree", "-r", "-z", original, "--", *separate).stdout:
+            raise files.CollectionError("Separately collected Git outputs must not replace source files")
     return {"git": git.baseline(
         ctx["root"], ctx["dispatch_id"], ctx["scope"], ctx["prior"], ctx["retry_of"],
-        set(ctx["excluded"]) | separate,
+        set(ctx["excluded"]) | set(separate),
     )}
 
 
@@ -72,7 +91,11 @@ def _file_set(ctx: dict[str, Any], item: dict[str, Any], dry: bool) -> dict[str,
     for key, value in counts.items():
         if value > budget[key]:
             raise files.CollectionError(f"Workspace baseline exceeds {key}")
-    after = files.inventory(ctx["root"], ctx["identity"], excluded, budget)["entries"]
+    inv_cache = ctx.setdefault("_file_set_inventory_cache", {})
+    cache_key = (frozenset(excluded), budget["max_entries"], budget["max_files"], budget["max_bytes"])
+    if cache_key not in inv_cache:
+        inv_cache[cache_key] = files.inventory(ctx["root"], ctx["identity"], excluded, budget)["entries"]
+    after = inv_cache[cache_key]
     changes = files.file_changes(before, after, excluded)
     if status is not None and status != git.existing_git_status(ctx["root"], set(ctx["excluded"])):
         raise files.CollectionError("Git status changed during workspace collection")

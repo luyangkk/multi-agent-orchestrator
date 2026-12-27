@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from mao.orchestration.schema import (
     clone, digest, example_contract, fields, identifier, integer, require, requirement_ids, strings, text,
-    validate_contract,
+    validate_contract, validate_snapshot,
 )
 from mao.orchestration.templates import ROLES, TEMPLATES, instantiate, select_template, solo_eligible
 
@@ -183,8 +183,6 @@ def validate_plan(plan: dict) -> dict:
 
 
 def revise_plan(plan: dict, proposal: dict, snapshot: dict, reason: str) -> dict:
-    from mao.orchestration.runtime import validate_snapshot
-
     plan = validate_plan(plan)
     snapshot = validate_snapshot(plan, snapshot)
     proposal = _proposal(proposal, plan["contract"])
@@ -272,8 +270,6 @@ def planner_request(
 ) -> dict:
     contract = validate_contract(contract)
     if plan is not None:
-        from mao.orchestration.runtime import validate_snapshot
-
         plan = validate_plan(plan)
         require(plan["contract"] == contract, "Cannot change the task contract while replanning")
         require(snapshot is not None, "Replanning requires a complete coordinator snapshot")

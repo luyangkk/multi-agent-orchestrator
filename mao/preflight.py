@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
@@ -12,19 +13,23 @@ import shutil
 import subprocess
 import tempfile
 import time
+from types import MappingProxyType
 from typing import Any
 
-from mao.adapters import CODEX_EXEC_FLAGS, DEFAULT_AGY_MODE, DEFAULT_CLAUDE_PERMISSION_MODE, describe_adapter
+from mao.adapters import ADAPTERS, describe_adapter
 from mao.errors import ValidationError
 from mao.models import ADAPTER_NAMES, ensure_private_dir, open_regular_nofollow, read_bounded_utf8_fd
 
 
 DEFAULT_TTL = 300
-# Only these modes are probed. A help flag is evidence of syntax, not of enforcement.
+# Only adapters with a declared probe_mode are probed. A help flag is evidence of syntax, not of enforcement.
+_PROBED_ADAPTERS = MappingProxyType(
+    {name: ops for name, ops in ADAPTERS.items() if ops.probe_mode is not None}
+)
 _MODES = {
-    "claude": ("-p", "--permission-mode", DEFAULT_CLAUDE_PERMISSION_MODE),
-    "agy": ("-p", "--mode", DEFAULT_AGY_MODE, "--sandbox"),
-    "codex": ("exec", "--sandbox", "read-only"),
+    name: ops.probe_mode
+    for name, ops in _PROBED_ADAPTERS.items()
+    if ops.probe_mode is not None
 }
 _VERSION = re.compile(
     r"^(?:(?:claude(?: code)?|agy|codex(?:-cli)?)\s+)?(?:version\s+)?v?"
@@ -57,43 +62,34 @@ def _supports_mode(name: str, help_text: str) -> bool | None:
 
 def _config_present(name: str) -> bool | None:
     # Directory metadata is only a hint. Even an empty CLI home may exist before login.
-    config = {
-        "claude": os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude",
-        "agy": "~/.gemini/antigravity-cli",
-        "codex": os.environ.get("CODEX_HOME") or "~/.codex",
-    }
+    ops = ADAPTERS[name]
+    raw = (os.environ.get(ops.config_dir_env) if ops.config_dir_env else None) or ops.default_config_dir
+    if raw is None:
+        return None
     try:
-        return Path(config[name]).expanduser().is_dir()
+        return Path(raw).expanduser().is_dir()
     except (OSError, RuntimeError):
         return None
 
 
 def _probe(name: str, home: str) -> dict[str, Any]:
+    ops = ADAPTERS[name]
     path = shutil.which(name)
-    version = None
-    supported = None
-    flags = None
+    result: dict[str, Any] = {
+        "path": None, "version": None, "headless_supported": None,
+        "config_dir_present": _config_present(name),
+        **{key: None for key in ops.extra_cache_keys},
+    }
     if path:
         path = os.path.abspath(path)
         match = _VERSION.search(_probe_output(path, ("--version",), home))
-        if match:
-            version = match.group(1)
+        version = match.group(1) if match else None
         help_text = _probe_output(path, ("--help",), home)
         supported = _supports_mode(name, help_text)
-        if name == "codex" and help_text:
-            if re.search(r"\bexec\b", help_text):
-                exec_help = _probe_output(path, ("exec", "--help"), home)
-                tokens = set(re.findall(r"[\w-]+", exec_help))
-                flags = [aliases[0] for aliases in CODEX_EXEC_FLAGS if tokens.intersection(aliases)]
-                supported = len(flags) == len(CODEX_EXEC_FLAGS) and {"workspace-write", "read-only"} <= tokens
-            else:
-                supported = False
-    result = {
-        "path": path, "version": version, "headless_supported": supported,
-        "config_dir_present": _config_present(name),
-    }
-    if name == "codex":
-        result["exec_flags"] = flags
+        if help_text and ops.probe_extra is not None:
+            supported, extra = ops.probe_extra(path, help_text, home, _probe_output)
+            result.update(extra)
+        result.update(path=path, version=version, headless_supported=supported)
     return result
 
 
@@ -104,7 +100,7 @@ def _read_cache(path: Path, ttl: float) -> dict[str, Any] | None:
         stamp = datetime.fromisoformat(cache["cached_at"])
         if stamp.tzinfo is None or not 0 <= time.time() - stamp.timestamp() < ttl:
             return None
-        for name in _MODES:
+        for name, ops in _PROBED_ADAPTERS.items():
             item = cache["agents"][name]
             binary = item["path"]
             if binary is not None and (not isinstance(binary, str) or Path(binary).name != name):
@@ -115,13 +111,8 @@ def _read_cache(path: Path, ttl: float) -> dict[str, Any] | None:
             for field in ("config_dir_present", "headless_supported"):
                 if item[field] is not None and not isinstance(item[field], bool):
                     return None
-            if name == "codex":
-                flags = item["exec_flags"]
-                known_flags = tuple(aliases[0] for aliases in CODEX_EXEC_FLAGS)
-                if flags is not None and (
-                    not isinstance(flags, list) or any(flag not in known_flags for flag in flags)
-                ):
-                    return None
+            if ops.validate_cache_extra is not None and not ops.validate_cache_extra(item):
+                return None
         return cache
     except (OSError, ValidationError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
@@ -138,7 +129,9 @@ def preflight(
     from_cache = cache is not None
     if cache is None:
         with tempfile.TemporaryDirectory() as home:
-            agents = {name: _probe(name, home) for name in _MODES}
+            with ThreadPoolExecutor(max_workers=len(_MODES)) as pool:
+                futures = {name: pool.submit(_probe, name, home) for name in _MODES}
+                agents = {name: futures[name].result() for name in _MODES}
         cache = {
             "cached_at": datetime.fromtimestamp(time.time(), timezone.utc).isoformat(),
             "agents": agents,
@@ -165,8 +158,8 @@ def preflight(
             "headless_mode": " ".join(mode),
             "headless_supported": item["headless_supported"],
         }
-        if name == "codex":
-            reports[name]["exec_flags"] = item.get("exec_flags")
+        for key in _PROBED_ADAPTERS[name].extra_cache_keys:
+            reports[name][key] = item.get(key)
     return {
         "cached_at": cache["cached_at"], "from_cache": from_cache, "ttl": ttl, "agents": reports,
         "adapters": {name: describe_adapter(name).to_dict() for name in ADAPTER_NAMES},

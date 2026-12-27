@@ -12,7 +12,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 from typing import Any
 
 try:  # POSIX advisory locks (released automatically by the kernel if the holder crashes).
@@ -29,9 +28,14 @@ from mao.db import MaoStore, _deserialize_worker
 from mao.errors import ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
 from mao.models import (
     ACTIVE_WORKER_STATUSES,
+    MAX_RECEIPT_FILE_BYTES,
     compute_worker_liveness,
+    dispatch_timestamp,
+    ensure_private_dir,
     inspect_worker_process,
     is_pid_alive,
+    open_regular_nofollow,
+    read_bounded_utf8_fd,
     utc_now_iso,
 )
 from mao.routing_data import _reject_secret_text, identifier, require
@@ -41,12 +45,18 @@ WORKTREE_STATUSES = ("creating", "active", "stale", "removing", "removed", "reco
 CLAIM_STATUSES = ("active", "released", "stale")
 _DEFAULT_GIT_TIMEOUT_SEC = 30.0
 _REMOTE_URL_RE = re.compile(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*://|[^/\s]+@[^/\s:]+:)")
+_GIT_BIN_CACHE: tuple[str, str] | None = None
 
 
 def _git_bin() -> str:
-    found = shutil.which("git")
+    global _GIT_BIN_CACHE
+    current_path = os.environ.get("PATH", os.defpath)
+    if _GIT_BIN_CACHE is not None and _GIT_BIN_CACHE[0] == current_path:
+        return _GIT_BIN_CACHE[1]
+    found = shutil.which("git", path=current_path)
     if not found:
         raise MaoError("git executable not found on PATH", details={"reason": "git_not_found"})
+    _GIT_BIN_CACHE = (current_path, found)
     return found
 
 
@@ -56,38 +66,45 @@ def _run_git(
     cwd: Path,
     timeout_sec: float = _DEFAULT_GIT_TIMEOUT_SEC,
 ) -> subprocess.CompletedProcess[str]:
-    """Run git with argv-only subprocess, no shell, timeout, and minimal credential-free env."""
+    """Run git with argv-only subprocess, no shell, timeout, and hardened config-free env."""
     git = _git_bin()
-    with tempfile.TemporaryDirectory(prefix="mao-git-") as tmp_home:
-        env = {
-            "PATH": os.environ.get("PATH", os.defpath),
-            "HOME": tmp_home,
-            "TMPDIR": tmp_home,
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "LC_ALL": "C",
-        }
-        try:
-            return subprocess.run(
-                [git, *args],
-                cwd=str(cwd),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise MaoError(
-                f"git command timed out after {timeout_sec}s",
-                details={"reason": "git_timeout", "timeout_sec": timeout_sec, "cmd": args[:2]},
-            ) from exc
-        except OSError as exc:
-            raise MaoError(
-                f"Failed to execute git: {exc}",
-                details={"reason": "git_exec_error"},
-            ) from exc
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": os.devnull,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ALLOW_PROTOCOL": "",
+        "LC_ALL": "C",
+    }
+    cmd = [
+        git,
+        "--no-optional-locks",
+        "--no-replace-objects",
+        "-c", "core.fsmonitor=false",
+        *args,
+    ]
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise MaoError(
+            f"git command timed out after {timeout_sec}s",
+            details={"reason": "git_timeout", "timeout_sec": timeout_sec, "cmd": args[:2]},
+        ) from exc
+    except OSError as exc:
+        raise MaoError(
+            f"Failed to execute git: {exc}",
+            details={"reason": "git_exec_error"},
+        ) from exc
 
 
 def _reject_remote_repo_path(repo_path: str) -> None:
@@ -149,29 +166,20 @@ def _validate_local_git_repo(repo_path: str) -> tuple[Path, Path]:
             details={"reason": "repo_not_found", "path": repo_path},
         )
     repo_resolved = expanded.resolve(strict=True)
-    inside = _run_git(["rev-parse", "--is-inside-work-tree"], cwd=repo_resolved)
-    if inside.returncode != 0 or inside.stdout.strip() != "true":
+    rp_res = _run_git(
+        ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-common-dir"],
+        cwd=repo_resolved,
+    )
+    rp_lines = rp_res.stdout.splitlines() if rp_res.returncode == 0 else []
+    if len(rp_lines) != 3 or rp_lines[0].strip() != "true" or not rp_lines[1].strip() or not rp_lines[2].strip():
         raise ValidationError(
             f"Path is not a local git working tree: {repo_resolved}",
             details={"reason": "not_git_repo", "path": str(repo_resolved)},
         )
-    top_res = _run_git(["rev-parse", "--show-toplevel"], cwd=repo_resolved)
-    if top_res.returncode != 0 or not top_res.stdout.strip():
-        raise ValidationError(
-            f"Could not resolve git repository top-level for {repo_resolved}",
-            details={"reason": "not_git_repo", "path": str(repo_resolved)},
-        )
-    repo_top = Path(top_res.stdout.strip()).resolve(strict=True)
-
-    common_res = _run_git(["rev-parse", "--git-common-dir"], cwd=repo_top)
-    if common_res.returncode != 0 or not common_res.stdout.strip():
-        raise ValidationError(
-            f"Could not resolve git common directory for {repo_top}",
-            details={"reason": "not_git_repo", "path": str(repo_top)},
-        )
-    raw_common = Path(common_res.stdout.strip())
+    repo_top = Path(rp_lines[1].strip()).resolve(strict=True)
+    raw_common = Path(rp_lines[2].strip())
     if not raw_common.is_absolute():
-        raw_common = repo_top / raw_common
+        raw_common = repo_resolved / raw_common
     git_common_dir = raw_common.resolve(strict=True)
     return repo_top, git_common_dir
 
@@ -526,7 +534,7 @@ class _WorktreeOperationLock:
         self._fd: int | None = None
 
     def __enter__(self) -> "_WorktreeOperationLock":
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self._path.parent, reject_symlink=True)
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(str(self._path), flags, 0o600)
         try:
@@ -635,32 +643,23 @@ def verify_worktree_identity(
             details={"reason": "worktree_identity_mismatch", "worktree_id": wt_id, "path": wt_path_str},
         )
 
-    inside = _run_git(["rev-parse", "--is-inside-work-tree"], cwd=wt_resolved)
-    if inside.returncode != 0 or inside.stdout.strip() != "true":
+    rp_res = _run_git(
+        ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-common-dir"],
+        cwd=wt_resolved,
+    )
+    rp_lines = rp_res.stdout.splitlines() if rp_res.returncode == 0 else []
+    if len(rp_lines) != 3 or rp_lines[0].strip() != "true" or not rp_lines[1].strip() or not rp_lines[2].strip():
         raise SafetyError(
             f"Registered worktree {wt_id!r} is no longer a valid git working tree",
             details={"reason": "worktree_identity_mismatch", "worktree_id": wt_id},
         )
-    top_res = _run_git(["rev-parse", "--show-toplevel"], cwd=wt_resolved)
-    if top_res.returncode != 0 or not top_res.stdout.strip():
-        raise SafetyError(
-            f"Could not resolve git top-level for worktree {wt_id!r}",
-            details={"reason": "worktree_identity_mismatch", "worktree_id": wt_id},
-        )
-    actual_top = Path(top_res.stdout.strip()).resolve(strict=True)
+    actual_top = Path(rp_lines[1].strip()).resolve(strict=True)
     if actual_top != wt_resolved:
         raise SafetyError(
             f"Worktree {wt_id!r} top-level mismatch: expected {wt_resolved}, got {actual_top}",
             details={"reason": "worktree_identity_mismatch", "worktree_id": wt_id},
         )
-
-    common_res = _run_git(["rev-parse", "--git-common-dir"], cwd=wt_resolved)
-    if common_res.returncode != 0 or not common_res.stdout.strip():
-        raise SafetyError(
-            f"Could not resolve git common directory for worktree {wt_id!r}",
-            details={"reason": "worktree_identity_mismatch", "worktree_id": wt_id},
-        )
-    raw_common = Path(common_res.stdout.strip())
+    raw_common = Path(rp_lines[2].strip())
     if not raw_common.is_absolute():
         raw_common = wt_resolved / raw_common
     actual_common = raw_common.resolve(strict=True)
@@ -702,10 +701,12 @@ def verify_worktree_identity(
             details={"reason": "worktree_identity_mismatch", "worktree_id": wt_id},
         )
     try:
-        back_raw = (actual_git_dir / "gitdir").read_text(encoding="utf-8")
+        gitdir_file = actual_git_dir / "gitdir"
+        back_fd = open_regular_nofollow(gitdir_file, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        back_raw = read_bounded_utf8_fd(back_fd, max_bytes=MAX_RECEIPT_FILE_BYTES, path=gitdir_file)
         back_pointer = _resolve_git_path(back_raw, base=actual_git_dir)
         own_link = dot_git.resolve(strict=True)
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, ValidationError) as exc:
         raise SafetyError(
             f"Worktree {wt_id!r} admin directory back-pointer is unreadable",
             details={"reason": "worktree_identity_mismatch", "worktree_id": wt_id},
@@ -766,6 +767,14 @@ def _assert_bound_worker_exited(
     if bound_disp is None:
         return
     wrow = conn.execute("SELECT * FROM workers WHERE dispatch_id = ?", (bound_disp,)).fetchone()
+    _assert_worker_row_exited(wrow, worktree_id=worktree_id)
+
+
+def _assert_worker_row_exited(
+    wrow: sqlite3.Row | None,
+    *,
+    worktree_id: str,
+) -> None:
     if wrow is None:
         return
     worker = _deserialize_worker(wrow)
@@ -1055,7 +1064,7 @@ def _create_worktree_locked(
                 conn.execute(
                     "UPDATE worktrees SET status = 'reconcile_needed', updated_at = ? "
                     "WHERE worktree_id = ? AND status = 'creating'",
-                    (utc_now_iso(), wt_id),
+                    (dispatch_timestamp(), wt_id),
                 )
         except Exception:
             pass
@@ -1114,7 +1123,7 @@ def _create_worktree_locked(
 
     observed_status: str | None = None
     try:
-        done_now = utc_now_iso()
+        done_now = dispatch_timestamp()
         with store._connect(write=True) as conn:
             cur = conn.execute(
                 "UPDATE worktrees SET status = 'active', updated_at = ? "
@@ -1173,7 +1182,75 @@ def list_worktrees(
             f"SELECT * FROM worktrees{where} ORDER BY created_at DESC, rowid DESC",
             tuple(params),
         ).fetchall()
-        return [_hydrate_worktree_conn(conn, r) for r in rows]
+        if not rows:
+            return []
+        wt_ids = [str(r["worktree_id"]) for r in rows]
+        active_by_wt: dict[str, dict[str, Any]] = {}
+        stale_by_wt: dict[str, dict[str, Any]] = {}
+        disp_ids: list[str] = []
+        for start in range(0, len(wt_ids), 500):
+            chunk = wt_ids[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            for crow in conn.execute(
+                f"SELECT * FROM worktree_claims WHERE worktree_id IN ({ph}) "
+                "AND status IN ('active', 'stale') ORDER BY claim_id DESC",
+                tuple(chunk),
+            ).fetchall():
+                c_wt = str(crow["worktree_id"])
+                c_dict = _deserialize_claim(crow)
+                if crow["status"] == "active" and c_wt not in active_by_wt:
+                    active_by_wt[c_wt] = c_dict
+                    if c_dict["owner_dispatch_id"] is not None:
+                        disp_ids.append(c_dict["owner_dispatch_id"])
+                elif crow["status"] == "stale" and c_wt not in stale_by_wt:
+                    stale_by_wt[c_wt] = c_dict
+                    if c_dict["owner_dispatch_id"] is not None:
+                        disp_ids.append(c_dict["owner_dispatch_id"])
+        worker_status_by_disp: dict[str, str] = {}
+        unique_disps = list(dict.fromkeys(disp_ids))
+        for start in range(0, len(unique_disps), 500):
+            chunk = unique_disps[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            for wrow in conn.execute(
+                f"SELECT dispatch_id, status FROM workers WHERE dispatch_id IN ({ph})",
+                tuple(chunk),
+            ).fetchall():
+                worker_status_by_disp[str(wrow["dispatch_id"])] = str(wrow["status"])
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            wt_id = str(row["worktree_id"])
+            active_claim = active_by_wt.get(wt_id)
+            stale_claim = stale_by_wt.get(wt_id)
+            ref_claim = active_claim or stale_claim
+            owner_worker_status = (
+                worker_status_by_disp.get(ref_claim["owner_dispatch_id"])
+                if ref_claim is not None and ref_claim["owner_dispatch_id"] is not None
+                else None
+            )
+            results.append(
+                {
+                    "worktree_id": wt_id,
+                    "repo_root": row["repo_root"],
+                    "git_common_dir": row["git_common_dir"],
+                    "worktree_path": row["worktree_path"],
+                    "branch": row["branch"],
+                    "base_ref": row["base_ref"],
+                    "base_commit": row["base_commit"],
+                    "host": row["host"],
+                    "status": row["status"],
+                    "reconcile_required": row["status"] in ("creating", "removing", "reconcile_needed"),
+                    "retained": bool(row["retained"]),
+                    "retain_reason": row["retain_reason"],
+                    "path_exists": _is_real_dir_nofollow(row["worktree_path"]),
+                    "active_claim": active_claim,
+                    "stale_claim": stale_claim,
+                    "owner_worker_status": owner_worker_status,
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "removed_at": row["removed_at"],
+                }
+            )
+        return results
 
 
 def _validate_owner_args(
@@ -1228,7 +1305,27 @@ def claim_worktree_conn(
         )
     # W3: Revalidate no-follow path, Git registration, common directory, and branch before claiming.
     verify_worktree_identity(wt_row, require_branch_match=True)
+    return _insert_worktree_claim_conn(
+        store,
+        conn,
+        wt_row,
+        wt_id,
+        task_id=task_id,
+        dispatch_id=dispatch_id,
+        principal_id=principal_id,
+    )
 
+
+def _insert_worktree_claim_conn(
+    store: MaoStore,
+    conn: sqlite3.Connection,
+    wt_row: sqlite3.Row,
+    wt_id: str,
+    *,
+    task_id: str | None = None,
+    dispatch_id: str | None = None,
+    principal_id: str | None = None,
+) -> dict[str, Any]:
     clean_task, clean_disp, clean_principal, owner_key = _validate_owner_args(
         store, conn, task_id=task_id, dispatch_id=dispatch_id, principal_id=principal_id
     )
@@ -1297,11 +1394,43 @@ def claim_worktree(
 ) -> dict[str, Any]:
     """Claim single-writer ownership of a registered local worktree."""
     _coordinator_only()
+    wt_id = identifier(worktree_id, "worktree_id")
+    # Run Git identity verification outside SQLite's BEGIN IMMEDIATE write lock.
+    with store._connect(write=False) as conn:
+        wt_row = conn.execute("SELECT * FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone()
+        if wt_row is None:
+            raise NotFoundError(f"Worktree not found: {wt_id!r}")
+        if wt_row["status"] != "active":
+            raise ConflictError(
+                f"Cannot claim worktree {wt_id!r} in status {wt_row['status']!r}",
+                details={"reason": f"worktree_{wt_row['status']}", "worktree_id": wt_id},
+            )
+        wt_snapshot = dict(wt_row)
+    verify_worktree_identity(wt_snapshot, require_branch_match=True)
+
     with store._connect(write=True) as conn:
-        return claim_worktree_conn(
+        wt_row = conn.execute("SELECT * FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone()
+        if wt_row is None:
+            raise NotFoundError(f"Worktree not found: {wt_id!r}")
+        if wt_row["status"] != "active":
+            raise ConflictError(
+                f"Cannot claim worktree {wt_id!r} in status {wt_row['status']!r}",
+                details={"reason": f"worktree_{wt_row['status']}", "worktree_id": wt_id},
+            )
+        if (
+            wt_row["worktree_path"] != wt_snapshot["worktree_path"]
+            or wt_row["git_common_dir"] != wt_snapshot["git_common_dir"]
+            or wt_row["branch"] != wt_snapshot["branch"]
+        ):
+            raise ConflictError(
+                f"Worktree {wt_id!r} changed during identity verification; retry claim",
+                details={"reason": "concurrent_modification", "worktree_id": wt_id},
+            )
+        return _insert_worktree_claim_conn(
             store,
             conn,
-            worktree_id,
+            wt_row,
+            wt_id,
             task_id=task_id,
             dispatch_id=dispatch_id,
             principal_id=principal_id,
@@ -1324,6 +1453,26 @@ def release_worktree(
     if not isinstance(reason, str):
         raise ValidationError("reason must be a string")
     _reject_secret_text(reason, "reason")
+
+    # Inspect bound worker OS liveness outside SQLite's BEGIN IMMEDIATE write lock.
+    with store._connect(write=False) as conn:
+        pre_wt = conn.execute("SELECT * FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone()
+        if pre_wt is None:
+            raise NotFoundError(f"Worktree not found: {wt_id!r}")
+        pre_unreleased = conn.execute(
+            "SELECT * FROM worktree_claims WHERE worktree_id = ? AND status IN ('active', 'stale') "
+            "ORDER BY claim_id DESC LIMIT 1",
+            (wt_id,),
+        ).fetchone()
+        pre_claim_id = pre_unreleased["claim_id"] if pre_unreleased is not None else None
+        pre_bound_disp = pre_unreleased["owner_dispatch_id"] if pre_unreleased is not None else None
+        pre_worker_row = (
+            conn.execute("SELECT * FROM workers WHERE dispatch_id = ?", (pre_bound_disp,)).fetchone()
+            if pre_bound_disp is not None
+            else None
+        )
+    if pre_unreleased is not None:
+        _assert_worker_row_exited(pre_worker_row, worktree_id=wt_id)
 
     with store._connect(write=True) as conn:
         wt_row = conn.execute("SELECT * FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone()
@@ -1353,8 +1502,27 @@ def release_worktree(
                 details={"reason": "no_active_claim", "worktree_id": wt_id},
             )
 
-        # W1: Apply worker liveness and termination checks on EVERY bound claim release (including matching-owner and after mark-stale).
-        _assert_bound_worker_exited(conn, unreleased, worktree_id=wt_id)
+        # W1: If the claim or bound worker changed since the lock-free OS check, re-verify or fail fast.
+        if unreleased["claim_id"] != pre_claim_id or unreleased["owner_dispatch_id"] != pre_bound_disp:
+            _assert_bound_worker_exited(conn, unreleased, worktree_id=wt_id)
+        elif pre_bound_disp is not None:
+            curr_wrow = conn.execute(
+                "SELECT * FROM workers WHERE dispatch_id = ?", (pre_bound_disp,)
+            ).fetchone()
+            if (
+                curr_wrow is None
+                if pre_worker_row is None
+                else (
+                    curr_wrow is None
+                    or curr_wrow["status"] != pre_worker_row["status"]
+                    or curr_wrow["pid"] != pre_worker_row["pid"]
+                    or curr_wrow["pgid"] != pre_worker_row["pgid"]
+                    or curr_wrow["termination_pending"] != pre_worker_row["termination_pending"]
+                    or curr_wrow["exit_confirmed_at"] != pre_worker_row["exit_confirmed_at"]
+                    or curr_wrow["process_start_token"] != pre_worker_row["process_start_token"]
+                )
+            ):
+                _assert_worker_row_exited(curr_wrow, worktree_id=wt_id)
 
         if release_stale:
             require(bool(reason.strip()), "--reason is required when releasing a stale claim via --stale")
@@ -1419,7 +1587,7 @@ def mark_worktree_stale(store: MaoStore, worktree_id: str, *, reason: str) -> di
     require(isinstance(reason, str) and reason.strip(), "reason must be non-empty")
     _reject_secret_text(reason, "reason")
 
-    now = utc_now_iso()
+    now = dispatch_timestamp()
     with store._connect(write=True) as conn:
         wt_row = conn.execute("SELECT * FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone()
         if wt_row is None:
@@ -1459,7 +1627,7 @@ def retain_worktree(
     if not clear:
         require(bool(reason.strip()), "--reason is required when marking a worktree retained")
 
-    now = utc_now_iso()
+    now = dispatch_timestamp()
     with store._connect(write=True) as conn:
         wt_row = conn.execute("SELECT * FROM worktrees WHERE worktree_id = ?", (wt_id,)).fetchone()
         if wt_row is None:
@@ -1747,7 +1915,7 @@ def _reconcile_worktree_locked(store: MaoStore, wt_id: str) -> dict[str, Any]:
     git_wts = _list_git_worktrees(repo_top)
     in_git = any(w.get("path") == str(wt_path) for w in git_wts)
     on_disk = os.path.lexists(str(wt_path))
-    now = utc_now_iso()
+    now = dispatch_timestamp()
 
     if not in_git and not on_disk:
         removed_deliveries = store.cleanup_workspace_deliveries(str(wt_path), wt_snapshot["git_common_dir"])

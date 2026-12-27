@@ -9,12 +9,12 @@ import time
 from mao import registry
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
-from mao.errors import BlockedError, ConflictError, MaoError, NotFoundError, SafetyError, ValidationError
+from mao.errors import BlockedError, MaoError, NotFoundError, SafetyError, ValidationError
 from mao.orchestration.automation_io import Journal, atomic_json, atomic_text, codex_log_usage, read_json, read_text, session_lock
 from mao.orchestration.context import MAX_CATALOG_ITEMS, SENSITIVITY, build_context, validate_catalog, write_bundle
 from mao.orchestration.feedback import EVIDENCE_EXAMPLE, inspect_feedback
 from mao.orchestration.live import (
-    METADATA_KEY, advance_workflow, final_failure_id, load_bundle, observe_workflow, reconcile_workflow,
+    advance_workflow, final_failure_id, load_bundle, observe_workflow, reconcile_workflow,
     register_workflow, stage_revision_approval, validate_assignments,
 )
 from mao.orchestration.planning import create_plan, planner_request, revise_plan, validate_node
@@ -190,15 +190,21 @@ class Coordinator:
             name = names[position]
             if name in selected:
                 return search(position + 1)
+            failed_principals: set[str] = set()
             for candidate in candidates[name]:
+                pid = candidate["principal_id"]
+                if pid in failed_principals:
+                    continue
                 selected[name] = candidate
                 principals = {node["id"]: selected.get(node["id"], {}).get("principal_id") for node in plan["nodes"]}
                 try:
                     validate_principals(plan, principals)
                 except ValidationError:
+                    failed_principals.add(pid)
                     continue
                 if search(position + 1):
                     return True
+                failed_principals.add(pid)
             selected.pop(name, None)
             return False
 
@@ -647,6 +653,10 @@ class Coordinator:
             self.source.check_original()
         sampled = False
         for dispatch_id, reservation in self.journal.data["workers"].items():
+            if reservation.get("pool_released") is True and (
+                "usage" in reservation or reservation.get("adapter") not in (None, "codex")
+            ):
+                continue
             try:
                 dispatch = self.store.get_dispatch(dispatch_id)
             except NotFoundError:
@@ -656,7 +666,11 @@ class Coordinator:
                 raise
             worker = dispatch.get("worker")
             if worker and worker["exit_confirmed_at"] and not worker["termination_pending"]:
-                self.store.release_pool(reservation["pool_id"], reservation["reservation"])
+                if not reservation.get("pool_released"):
+                    self.store.release_pool(reservation["pool_id"], reservation["reservation"])
+                    reservation["pool_released"] = True
+                    reservation["adapter"] = worker["adapter"]
+                    sampled = True
                 if worker["adapter"] == "codex" and "usage" not in reservation:
                     reservation["usage"] = {
                         "dispatch_id": dispatch_id, "node_id": reservation.get("node_id"),

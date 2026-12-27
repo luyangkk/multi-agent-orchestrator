@@ -160,15 +160,22 @@ def build_context(plan: dict, node_id: str, catalog: dict, snapshot: dict | None
     pinned.sort(key=lambda item: item["id"])
     optional.sort(key=lambda item: (-item["priority"], item["id"]))
     budget = plan["contract"]["budget"]["context_chars"] - plan["contract"]["budget"]["reserved_output_chars"]
+    prefix = _brief_prefix(plan, node, missing)
     included = pinned.copy()
-    require(len(_brief(plan, node, included, missing)) <= budget,
+    included_json = json.dumps(included, ensure_ascii=False, sort_keys=True, indent=2)
+    current_len = len(prefix) + len(included_json) + 1
+    require(current_len <= budget,
             "Pinned contract or required evidence exceeds the context budget; do not silently truncate it")
     for item in optional:
-        if len(_brief(plan, node, included + [item], missing)) <= budget:
+        rendered_item = json.dumps([item], ensure_ascii=False, sort_keys=True, indent=2)
+        # Adding an item to "[]" or "[...]" always increases JSON length by len(entry) + 2.
+        delta = len(rendered_item) - 2
+        if current_len + delta <= budget:
             included.append(item)
+            current_len += delta
         else:
             omitted.append({"id": item["id"], "reason": "context_budget", "source": item["source"]})
-    brief = _brief(plan, node, included, missing)
+    brief = prefix + json.dumps(included, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     omitted.sort(key=lambda item: (item["id"], item["reason"]))
     result = {
         "advisory_only": True, "plan_digest": plan["plan_digest"], "node_id": node_id,

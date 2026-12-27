@@ -486,6 +486,7 @@ def _aggregate_internal(
     wave_id: str = "default",
     window_days: int = DEFAULT_WINDOW_DAYS,
     as_of: str | None = None,
+    include_resources: bool = True,
 ) -> dict[str, Any]:
     identifier(wave_id, "wave_id")
     since_dt, as_of_dt, since_iso, as_of_iso = _resolve_window(window_days, as_of)
@@ -568,31 +569,34 @@ def _aggregate_internal(
     failed_reviews: dict[str, list[sqlite3.Row]] = defaultdict(list)
     if dispatch_ids:
         ordered_disps = sorted(dispatch_ids)
-        placeholders = ",".join("?" for _ in ordered_disps)
-        for lrow in conn.execute(
-            f"SELECT * FROM failure_ledger WHERE dispatch_id IN ({placeholders}) ORDER BY entry_id ASC",
-            tuple(ordered_disps),
-        ):
-            ledger_by_dispatch[lrow["dispatch_id"]].append(dict(lrow))
-        for review in conn.execute(
-            f"SELECT dispatch_id, check_id, created_at FROM reviews "
-            f"WHERE verdict = 'fail' AND dispatch_id IN ({placeholders})",
-            tuple(ordered_disps),
-        ):
-            failed_reviews[review["dispatch_id"]].append(review)
-        for prow in conn.execute(
-            f"SELECT dispatch_id, unit_id, effort, suite_version, suite_sha256, case_id, dimension, "
-            f"task_family, role, attribution_id, quality_outcome, exclusion_reason, is_duplicate_case, evaluated_at "
-            f"FROM probe_results WHERE dispatch_id IN ({placeholders}) ORDER BY probe_result_id ASC",
-            tuple(ordered_disps),
-        ):
-            did_key = str(prow["dispatch_id"])
-            if did_key in probe_by_dispatch:
-                raise ConflictError(
-                    f"Corrupt probe state: multiple probe_results rows bound to dispatch {did_key!r}",
-                    details={"reason": "multiple_probe_cases_per_dispatch", "dispatch_id": did_key},
-                )
-            probe_by_dispatch[did_key] = dict(prow)
+        for start in range(0, len(ordered_disps), 500):
+            chunk = ordered_disps[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            tup = tuple(chunk)
+            for lrow in conn.execute(
+                f"SELECT * FROM failure_ledger WHERE dispatch_id IN ({placeholders}) ORDER BY entry_id ASC",
+                tup,
+            ):
+                ledger_by_dispatch[lrow["dispatch_id"]].append(dict(lrow))
+            for review in conn.execute(
+                f"SELECT dispatch_id, check_id, created_at FROM reviews "
+                f"WHERE verdict = 'fail' AND dispatch_id IN ({placeholders})",
+                tup,
+            ):
+                failed_reviews[review["dispatch_id"]].append(review)
+            for prow in conn.execute(
+                f"SELECT dispatch_id, unit_id, effort, suite_version, suite_sha256, case_id, dimension, "
+                f"task_family, role, attribution_id, quality_outcome, exclusion_reason, is_duplicate_case, evaluated_at "
+                f"FROM probe_results WHERE dispatch_id IN ({placeholders}) ORDER BY probe_result_id ASC",
+                tup,
+            ):
+                did_key = str(prow["dispatch_id"])
+                if did_key in probe_by_dispatch:
+                    raise ConflictError(
+                        f"Corrupt probe state: multiple probe_results rows bound to dispatch {did_key!r}",
+                        details={"reason": "multiple_probe_cases_per_dispatch", "dispatch_id": did_key},
+                    )
+                probe_by_dispatch[did_key] = dict(prow)
 
     evidence_by_dispatch: dict[str, _DispatchEvidence | None] = {}
     for row in attr_rows:
@@ -690,7 +694,9 @@ def _aggregate_internal(
         if cat in ("verified", "refuted"):
             _record_quality_sample(bucket, row, probe_info, success=(cat == "verified"))
         else:
-            bucket["excluded"][cat] += 1
+            if cat == "retry":
+                cat = "retries"
+            bucket["excluded"][cat] = bucket["excluded"].get(cat, 0) + 1
 
     # --- 2. Compliance aggregation (deduplicated per dispatch within stratum) ---
     comp_seen: dict[tuple[str, str, str, str, str], sqlite3.Row] = {}
@@ -797,114 +803,120 @@ def _aggregate_internal(
         )
 
     # --- 4. Resource (pool-level) & Node health (node-level), completely separate from quality ---
-    dispatch_to_unit: dict[str, str] = {}
-    for row in conn.execute("SELECT dispatch_id, unit_id FROM dispatch_evidence ORDER BY attribution_id ASC"):
-        dispatch_to_unit.setdefault(row["dispatch_id"], row["unit_id"])
-    worker_host_adapter: dict[str, tuple[str, str]] = {}
-    inferred_failures: dict[str, str] = {}
-    for worker in conn.execute(
-        "SELECT w.dispatch_id, w.host, w.adapter, w.status AS w_status, "
-        "w.termination_reason AS w_termination_reason, w.ended_at "
-        "FROM workers w"
-    ):
-        disp_id = worker["dispatch_id"]
-        worker_host_adapter[disp_id] = (worker["host"], worker["adapter"])
-        if _in_range(_parse_ts(worker["ended_at"]), since_dt, as_of_dt):
-            failure = _worker_failure(worker)
-            if failure:
-                inferred_failures[disp_id] = failure
-
     pool_quota: dict[str, int] = defaultdict(int)
     pool_truncation: dict[str, int] = defaultdict(int)
     node_infra: dict[str, int] = defaultdict(int)
     unattributed_signals: dict[str, int] = defaultdict(int)
-
-    def _count_resource_signal(disp_id: str | None, fclass: str) -> None:
-        u_id = dispatch_to_unit.get(disp_id) if disp_id else None
-        unit_info = units_meta.get(u_id) if u_id else None
-
-        if fclass == "QUOTA":
-            if unit_info is not None:
-                pool_quota[unit_info["pool_id"]] += 1
-            else:
-                unattributed_signals["QUOTA"] += 1
-        elif fclass == "TRUNCATION":
-            if unit_info is not None:
-                pool_truncation[unit_info["pool_id"]] += 1
-            else:
-                unattributed_signals["TRUNCATION"] += 1
-        elif fclass == "INFRA":
-            if unit_info is not None:
-                node_infra[unit_info["node_id"]] += 1
-            elif disp_id and disp_id in worker_host_adapter:
-                host, adapter = worker_host_adapter[disp_id]
-                node_infra[f"{host}:{adapter}"] += 1
-            else:
-                unattributed_signals["INFRA"] += 1
-        elif disp_id is None:
-            unattributed_signals[fclass] += 1
-
-    for lrow in conn.execute("SELECT * FROM failure_ledger ORDER BY entry_id ASC"):
-        if not _in_range(_parse_ts(lrow["created_at"]), since_dt, as_of_dt):
-            continue
-        disp_id = lrow["dispatch_id"]
-        fclass = lrow["failure_class"]
-        if disp_id is not None and fclass in _OPERATIONAL_FAILURE_CLASSES:
-            inferred_failures.pop(disp_id, None)
-        _count_resource_signal(disp_id, fclass)
-    # Worker exits can predate operational ledger recording or have no entry at all.
-    for disp_id, fclass in inferred_failures.items():
-        _count_resource_signal(disp_id, fclass)
-
     resource_list: list[dict[str, Any]] = []
-    for prow in conn.execute(MaoStore._POOL_QUERY + " ORDER BY p.pool_id ASC"):
-        pid = prow["pool_id"]
-        wave_used = conn.execute(
-            "SELECT COALESCE(SUM(units), 0) FROM pool_reservations WHERE pool_id = ? AND wave_id = ?",
-            (pid, wave_id),
-        ).fetchone()[0]
-        cool_until = prow["cooldown_until"]
-        cooling_down = bool(cool_until and _parse_ts(cool_until) > as_of_dt)
-        resource_list.append(
-            {
-                "pool_id": pid,
-                "max_lanes": prow["max_lanes"],
-                "active_units": prow["active_units"],
-                "per_wave_cap": prow["per_wave_cap"],
-                "wave_id": wave_id,
-                "wave_used": int(wave_used),
-                "scarcity": prow["scarcity"],
-                "reserve_floor": prow["reserve_floor"],
-                "cooldown_until": cool_until,
-                "cooling_down": cooling_down,
-                "quota_failures": int(pool_quota.get(pid, 0)),
-                "truncation_failures": int(pool_truncation.get(pid, 0)),
-            }
-        )
-
     node_health_list: list[dict[str, Any]] = []
-    seen_nodes: set[str] = set()
-    for nid in sorted(nodes_meta):
-        seen_nodes.add(nid)
-        ninfo = nodes_meta[nid]
-        node_health_list.append(
-            {
-                "node_id": nid,
-                "host": ninfo["host"],
-                "harness": ninfo["harness"],
-                "infra_failures": int(node_infra.get(nid, 0)),
-            }
-        )
-    for nid in sorted(set(node_infra) - seen_nodes):
-        host, _, harness = nid.partition(":")
-        node_health_list.append(
-            {
-                "node_id": nid,
-                "host": host,
-                "harness": harness or "unknown",
-                "infra_failures": int(node_infra[nid]),
-            }
-        )
+
+    if include_resources:
+        dispatch_to_unit: dict[str, str] = {}
+        for row in conn.execute("SELECT dispatch_id, unit_id FROM dispatch_evidence ORDER BY attribution_id ASC"):
+            dispatch_to_unit.setdefault(row["dispatch_id"], row["unit_id"])
+        worker_host_adapter: dict[str, tuple[str, str]] = {}
+        inferred_failures: dict[str, str] = {}
+        for worker in conn.execute(
+            "SELECT w.dispatch_id, w.host, w.adapter, w.status AS w_status, "
+            "w.termination_reason AS w_termination_reason, w.ended_at "
+            "FROM workers w"
+        ):
+            disp_id = worker["dispatch_id"]
+            worker_host_adapter[disp_id] = (worker["host"], worker["adapter"])
+            if _in_range(_parse_ts(worker["ended_at"]), since_dt, as_of_dt):
+                failure = _worker_failure(worker)
+                if failure:
+                    inferred_failures[disp_id] = failure
+
+        def _count_resource_signal(disp_id: str | None, fclass: str) -> None:
+            u_id = dispatch_to_unit.get(disp_id) if disp_id else None
+            unit_info = units_meta.get(u_id) if u_id else None
+
+            if fclass == "QUOTA":
+                if unit_info is not None:
+                    pool_quota[unit_info["pool_id"]] += 1
+                else:
+                    unattributed_signals["QUOTA"] += 1
+            elif fclass == "TRUNCATION":
+                if unit_info is not None:
+                    pool_truncation[unit_info["pool_id"]] += 1
+                else:
+                    unattributed_signals["TRUNCATION"] += 1
+            elif fclass == "INFRA":
+                if unit_info is not None:
+                    node_infra[unit_info["node_id"]] += 1
+                elif disp_id and disp_id in worker_host_adapter:
+                    host, adapter = worker_host_adapter[disp_id]
+                    node_infra[f"{host}:{adapter}"] += 1
+                else:
+                    unattributed_signals["INFRA"] += 1
+            elif disp_id is None:
+                unattributed_signals[fclass] += 1
+
+        for lrow in conn.execute("SELECT * FROM failure_ledger ORDER BY entry_id ASC"):
+            if not _in_range(_parse_ts(lrow["created_at"]), since_dt, as_of_dt):
+                continue
+            disp_id = lrow["dispatch_id"]
+            fclass = lrow["failure_class"]
+            if disp_id is not None and fclass in _OPERATIONAL_FAILURE_CLASSES:
+                inferred_failures.pop(disp_id, None)
+            _count_resource_signal(disp_id, fclass)
+        # Worker exits can predate operational ledger recording or have no entry at all.
+        for disp_id, fclass in inferred_failures.items():
+            _count_resource_signal(disp_id, fclass)
+
+        wave_used_by_pool = {
+            str(r[0]): int(r[1])
+            for r in conn.execute(
+                "SELECT pool_id, COALESCE(SUM(units), 0) FROM pool_reservations "
+                "WHERE wave_id = ? GROUP BY pool_id",
+                (wave_id,),
+            ).fetchall()
+        }
+        for prow in conn.execute(MaoStore._POOL_QUERY + " ORDER BY p.pool_id ASC"):
+            pid = prow["pool_id"]
+            wave_used = wave_used_by_pool.get(pid, 0)
+            cool_until = prow["cooldown_until"]
+            cooling_down = bool(cool_until and _parse_ts(cool_until) > as_of_dt)
+            resource_list.append(
+                {
+                    "pool_id": pid,
+                    "max_lanes": prow["max_lanes"],
+                    "active_units": prow["active_units"],
+                    "per_wave_cap": prow["per_wave_cap"],
+                    "wave_id": wave_id,
+                    "wave_used": int(wave_used),
+                    "scarcity": prow["scarcity"],
+                    "reserve_floor": prow["reserve_floor"],
+                    "cooldown_until": cool_until,
+                    "cooling_down": cooling_down,
+                    "quota_failures": int(pool_quota.get(pid, 0)),
+                    "truncation_failures": int(pool_truncation.get(pid, 0)),
+                }
+            )
+
+        seen_nodes: set[str] = set()
+        for nid in sorted(nodes_meta):
+            seen_nodes.add(nid)
+            ninfo = nodes_meta[nid]
+            node_health_list.append(
+                {
+                    "node_id": nid,
+                    "host": ninfo["host"],
+                    "harness": ninfo["harness"],
+                    "infra_failures": int(node_infra.get(nid, 0)),
+                }
+            )
+        for nid in sorted(set(node_infra) - seen_nodes):
+            host, _, harness = nid.partition(":")
+            node_health_list.append(
+                {
+                    "node_id": nid,
+                    "host": host,
+                    "harness": harness or "unknown",
+                    "infra_failures": int(node_infra[nid]),
+                }
+            )
 
     # --- Format output sections deterministically ---
     ord_n, ord_l = BASE_GATES["normal"]
@@ -1017,6 +1029,7 @@ def compute_stats(
     wave_id: str = "default",
     window_days: int = DEFAULT_WINDOW_DAYS,
     as_of: str | None = None,
+    include_resources: bool = True,
 ) -> dict[str, Any]:
     """Compute stratified posterior quality, compliance, delivery, and resource statistics."""
     with store._connect() as conn:
@@ -1034,6 +1047,7 @@ def compute_stats(
             wave_id=wave_id,
             window_days=window_days,
             as_of=as_of,
+            include_resources=include_resources,
         )
     raw.pop("_quality_strata", None)
     raw.pop("_deliv_raw_by_unit_effort", None)
@@ -1091,6 +1105,7 @@ def export_evidence(
             cli_version=cli_version,
             window_days=window_days,
             as_of=as_of,
+            include_resources=False,
         )
 
     evidence: dict[str, dict[str, dict[str, Any]]] = {}

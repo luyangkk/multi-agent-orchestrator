@@ -72,7 +72,7 @@ def _read_text(path: Path) -> str:
 
 def _absolute_remote_path(value: str, label: str) -> str:
     path = PurePosixPath(value)
-    if path.anchor != "/" or not path.name or ".." in path.parts or any(ord(ch) < 32 for ch in value):
+    if path.anchor != "/" or not path.name or ".." in path.parts or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValidationError(f"{label} requires an absolute remote path")
     return str(path)
 
@@ -171,9 +171,9 @@ def start_ssh_dispatch(
             f"\x00dispatch.ssh.execution:{dispatch_id}", "dispatch.ssh.execution", link["binding"], lambda: execution,
         )
         link.update(recorded)
-    with store._connect(write=True) as conn:
+    with store._connect(write=False) as conn:
         _check_origin(store, conn, dispatch_id, accepting=True)
-        return _exchange(link, "start")
+    return _exchange(link, "start")
 
 
 def _exchange(link: dict[str, Any], operation: str, **params: Any) -> dict[str, Any]:
@@ -183,6 +183,7 @@ def _exchange(link: dict[str, Any], operation: str, **params: Any) -> dict[str, 
     argv = [
         "ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=8",
+        "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
         "--", link["host"], command,
     ]
     message = outcome.canonical_json(dict(
@@ -242,28 +243,40 @@ def ssh_dispatch_operation(
         params[key] = value.strip()
     decision = "accepted" if operation == "finish" else "rejected"
     input_sha = outcome.digest(params)
-    # Serialize the coordinator's gate/DAG check and projection. A transport failure
-    # rolls back this transaction, while the executor can replay its committed settlement.
+    # Pre-check origin and replay under a read snapshot so the SSH RPC never holds
+    # SQLite's BEGIN IMMEDIATE write lock. Re-verify everything before committing.
+    with store._connect(write=False) as conn:
+        dispatch = store._get_dispatch_row(conn, dispatch_id)
+        replay = store._settlement_replay_conn(conn, dispatch, decision, input_sha)
+        if replay is not None:
+            return replay
+        _check_origin(store, conn, dispatch_id, accepting=decision == "accepted")
+
+    remote = _exchange(link, operation, **params)
+    if remote.get("decision") != decision or remote.get("worker_released") is not True:
+        raise ConflictError("SSH executor did not confirm settlement and worker release")
+    if decision == "accepted":
+        evidence = remote["evidence"]
+        report = remote["report"]
+        seal = params["seal"]
+        if (
+            remote.get("seal") != seal or evidence.get("dispatch_id") != dispatch_id
+            or evidence.get("state") != "sealed" or evidence.get("seal") != seal
+            or report.get("sha256") != _report_sha(evidence) or _sha(report["text"]) != report["sha256"]
+        ):
+            raise ConflictError("SSH result does not match the sealed report evidence")
+
     with store._connect(write=True) as conn:
         dispatch = store._get_dispatch_row(conn, dispatch_id)
         replay = store._settlement_replay_conn(conn, dispatch, decision, input_sha)
         if replay is not None:
             return replay
         dispatch = _check_origin(store, conn, dispatch_id, accepting=decision == "accepted")
-        remote = _exchange(link, operation, **params)
-        if remote.get("decision") != decision or remote.get("worker_released") is not True:
-            raise ConflictError("SSH executor did not confirm settlement and worker release")
         now = utc_now_iso()
         if decision == "accepted":
             evidence = remote["evidence"]
             report = remote["report"]
             seal = params["seal"]
-            if (
-                remote.get("seal") != seal or evidence.get("dispatch_id") != dispatch_id
-                or evidence.get("state") != "sealed" or evidence.get("seal") != seal
-                or report.get("sha256") != _report_sha(evidence) or _sha(report["text"]) != report["sha256"]
-            ):
-                raise ConflictError("SSH result does not match the sealed report evidence")
             conn.execute(
                 "INSERT INTO outcomes (dispatch_id, completion, declared_json, state, revision, seal, created_at, updated_at) "
                 "VALUES (?, ?, ?, 'sealed', ?, ?, ?, ?)",
