@@ -11,6 +11,24 @@ For all 24 top-level commands and global options, see the [CLI Command Reference
 
 ## Outcome Workflows
 
+### Tier 1 Fast Path (2-Step Quick/Accept & Combined Receipt)
+
+When `mao --version --json` includes `quick-dispatch-v1` and the task is low-risk, has no external `effects` or widened/interactive tools, and produces a single `file_set` deliverable in a writable `task_dir`, use the two-step facade instead of the 12-step atomic flow:
+
+```bash
+mao dispatch quick --agent codex --prompt "Summarize the findings in result.md." \
+  --request-id report-01 --wait --json
+mao dispatch accept "$DISPATCH_ID" --reviewer "$REVIEWER_ID" \
+  --notes "Read result.md and verified all items" --json
+```
+
+- **Protocol modes (`--protocol` on `dispatch quick` and `worker start`)**:
+  - `minimal` (default for `dispatch quick`, Option B): Worker prompt omits receipt/outcome JSON schemas, `Skeleton-first`, and `mao effect event` boilerplate. The worker writes only `result_file` and exits `0`; `outcome ingest` synthesizes the declaration after verifying normal exit and a non-empty non-symlink `result_file` inside the workspace. Hard eligibility gates reject non-`low` risk, `effects`, `allow_no_op`, non-`task_dir` workspaces, non-`file_set` outcomes, and `--allow-interactive-tools`.
+  - `combined` (Option A): Worker writes one token-bound receipt JSON containing both receipt fields and `completion` + `declaration` (or shorthand `items`). `outcome ingest` reads it when no separate `.outcome.json` exists.
+  - `standard` (default for `worker start`): Existing two-file protocol (separate receipt and `<dispatch_id>.outcome.json`); `mao effect event` prompt instructions are omitted automatically when the TaskSpec has no `effects`.
+- **Acceptance contract bridge (`--contract <contract_id>`)**: `mao dispatch accept` verifies that the contract belongs to the dispatch's task/attempt and passes `contract recheck` with `verdict: "verified"` (refusing drift) before recording the review pass and sealing.
+- For failed Tier 1 attempts, run `mao dispatch reject`, confirm exit, and escalate to the Tier 2 retry/governance path below.
+
 ### Single-Task Entry Point and 6-Step Acceptance
 
 Check for `outcome` in `mao --version --json` before launching. Every dispatch uses a frozen TaskSpec and registered workspace.

@@ -15,9 +15,11 @@ and offline tests are not evidence of a successful production model pilot.
 
 1. Validate the original contract and the execution grant. Blocking questions
    stop before planning, registration, or quota reservation.
-2. Use the minimal direct template for simple objectively checkable tasks without
-   spending a planner call. Ambiguous, coupled, parallelizable, diagnostic, or
-   review-driven tasks request a structured model proposal.
+2. Use the minimal `direct` template (or single-node `solo` when opted in via
+   `planning.allow_solo: true` and eligible — see [Solo Fast Template](#solo-fast-template))
+   for simple objectively checkable tasks without spending a planner call.
+   Ambiguous, coupled, parallelizable, diagnostic, or review-driven tasks request
+   a structured model proposal.
 3. Compile the proposal with the existing DAG, independence, scope, acceptance,
    and budget validators. Invalid model responses never become executable plans.
 4. Select only policy-allowlisted registry units using the existing routing
@@ -42,6 +44,28 @@ and offline tests are not evidence of a successful production model pilot.
 Gates, unknown launches, contract violations, missing routing evidence, exhausted
 budgets, and invalid verifier output stop or surface attention. They do not
 silently expand permissions, waive acceptance, or substitute an unqualified model.
+
+## Solo Fast Template
+
+When `mao --version --json` includes `workflow-solo-v1`, simple low-risk objective
+report tasks can opt into the single-node `solo` template via
+`"planning": {"mode": "adaptive", "allow_solo": true}` (or
+`"planning": {"mode": "fixed", "template": "solo"}`). All eight conditions are
+deterministically enforced by `select_template` and `validate_nodes`:
+
+- `contract.risk == "low"`
+- `contract.scope.sensitivity != "restricted"`
+- No `blocking: true` questions
+- `signals.task_type` in `("mechanical", "coding", "research")`
+- `signals.ambiguity == "low"`, `signals.coupling == "low"`, and `signals.parallelizable == false`
+- `signals.verifiability == "objective"`
+
+`solo` dispatches run with `protocol_mode="combined"` and (for non-worktree report
+tasks) reuse the single passing node verification as the run verification,
+completing in **1 worker call + 1 verifier call + 0 planner calls**. Replanning
+enforces one-way escalation: non-operational failures (`QUALITY`, `TRUNCATION`,
+`CONTRACT_VIOLATION`) must escalate out of `solo`; only `INFRA`/`QUOTA` runtime
+reroutes may remain in `solo`.
 
 ## Invocation
 

@@ -89,10 +89,14 @@ def _audit_subject(store: MaoStore, contract: dict, result: dict) -> dict:
 def _blind_report(store: MaoStore, subject: dict) -> dict:
     observed = subject["observation"]
     require(observed is not None, "No workflow report to audit")
-    reviewer = next(node for node in observed["plan"]["nodes"] if node["role"] == "reviewer")
-    parents = reviewer["depends_on"]
-    require(len(parents) == 1, "Blind audit requires one final report producer")
-    name = parents[0]
+    if observed["plan"].get("template") == "solo":
+        require(len(observed["plan"]["nodes"]) == 1, "Blind solo audit requires one report producer")
+        name = observed["plan"]["nodes"][0]["id"]
+    else:
+        reviewer = next(node for node in observed["plan"]["nodes"] if node["role"] == "reviewer")
+        parents = reviewer["depends_on"]
+        require(len(parents) == 1, "Blind audit requires one final report producer")
+        name = parents[0]
     require(observed["snapshot"]["nodes"][name]["status"] == "accepted", "No accepted final report to audit")
     detail = observed["details"][name]
     store.verify_settled_outcome(detail["dispatch_id"])

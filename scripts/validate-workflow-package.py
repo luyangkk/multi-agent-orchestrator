@@ -87,8 +87,8 @@ def main():
         return json.loads(run([str(executable), *arguments, "--json"], smoke, environment))
 
     version = cli("--version")
-    if not {"workflow-v1", "workflow-live-v1", "workflow-auto-v1"} <= set(version["capabilities"]):
-        raise RuntimeError("Installed CLI lacks workflow capabilities")
+    if not {"outcome", "quick-dispatch-v1", "workflow-v1", "workflow-live-v1", "workflow-auto-v1", "workflow-solo-v1"} <= set(version["capabilities"]):
+        raise RuntimeError("Installed CLI lacks required capabilities")
     run([str(executable), "workflow", "run", "--help"], smoke, environment)
     run([str(executable), "workflow", "benchmark", "--help"], smoke, environment)
     run([str(python), "-c", "from mao.orchestration.automation import Coordinator, run_workflow"], smoke, environment)

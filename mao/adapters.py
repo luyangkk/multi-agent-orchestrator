@@ -33,6 +33,7 @@ AGY_MODES = ("plan", "accept-edits", "auto")
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 CODEX_SANDBOX_MODES = ("workspace-write", "read-only")
+PROTOCOL_MODES = ("standard", "combined", "minimal")
 CODEX_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 CODEX_FIXED_OPTIONS = (
     "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
@@ -118,6 +119,46 @@ def validate_launch_requirements(descriptor: AdapterDescriptor, task_spec: dict[
         raise ValidationError(f"Adapter configuration does not support TaskSpec workspace access {access!r}")
 
 
+def validate_minimal_protocol_eligibility(
+    task_spec: Mapping[str, Any],
+    *,
+    adapter: str,
+    allow_interactive_tools: bool,
+    result_file: str | None,
+) -> None:
+    """Enforce the hard deterministic boundary for zero-protocol minimal report launches."""
+    if adapter not in ("claude", "agy", "codex"):
+        raise ValidationError("Minimal protocol requires a managed adapter (claude, agy, or codex)")
+    if allow_interactive_tools:
+        raise SafetyError(
+            "Minimal protocol forbids interactive or widened tool grants; use the standard Tier 2 flow"
+        )
+    if task_spec["risk"] != "low":
+        raise SafetyError(
+            f"Minimal protocol requires low risk (got {task_spec['risk']!r}); use the standard Tier 2 flow"
+        )
+    if task_spec.get("effects"):
+        raise SafetyError(
+            "Minimal protocol forbids TaskSpec effects; use the standard Tier 2 flow"
+        )
+    if task_spec.get("allow_no_op"):
+        raise ValidationError(
+            "Minimal protocol does not support allow_no_op TaskSpecs; use the standard Tier 2 flow"
+        )
+    workspace = task_spec["workspace"]
+    if workspace["kind"] != "task_dir" or workspace["access"] != "write":
+        raise ValidationError(
+            "Minimal protocol requires a writable task_dir workspace; use the standard Tier 2 flow"
+        )
+    outcomes = task_spec["required_outcomes"]
+    if len(outcomes) != 1 or outcomes[0]["kind"] != "file_set":
+        raise ValidationError(
+            "Minimal protocol requires exactly one file_set outcome; use the standard Tier 2 flow"
+        )
+    if not result_file or not str(result_file).strip():
+        raise ValidationError("Minimal protocol requires an explicit result_file")
+
+
 @dataclass(frozen=True)
 class LaunchSpec:
     """Fully rendered, safety-checked launch specification for a headless worker."""
@@ -146,6 +187,7 @@ class LaunchSpec:
     _worktree_json: str | None
     prompt_prefix: str | None = None
     launch_token: str | None = None
+    protocol_mode: str = "standard"
 
     @property
     def inner_command(self) -> list[str]:
@@ -168,7 +210,7 @@ class LaunchSpec:
         return list(self._disallowed_tools)
 
     def _payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "version": 1,
             "dispatch_id": self.env["MAO_DISPATCH_ID"],
             "worker_id": f"wrk-{self.env['MAO_DISPATCH_ID']}",
@@ -199,6 +241,9 @@ class LaunchSpec:
             "outcome_binding_hash": self.outcome_binding_hash,
             "worktree": json.loads(self._worktree_json) if self._worktree_json else None,
         }
+        if self.protocol_mode != "standard":
+            payload["protocol_mode"] = self.protocol_mode
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         payload = self._payload()
@@ -299,8 +344,15 @@ def build_worker_prompt(
     launch_token: str | None = None,
     read_only: bool = False,
     outcome_file: str | None = None,
+    include_effects: bool = True,
+    protocol_mode: str = "standard",
 ) -> str:
     """Build the standardized headless worker prompt enforcing brief-first and receipt rules."""
+    if protocol_mode not in PROTOCOL_MODES:
+        raise ValidationError(
+            f"Invalid protocol_mode {protocol_mode!r}; expected one of {', '.join(PROTOCOL_MODES)}",
+            details={"protocol_mode": protocol_mode, "allowed": list(PROTOCOL_MODES)},
+        )
     brief_str = _require_non_empty(brief_path, "brief_path")
     dispatch_str = validate_safe_id(dispatch_id, "dispatch_id")
     task_str = _require_non_empty(task_id, "task_id")
@@ -313,8 +365,58 @@ def build_worker_prompt(
     )
 
     effective_receipt = receipt_file or str(Path(task_dir_str) / f"{dispatch_str}.receipt.json")
+    target_deliverable = result_file or "the deliverable path specified in the brief"
 
-    lines: list[str] = [
+    if protocol_mode == "minimal" and not read_only:
+        lines: list[str] = [
+            f"Read the task brief at {brief_str} first before taking any action.",
+            "",
+            "Dispatch Metadata:",
+            f"- Dispatch ID: {dispatch_str}",
+            f"- Task ID: {task_str}",
+            f"- Task Directory: {task_dir_str}",
+            f"- Deliverable / Result File: {target_deliverable}",
+        ]
+        if retry_of:
+            lines.extend(
+                [
+                    "",
+                    f"Retry Context: This dispatch is a retry of prior dispatch '{retry_of}'.",
+                    f"- What changed: {change_summary.strip() if change_summary and change_summary.strip() else 'See updated brief.'}",
+                    f"- Reuse {task_dir_str} and any existing partial output on disk; do not redo finished work.",
+                ]
+            )
+        lines.extend(
+            [
+                "",
+                "Execution Requirements:",
+                f"1. Write the complete deliverable directly to {target_deliverable}.",
+                (
+                    "2. Decision gates: do not guess across decision gates (spending, sending, "
+                    "deleting, widening permissions, or choosing between materially different "
+                    "directions). Stop and escalate rather than proceeding past an unresolved gate."
+                ),
+            ]
+        )
+        if open_gates:
+            lines.append("   Active decision gates for this task:")
+            for gate in open_gates:
+                gid = gate.get("gate_id", "unknown")
+                cat = gate.get("category", "other")
+                q = gate.get("question", "")
+                lines.append(f"   - [{gid}] ({cat}): {q}")
+        lines.append(
+            f"3. Once {target_deliverable} is written and saved, exit normally. "
+            "No separate receipt or outcome JSON file is required for this minimal report task."
+        )
+        body = "\n".join(lines)
+        if prefix_clean is not None:
+            if "\n" in prefix_clean:
+                return f"{prefix_clean}\n\n{body}"
+            return f"{prefix_clean} {body}"
+        return body
+
+    lines = [
         f"Read the task brief at {brief_str} first before taking any action.",
         "",
         "Dispatch Metadata:",
@@ -338,7 +440,6 @@ def build_worker_prompt(
             ]
         )
 
-    target_deliverable = result_file or "the deliverable path specified in the brief"
     lines.extend(
         [
             "",
@@ -364,13 +465,28 @@ def build_worker_prompt(
             q = gate.get("question", "")
             lines.append(f"   - [{gid}] ({cat}): {q}")
 
-    lines.extend([
-        "   Send the coordinator proposed effect IDs and idempotency keys for approval before execution. "
-        "Report any direct external write with its effect ID so the coordinator can record it:",
-        f"     mao effect event {dispatch_str} --effect <effect-id> --state unmediated",
-    ])
+    if include_effects:
+        lines.extend([
+            "   Send the coordinator proposed effect IDs and idempotency keys for approval before execution. "
+            "Report any direct external write with its effect ID so the coordinator can record it:",
+            f"     mao effect event {dispatch_str} --effect <effect-id> --state unmediated",
+        ])
     if read_only:
         lines.append("   Include the outcome items and actual completion in your final message for coordinator declaration.")
+    elif protocol_mode == "combined":
+        lines.extend([
+            f"3. Write the single combined token-bound receipt and outcome declaration to {effective_receipt} "
+            "as JSON, exactly in this shape (remaining_work is a string, never a list):",
+            '   {"dispatch_id": "' + dispatch_str + '", "launch_token": "<launch token above>", '
+            '"outcome": "succeeded", "summary": "<what was done>", '
+            '"files_changed": ["<relative/path>"], "remaining_work": "", '
+            '"completion": "complete", "declaration": {"summary": "<what was delivered>", '
+            '"items": [{"id": "deliverable", "ref": "<relative/path/to/deliverable>"}]}}',
+            '   outcome is "succeeded" or "failed"; completion is one of "complete", "no_op", "partial", "failed", "unknown". '
+            'Each declaration item names a required outcome id from the TaskSpec; the deliverable path goes in "ref" '
+            '(relative, never absolute or containing ".."), not "path".',
+            "   The coordinator ingests this file and reviews the outcome independently.",
+        ])
     else:
         lines.extend([
             f"3. Write the token-bound completion receipt to {effective_receipt} as JSON, exactly "
@@ -730,8 +846,15 @@ def render_launch_spec(
     launch_token: str | None = None,
     outcome_binding_hash: str | None = None,
     worktree: dict[str, Any] | None = None,
+    protocol_mode: str = "standard",
+    include_effects: bool = True,
 ) -> LaunchSpec:
     """Validate safety rules and render a local LaunchSpec."""
+    if protocol_mode not in PROTOCOL_MODES:
+        raise ValidationError(
+            f"Invalid protocol_mode {protocol_mode!r}; expected one of {', '.join(PROTOCOL_MODES)}",
+            details={"protocol_mode": protocol_mode, "allowed": list(PROTOCOL_MODES)},
+        )
     if host != "local" or env_path is not None:
         raise ValidationError("Use dispatch ssh for managed remote report execution")
     if worktree is not None:
@@ -783,6 +906,13 @@ def render_launch_spec(
         raise ValidationError("--sandbox is supported by the Codex adapter")
     elif adapter != "generic" and command_template is not None:
         raise ValidationError("Command passthrough requires the generic adapter")
+    if protocol_mode == "minimal":
+        if adapter not in ("claude", "agy", "codex"):
+            raise ValidationError("Minimal protocol requires a managed adapter (claude, agy, or codex)")
+        if adapter == "codex" and codex_sandbox == "read-only":
+            raise ValidationError("Minimal protocol does not apply to read-only Codex launches")
+        if not result_file or not str(result_file).strip():
+            raise ValidationError("Minimal protocol requires an explicit result_file")
     private_protocol = adapter in ("claude", "agy") or (adapter == "codex" and codex_sandbox == "workspace-write")
     additional_dir = task_dir_str
     if private_protocol:
@@ -828,6 +958,8 @@ def render_launch_spec(
             (adapter == "codex" and codex_sandbox == "read-only")
             or adapter == "generic"
         ),
+        include_effects=include_effects,
+        protocol_mode=protocol_mode,
     )
 
     if adapter == "claude":
@@ -938,6 +1070,7 @@ def render_launch_spec(
         _worktree_json=canonical_json(worktree) if worktree is not None else None,
         prompt_prefix=normalized_prefix,
         launch_token=token_clean,
+        protocol_mode=protocol_mode,
     )
     assert_distinct_launch_paths(launch_paths(spec.to_dict()))
     if "workspace-write" in spec.descriptor.capabilities and result_file:

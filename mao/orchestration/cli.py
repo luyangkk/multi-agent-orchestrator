@@ -44,6 +44,7 @@ def add_parsers(subparsers, common) -> None:
             command.add_argument("--intake")
         if name in ("request", "plan"):
             command.add_argument("--contract", required=True)
+            command.add_argument("--allow-solo", action="store_true", default=False)
         if name in ("validate", "snapshot", "context", "revise", "tick", "bundle", "request", "feedback"):
             command.add_argument("--plan", required=name != "request")
         if name in ("context", "revise", "tick", "bundle", "request"):
@@ -106,9 +107,13 @@ def handle(args, read_json, state_dir=None) -> dict:
     plan = read_json(args.plan) if getattr(args, "plan", None) else None
     snapshot = read_json(args.snapshot) if getattr(args, "snapshot", None) else None
     if args.action == "request":
-        return planner_request(read_json(args.contract), plan, snapshot)
+        return planner_request(read_json(args.contract), plan, snapshot, allow_solo=args.allow_solo)
     if args.action == "plan":
-        result = create_plan(read_json(args.contract), read_json(args.proposal) if args.proposal else None)
+        result = create_plan(
+            read_json(args.contract),
+            read_json(args.proposal) if args.proposal else None,
+            allow_solo=args.allow_solo,
+        )
         require(args.intake or "requirements" not in result["contract"],
                 "Traceable compilation requires the approved --intake")
         if args.intake:

@@ -24,7 +24,7 @@ A worker's completion receipt is only a claim—never acceptance. Workers cannot
 
 ## Installation
 
-**PyPI (recommended, v0.4.0):**
+**PyPI (recommended, v0.5.0):**
 
 ```bash
 uv tool install mao-orchestrator
@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.4.0`. Verify that `capabilities` includes `outcome`. `--version --json` works before any state database exists.
+To pin this release, use `mao-orchestrator==0.5.0`. Verify that `capabilities` includes `outcome` (and `quick-dispatch-v1` / `workflow-solo-v1` for the fast paths). `--version --json` works before any state database exists.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -49,7 +49,7 @@ For an optional `mao` command on `PATH` from source, create a virtualenv (`pytho
 **Coordinator skill (optional, Node.js >=22.20):**
 
 ```bash
-npx skills add luyangkk/multi-agent-orchestrator@v0.4.0 --skill mao
+npx skills add luyangkk/multi-agent-orchestrator@v0.5.0 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
@@ -59,7 +59,28 @@ npx skills add luyangkk/multi-agent-orchestrator@v0.4.0 --skill mao
 
 All dispatches use frozen TaskSpec and outcome settlement. Existing schema v12–v15 outcome state directories upgrade in place to v16 (dropping the legacy `protocol` column). Legacy pre-v12 or `one-v1` state directories are refused on open and require a new `--state-dir`.
 
-## Quickstart (5 Minutes)
+## Quickstart (2-Step Tier 1 Fast Path)
+
+For a low-risk, single-deliverable report task with no external effects or widened permissions, run the whole dispatch and settlement lifecycle in two commands:
+
+```bash
+mao dispatch quick --agent claude \
+  --prompt "In result.md, sort 9, 2, 5 ascending and compute their sum. Use no external sources." \
+  --request-id local-report-01 --wait --json
+```
+
+Inspect `result_file` from the JSON response (default `--protocol minimal` lets the worker write only `result.md` without separate receipt/outcome JSON files), then independently verify and accept in one step:
+
+```bash
+mao dispatch accept "$DISPATCH_ID" --reviewer "$REVIEWER_ID" \
+  --notes "Read result.md and verified the sorted list and sum" --json
+```
+
+`accept` runs `ingest`, `observe`, `review`, and sealed `finish` (auto-completing a single-task run), while keeping worker self-signing blocked and drift checks enforced. Pass `--protocol combined` when a worker should write a single token-bound receipt+outcome JSON, or `--protocol standard` for the two-file protocol.
+
+### Explicit Tier 2 Quickstart (6-Step Control)
+
+For Git worktrees, controlled effects, custom checks, multi-task DAGs, or SSH reports, use the explicit atomic flow (see also [Workflows](docs/workflows.md)):
 
 ### 1. Create a run, task, TaskSpec, and workspace
 
@@ -147,8 +168,9 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 
 | Command | Purpose |
 | :--- | :--- |
-| `mao --version --json` | Report version and capabilities (`outcome`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`) without opening state DB |
-| `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows and context packages without launching workers |
+| `mao --version --json` | Report version and capabilities (`outcome`, `quick-dispatch-v1`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`, `workflow-solo-v1`) without opening state DB |
+| `mao dispatch quick` / `mao dispatch accept` | Tier 1 fast path: 2-step launch and sealed acceptance for low-risk single `report` tasks (`--protocol minimal\|combined\|standard`, optional `--contract` bridge) |
+| `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows (including opt-in `solo` via `--allow-solo`) and context packages without launching workers |
 | `mao workflow register\|observe\|advance\|reconcile\|watch` | Opt-in atomic registration/replanning, database-derived status, and bounded monitoring; no automatic launch |
 | `mao workflow run --execute` | Explicit contract-bound automatic planning, routed workers, independent checks and bounded repairs; see [authorized automatic workflows](docs/autonomous-workflows.md) |
 | `mao workflow benchmark --execute` | Run an explicitly approved comparison matrix with equal configured limits and an independent auditor; see [workflow benchmark](docs/workflow-benchmark.md) |

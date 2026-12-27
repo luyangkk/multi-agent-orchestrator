@@ -27,6 +27,18 @@ class SkillLayoutTest(unittest.TestCase):
         self.assertEqual(fields["license"], "MIT")
         self.assertEqual(fields["capability"], "outcome")
 
+        skill_text = skill_path.read_text(encoding="utf-8")
+        refs_dir = SKILL_DIR / "references"
+        self.assertTrue(refs_dir.is_dir())
+        for ref_name in (
+            "routing-and-registry.md",
+            "workflows-and-automation.md",
+            "effects-and-contracts.md",
+        ):
+            ref_path = refs_dir / ref_name
+            self.assertTrue(ref_path.is_file(), f"Missing skill reference: {ref_path}")
+            self.assertIn(f"references/{ref_name}", skill_text)
+
 
 if __name__ == "__main__":
     unittest.main()

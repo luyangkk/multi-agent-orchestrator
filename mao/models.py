@@ -15,7 +15,7 @@ from typing import Any
 from mao.errors import SafetyError, ValidationError
 
 SCHEMA_VERSION = 16
-CAPABILITIES = ("outcome", "workflow-v1", "workflow-live-v1", "workflow-auto-v1")
+CAPABILITIES = ("outcome", "quick-dispatch-v1", "workflow-v1", "workflow-live-v1", "workflow-auto-v1", "workflow-solo-v1")
 
 SCARCITY = ("low", "medium", "high")
 
