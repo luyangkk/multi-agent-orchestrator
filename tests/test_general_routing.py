@@ -67,28 +67,43 @@ class PreflightTest(RoutingTest):
         config = self.root / ".codex"
         config.mkdir()
         (config / "auth.json").write_text("PRIVATE_FILE", encoding="utf-8")
-        for name, version, help_text in [
-            ("claude", "2.3.4 (Claude Code)", "--print --permission-mode dontAsk"),
-            ("agy", "agy version 1.2.3", "-p --mode accept-edits"),  # no sandbox
-            ("codex", "codex-cli 0.91.0", "exec --sandbox read-only"),
-        ]:
+        versions = {
+            "claude": "2.3.4 (Claude Code)",
+            "agy": "agy version 1.2.3",
+            "codex": "codex-cli 0.91.0",
+        }
+        help_output = {
+            "claude": "--print --permission-mode dontAsk",
+            "agy": "-p --mode accept-edits",
+            "codex": "exec --sandbox read-only",
+        }
+        for name in versions:
             binary = self.root / name
-            binary.write_text(
-                "#!/bin/sh\n"
-                'test -z "$SECRET" && test ! -e "$HOME/.codex/auth.json" || exit 1\n'
-                'case "$1" in\n'
-                f'--version) echo "{version} PRIVATE_VERSION" ;;\n'
-                f'--help) echo "{help_text} PRIVATE_HELP" >&2 ;;\n'
-                'exec) test "$2" = --help && echo "--sandbox read-only workspace-write -C --json -o '
-                '--skip-git-repo-check --ignore-user-config --ignore-rules --disable -c -m PRIVATE_HELP" ;;\n'
-                '*) exit 1 ;;\nesac\n',
-                encoding="utf-8",
-            )
+            binary.touch()
             binary.chmod(0o700)
+
+        def probe(argv, *, env, cwd, stdin, stderr, **kwargs):
+            home = Path(env["HOME"])
+            self.assertEqual(env, {"HOME": str(home), "PATH": str(self.root)})
+            self.assertEqual(Path(cwd), home)
+            self.assertFalse((home / ".codex" / "auth.json").exists())
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            self.assertEqual(stderr, subprocess.STDOUT)
+            name = Path(argv[0]).name
+            outputs = {
+                ("--version",): versions[name] + " PRIVATE_VERSION",
+                ("--help",): help_output[name] + " PRIVATE_HELP",
+            }
+            if name == "codex":
+                outputs[("exec", "--help")] = (
+                    "--sandbox read-only workspace-write -C --json -o "
+                    "--skip-git-repo-check --ignore-user-config --ignore-rules --disable -c -m PRIVATE_HELP"
+                )
+            return subprocess.CompletedProcess(argv, 0, outputs[tuple(argv[1:])])
 
         with mock.patch.dict(os.environ, {
             "PATH": str(self.root), "HOME": str(self.root), "SECRET": "PRIVATE_ENV",
-        }, clear=True):
+        }, clear=True), mock.patch("mao.preflight.subprocess.run", side_effect=probe):
             result = self.cli("preflight")
             self.assertFalse(result["from_cache"])
             agents = result["agents"]
@@ -130,6 +145,29 @@ class PreflightTest(RoutingTest):
             self.assertEqual(which.call_count, 15)
         for value in ("-1", "inf", "nan"):
             self.assertEqual(self.cli("preflight", "--ttl", value, code=2)["code"], "validation_error")
+
+    def test_invalid_cache_metadata_triggers_refresh(self):
+        cache_path = self.state / "preflight.json"
+        invalid_values = (
+            ("timestamp without timezone", None, "cached_at", "1970-01-01T00:16:40"),
+            ("future timestamp", None, "cached_at", "1970-01-01T00:16:41+00:00"),
+            ("wrong binary", "agy", "path", "/bin/claude"),
+            ("invalid version", "agy", "version", "unexpected output"),
+            ("invalid flag", "agy", "headless_supported", "true"),
+            ("unknown Codex flag", "codex", "exec_flags", ["--unexpected"]),
+        )
+        with mock.patch("mao.preflight.time.time", return_value=1000), \
+                mock.patch("mao.preflight.shutil.which", return_value=None):
+            self.cli("preflight")
+            valid_cache = cache_path.read_text(encoding="utf-8")
+            for label, agent, key, value in invalid_values:
+                with self.subTest(label=label):
+                    cache = json.loads(valid_cache)
+                    entry = cache["agents"][agent] if agent else cache
+                    entry[key] = value
+                    cache_path.write_text(json.dumps(cache), encoding="utf-8")
+                    self.assertFalse(self.cli("preflight")["from_cache"])
+                    self.assertEqual(json.loads(cache_path.read_text(encoding="utf-8")), json.loads(valid_cache))
 
     def test_failed_cache_publication_removes_temp_file(self):
         self.state.mkdir()

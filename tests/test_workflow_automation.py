@@ -17,10 +17,8 @@ from mao.orchestration.automation_io import MAX_JSON_BYTES, Journal, codex_log_u
 from mao.orchestration.schema import digest, example_contract
 from mao.orchestration.templates import ROLES
 from mao.worker import WorkerManager
+from tests.dispatch_fixtures import AUTONOMOUS_WORKFLOW as FIXTURE, write_workflow_binary
 from tests.test_selector import BUILD, REVIEW, JUDGE, add, empty
-
-
-FIXTURE = Path(__file__).resolve().parent / "fixtures" / "autonomous_workflow.py"
 
 
 class AutomaticWorkflowTests(unittest.TestCase):
@@ -30,10 +28,8 @@ class AutomaticWorkflowTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.store = MaoStore(self.root / "state")
         self.addCleanup(self.stop_workers)
-        binary = self.root / "codex"
-        binary.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(FIXTURE)!r}, run_name='__main__')\n")
-        binary.chmod(0o700)
-        self.environment = patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+        write_workflow_binary(self.root / "codex")
+        self.environment = patch.dict(os.environ, PATH=os.pathsep.join((str(self.root), os.defpath)))
         self.environment.start()
         self.addCleanup(self.environment.stop)
         data = empty()

@@ -54,12 +54,7 @@ def print_proposal(proposal):
     print(json.dumps(proposal))
 
 
-if "--version" in sys.argv:
-    print("codex 1.0.0")
-elif "--help" in sys.argv:
-    print("exec --sandbox --cd --json --output-last-message workspace-write read-only "
-          "--skip-git-repo-check --ignore-user-config --ignore-rules --disable --config --model")
-elif "planner" in sys.argv:
+if "planner" in sys.argv:
     request = json.load(sys.stdin)
     if "source-evidence" in sys.argv:
         assert request["required_source_ids_by_role"]["worker"] == ["ledger-a", "ledger-b"]

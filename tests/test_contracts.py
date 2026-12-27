@@ -18,6 +18,7 @@ from unittest import mock
 from mao.contract_runner import OUTPUT_LIMIT
 from mao.contracts import _in_window
 from mao.db import MaoStore
+from mao.models import is_pid_alive
 from tests.dispatch_fixtures import claim_receipt, new_dispatch
 from tests.test_general_routing import RoutingTest
 
@@ -280,21 +281,24 @@ class ContractTest(RoutingTest):
         self.assertIn(result["evidence_hash"], rows[0]["reason"])
 
     def test_timeout_kills_child_holding_pipe_after_leader_exits(self):
-        child = "import time; from pathlib import Path; time.sleep(1); Path('escaped').touch()"
-        command = (
-            "import subprocess, sys; from pathlib import Path; "
-            "Path('done').exists() or sys.exit(1); "
-            f"subprocess.Popen([sys.executable, '-c', {child!r}]); print('spawned')"
-        )
-        self.create(checks=[check(command, timeout_sec=0.4)])
+        # The background process holds stdout after its parent exits. Use a
+        # shell fixture so Python interpreter startup does not consume the deadline.
+        command = self.work / "check"
+        command.write_text('#!/bin/sh\ntest -f done || exit 1\nsleep 30 &\necho "$!"\n')
+        command.chmod(0o700)
+        self.create(checks=[{"argv": ["./check"], "timeout_sec": 5}])
         self.done.touch()
         result = self.verify()
         self.assertEqual(result["verdict"], "unverified")
         self.assertEqual(result["checks"][0]["status"], "timeout")
-        self.assertEqual(result["checks"][0]["output"].strip(), "spawned")
         self.assertIn("check_0_timeout", result["reasons"])
-        time.sleep(1)
-        self.assertFalse((self.work / "escaped").exists())
+        output = result["checks"][0]["output"].strip()
+        self.assertRegex(output, r"^[1-9][0-9]*$")
+        child_pid = int(output)
+        deadline = time.monotonic() + 1
+        while is_pid_alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(is_pid_alive(child_pid), "Timed-out check left its child running")
         self.assertFalse(self.store.list_failures())
 
     def test_check_errors_and_inconclusive_baseline_cannot_establish_quality(self):

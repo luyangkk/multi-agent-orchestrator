@@ -2,10 +2,31 @@
 
 import json
 from pathlib import Path
+import shlex
+import sys
 
 from mao.adapters import render_launch_spec
 from mao.models import dispatch_timestamp, utc_now_iso
 from mao.task_profiles import render_profile
+
+
+AUTONOMOUS_WORKFLOW = Path(__file__).resolve().parent / "fixtures" / "autonomous_workflow.py"
+
+
+def write_workflow_binary(path):
+    # Capability probes only need static CLI metadata. Start Python for worker calls.
+    path.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  --version) echo "codex 1.0.0" ;;\n'
+        '  --help|"exec --help") echo "exec --sandbox --cd --json --output-last-message '
+        'workspace-write read-only --skip-git-repo-check --ignore-user-config --ignore-rules '
+        '--disable --config --model" ;;\n'
+        f'  *) exec {shlex.quote(sys.executable)} {shlex.quote(str(AUTONOMOUS_WORKFLOW))} "$@" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o700)
 
 
 def freeze_report(store, task_id, *, read=False, family="report"):

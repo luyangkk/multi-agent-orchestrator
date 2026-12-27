@@ -35,7 +35,7 @@ class SourceWorkflowTests(unittest.TestCase):
                                     "base_commit": self.base, "allow_temporary_refs": True}
         self.policy["verifier"]["command"].append("coding")
 
-    def test_source_change_flows_to_independent_reviewer_and_delivery(self):
+    def test_source_delivery_is_reviewed_replayable_and_rejects_drift(self):
         result = self.run_auto()
         self.assertEqual(result["status"], "completed", result)
         delivery = result["source_delivery"]
@@ -51,6 +51,12 @@ class SourceWorkflowTests(unittest.TestCase):
         resumed = self.run_auto()
         self.assertEqual(resumed["status"], "completed", resumed)
         self.assertEqual(resumed["command_calls"], result["command_calls"])
+        self.assertEqual(len(self.store.list_dispatches()), 2)
+
+        (Path(delivery["root"]) / "code.py").write_text("VALUE = 123\n")
+        resumed = self.run_auto()
+        self.assertEqual(resumed["status"], "needs_attention", resumed)
+        self.assertEqual(resumed["error"]["message"], "Verified delivery checkout changed")
         self.assertEqual(len(self.store.list_dispatches()), 2)
 
     def test_write_scope_escape_is_not_quality_repaired(self):
@@ -91,13 +97,6 @@ class SourceWorkflowTests(unittest.TestCase):
         self.policy["workspace"]["allow_temporary_refs"] = False
         with self.assertRaises(ValidationError):
             self.run_auto()
-
-    def test_changed_delivery_invalidates_completed_session(self):
-        result = self.run_auto()
-        self.assertEqual(result["status"], "completed", result)
-        (Path(result["source_delivery"]["root"]) / "code.py").write_text("VALUE = 123\n")
-        resumed = self.run_auto()
-        self.assertEqual(resumed["status"], "needs_attention", resumed)
 
     def test_separately_collected_report_drift_still_invalidates_acceptance(self):
         result = self.run_auto()

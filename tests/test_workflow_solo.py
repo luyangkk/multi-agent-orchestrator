@@ -19,10 +19,8 @@ from mao.orchestration.runtime import initial_snapshot
 from mao.orchestration.schema import digest, example_contract
 from mao.orchestration.templates import ROLES, instantiate, select_template, solo_eligible
 from mao.worker import WorkerManager
+from tests.dispatch_fixtures import AUTONOMOUS_WORKFLOW as FIXTURE, write_workflow_binary
 from tests.test_selector import BUILD, JUDGE, REVIEW, add, empty
-
-
-FIXTURE = Path(__file__).resolve().parent / "fixtures" / "autonomous_workflow.py"
 
 
 class WorkflowSoloTests(unittest.TestCase):
@@ -33,10 +31,8 @@ class WorkflowSoloTests(unittest.TestCase):
         self.store = MaoStore(self.root / "state")
         self.addCleanup(self._stop_workers)
 
-        binary = self.root / "codex"
-        binary.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(FIXTURE)!r}, run_name='__main__')\n")
-        binary.chmod(0o700)
-        self.env = patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+        write_workflow_binary(self.root / "codex")
+        self.env = patch.dict(os.environ, PATH=os.pathsep.join((str(self.root), os.defpath)))
         self.env.start()
         self.addCleanup(self.env.stop)
 

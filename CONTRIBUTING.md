@@ -33,6 +33,8 @@ cd multi-agent-orchestrator
 python3 -m unittest discover -s tests -v
 ```
 
+To run the full suite in four parallel processes, use `python3 scripts/run-tests.py --jobs 4`.
+
 All tests must pass before a pull request is merged. Add regression tests for
 every behaviour change, especially around settlement, receipts, contracts,
 and schema migrations.

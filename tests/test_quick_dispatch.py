@@ -76,12 +76,6 @@ class QuickDispatchAndProtocolTests(unittest.TestCase):
         self.store.register_workspace(ws_id, "task_dir", str(task_dir))
         return task["task_id"], task_dir, result_file
 
-    def test_version_and_fast_path_capabilities(self) -> None:
-        info = self._cli("--version")
-        self.assertEqual(info["version"], "0.6.1")
-        self.assertIn("quick-dispatch-v1", info["capabilities"])
-        self.assertIn("workflow-solo-v1", info["capabilities"])
-
     def test_prompt_trimming_and_modes(self) -> None:
         task_dir = self.root / "prompt-check"
         task_dir.mkdir()

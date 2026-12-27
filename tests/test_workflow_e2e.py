@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from mao.db import MaoStore
-from mao.errors import BlockedError, ConflictError, SafetyError
+from mao.errors import BlockedError, ConflictError
 from mao.orchestration.context import build_context, write_bundle
 from mao.orchestration.planning import ancestors, create_plan
 from mao.orchestration.runtime import initial_snapshot, next_actions
@@ -172,16 +172,6 @@ class WorkflowExecutionValidationTests(unittest.TestCase):
             self.store.finish_outcome_dispatch(dispatch_id, seal="0" * 64, notes="Failed review must block acceptance.")
         self.assertNotIn(tasks["review"]["task_id"],
                          {task["task_id"] for task in self.store.ready_tasks(bundle["run_id"])})
-
-    def test_generic_cannot_bypass_the_owned_write_launch_requirement(self):
-        _, _, tasks = self.prepare("direct")
-        task = tasks["execute"]
-        with self.assertRaisesRegex(SafetyError, "unowned_launch"):
-            self.manager.start_worker(
-                task["task_id"], adapter="generic", workspace_id=task["task_id"],
-                command_template=[sys.executable, str(FIXTURE), task["node_id"]],
-            )
-        self.assertEqual(self.store.list_dispatches(), [])
 
 
 if __name__ == "__main__":

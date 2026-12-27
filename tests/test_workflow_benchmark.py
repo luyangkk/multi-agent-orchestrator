@@ -60,7 +60,7 @@ class BenchmarkTests(unittest.TestCase):
             case["policy"]["contract_digest"] = digest(case["contract"])
         return run_benchmark(self.suite, self.root / "comparison", execute=True)
 
-    def test_matrix_preserves_equal_contracts_and_caps_and_reuses_measurements(self):
+    def test_matrix_reuses_measurements_only_for_the_same_suite(self):
         report = self.run_suite()
         self.assertEqual(report["status"], "finished", report)
         self.assertEqual(len(report["rows"]), 2)
@@ -76,8 +76,10 @@ class BenchmarkTests(unittest.TestCase):
             self.assertIsNone(summary["billed_cost"])
             self.assertIsNone(summary["actual_human_interventions"])
         with patch("mao.orchestration.benchmark.run_workflow", side_effect=AssertionError("Must not rerun")):
-            resumed = self.run_suite()
-        self.assertEqual(resumed, report)
+            self.assertEqual(self.run_suite(), report)
+            self.suite["auditor"]["timeout_sec"] += 1
+            with self.assertRaisesRegex(ValidationError, "Benchmark suite or location changed"):
+                self.run_suite()
 
     def test_blind_report_pilot_matrix(self):
         cases = {
@@ -312,12 +314,6 @@ class BenchmarkTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad["max_runs"]), self.assertRaises(ValidationError):
                 validate_suite(bad)
-
-    def test_changed_suite_cannot_mix_with_prior_results(self):
-        self.run_suite()
-        self.suite["auditor"]["timeout_sec"] += 1
-        with self.assertRaises(ValidationError):
-            self.run_suite()
 
     def test_interrupt_resumes_same_cell_and_marks_time_unknown(self):
         from mao.orchestration.automation import run_workflow

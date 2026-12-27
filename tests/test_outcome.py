@@ -10,11 +10,13 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 from unittest.mock import patch
 
+from mao import __version__
 from mao.cli import main
 from mao._supervisor import reconcile_stranded_worker, settle_exited_worker
 from mao.adapters import render_launch_spec
@@ -1044,23 +1046,22 @@ class OutcomeTests(OutcomeFixture):
         self.assertEqual(verified["verification_status"], "verified")
 
     def test_version_and_capability_do_not_open_state(self):
+        entry_point = Path(__file__).resolve().parents[1] / "bin" / "mao"
         with TemporaryDirectory() as empty_dir:
             root = Path(empty_dir)
-            out = StringIO()
-            old_cwd = Path.cwd()
-            try:
-                os.chdir(root)
-                with redirect_stdout(out):
-                    self.assertEqual(main(["--version", "--json"]), 0)
-            finally:
-                os.chdir(old_cwd)
-            data = json.loads(out.getvalue())
-            self.assertEqual(data["capabilities"], list(CAPABILITIES))
-            self.assertIn("outcome", data["capabilities"])
-            self.assertNotIn("outcome-v2", data["capabilities"])
-            self.assertNotIn("one-v1", data["capabilities"])
-            self.assertNotIn("one-v2", data["capabilities"])
+            result = subprocess.run(
+                [str(entry_point), "--version", "--json"],
+                cwd=root, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(list(root.iterdir()), [])
+        data = json.loads(result.stdout)
+        self.assertEqual(data["version"], __version__)
+        self.assertEqual(data["capabilities"], list(CAPABILITIES))
+        for capability in ("outcome", "quick-dispatch-v1", "workflow-solo-v1"):
+            self.assertIn(capability, data["capabilities"])
+        for capability in ("outcome-v2", "one-v1", "one-v2"):
+            self.assertNotIn(capability, data["capabilities"])
 
     def test_open_store_retries_transient_wal_lock(self):
         attempts = []

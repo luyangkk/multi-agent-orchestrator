@@ -743,23 +743,6 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         code, _, _, _ = self._run_mao("run", "complete", run_id, expect_ok=False)
         self.assertEqual(code, 5)
 
-    def test_worker_replay_keeps_one_log_stream(self):
-        store = MaoStore(self.state_dir)
-        run = store.create_run("Replay")
-        brief = self.tasks_dir / "TASK.md"
-        brief.write_text("Fixture brief", encoding="utf-8")
-        task = store.create_task(run["run_id"], "replay", str(brief))
-        freeze_report(store, task["task_id"], read=True)
-        args = ("worker", "start", "--task", task["task_id"], "--agent", "generic",
-                "--wait", "--request-id", "worker-replay", "--", "/bin/echo", "fixture process")
-        _, started, _, _ = self._run_mao(*args)
-        _, replayed, _, _ = self._run_mao(*args)
-        self.assertTrue(replayed["replayed"])
-        self.assertEqual(started["worker"]["worker_id"], replayed["worker"]["worker_id"])
-        self.assertEqual(len(store.list_workers(run_id=run["run_id"])), 1)
-        _, read, _, _ = self._run_mao("worker", "read", started["worker"]["worker_id"], "--cursor", "0")
-        self.assertIn("fixture process", read["log_tail"])
-
     def test_e2e_worker_abandon_cli_survives_supervisor_timeout_and_blocks_release_until_exit(self) -> None:
         _, run, _, _ = self._run_mao("run", "create", "--name", "E2E Abandon")
         assert run is not None
@@ -841,8 +824,13 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         freeze_report(MaoStore(self.state_dir), task["task_id"], read=True)
 
         slow_ok = self.tmp_dir / "slow_ok.sh"
-        slow_ok.write_text("#!/bin/sh\nsleep 3\n", encoding="utf-8")
+        slow_ok.write_text("#!/bin/sh\nsleep 3\nprintf 'fixture process\\n'\n", encoding="utf-8")
         slow_ok.chmod(slow_ok.stat().st_mode | stat.S_IXUSR)
+        start_args = (
+            "worker", "start", "--task", task["task_id"], "--agent", "generic",
+            "--timeout", "10", "--wait", "--request-id", "req-wait-sigint",
+            "--", "/bin/sh", str(slow_ok),
+        )
 
         env = os.environ.copy()
         for k in list(env):
@@ -852,9 +840,7 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
         proc = subprocess.Popen(
             [
                 sys.executable, "-m", "mao", "--json", "--state-dir", str(self.state_dir),
-                "worker", "start", "--task", task["task_id"], "--agent", "generic",
-                "--timeout", "10", "--wait", "--request-id", "req-wait-sigint",
-                "--", "/bin/sh", str(slow_ok),
+                *start_args,
             ],
             cwd=str(self.tmp_dir),
             env=env,
@@ -894,16 +880,16 @@ class TestOrcaSemanticsCLI(unittest.TestCase):
             proc.communicate(timeout=5)
 
         # Replaying the exact same --wait --request-id attaches and returns the completed worker
-        _, replayed, _, _ = self._run_mao(
-            "worker", "start", "--task", task["task_id"], "--agent", "generic",
-            "--timeout", "10", "--wait", "--request-id", "req-wait-sigint",
-            "--", "/bin/sh", str(slow_ok),
-        )
-        assert replayed is not None
-        self.assertTrue(replayed.get("replayed"))
-        self.assertEqual(replayed["worker"]["worker_id"], launched_wid)
-        self.assertEqual(replayed["dispatch"]["status"], "unverified")
-        self.assertEqual(len(MaoStore(self.state_dir).list_workers(run_id=run_id)), 1)
+        for stage in ("interrupted wait", "completed worker"):
+            with self.subTest(stage=stage):
+                _, replayed, _, _ = self._run_mao(*start_args)
+                assert replayed is not None
+                self.assertTrue(replayed.get("replayed"))
+                self.assertEqual(replayed["worker"]["worker_id"], launched_wid)
+                self.assertEqual(replayed["dispatch"]["status"], "unverified")
+                self.assertEqual(len(store.list_workers(run_id=run_id)), 1)
+        _, read, _, _ = self._run_mao("worker", "read", launched_wid, "--cursor", "0")
+        self.assertEqual(read["log_tail"].count("fixture process"), 1)
 
     def test_cli_env_isolation_strict_receipt_ingest_wait_validation_and_human_outputs(self) -> None:
         _, run, _, _ = self._run_mao("run", "create", "--name", "Isolation And Human")
