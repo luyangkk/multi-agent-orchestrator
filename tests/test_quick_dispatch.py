@@ -78,7 +78,7 @@ class QuickDispatchAndProtocolTests(unittest.TestCase):
 
     def test_version_and_fast_path_capabilities(self) -> None:
         info = self._cli("--version")
-        self.assertEqual(info["version"], "0.6.0")
+        self.assertEqual(info["version"], "0.6.1")
         self.assertIn("quick-dispatch-v1", info["capabilities"])
         self.assertIn("workflow-solo-v1", info["capabilities"])
 
