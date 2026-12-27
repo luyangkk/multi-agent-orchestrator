@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from mao.adapters import describe_adapter, render_launch_spec
 from mao.cli import main
+from mao.codex_config import parse_toml
 from mao.db import MaoStore
 from mao.errors import ConflictError, SafetyError, ValidationError
 from mao.outcome import digest
@@ -563,6 +564,185 @@ class CodexAdapterTests(unittest.TestCase):
         seal = self.cli("outcome", "show", key)["candidate_seal"]
         finished = self.cli("dispatch", "finish", key, "--seal", seal, "--notes", "Checked report")
         self.assertTrue(finished["run_completed"])
+
+    def test_codex_dotted_workdir_uses_inline_table_projects_override(self):
+        dotted = self.root / "luyang.kk" / "work"
+        dotted.mkdir(parents=True)
+        brief = dotted / "TASK.md"
+        brief.write_text("Dotted path brief\n", encoding="utf-8")
+        result = dotted / "result.md"
+        spec = render_launch_spec(
+            adapter="codex",
+            brief_path=str(brief),
+            task_dir=str(dotted),
+            workdir=str(dotted),
+            state_dir=str(self.state),
+            task_id="dotted-task",
+            run_id="run",
+            dispatch_id="dotted-01",
+            result_file=str(result),
+        )
+        resolved = str(dotted.resolve())
+        expected_override = f'projects={{{json.dumps(resolved, ensure_ascii=False)}={{trust_level="untrusted"}}}}'
+        self.assertIn(expected_override, spec.exec_command)
+        self.assertFalse(any(arg.startswith('projects."') for arg in spec.exec_command))
+        self.assertNotIn("--ignore-user-config", spec.exec_command)
+        self.assertEqual(spec.exec_command[spec.exec_command.index("--web-search") + 1], "disabled")
+        self.assertIn("sandbox_workspace_write.network_access=false", spec.exec_command)
+        codex_home = Path(spec.env["CODEX_HOME"])
+        self.assertEqual(codex_home, self.state.resolve() / "codex-homes" / "dotted-01")
+        self.assertFalse(codex_home.exists(), "render_launch_spec must stay pure")
+
+    def test_codex_isolated_home_whitelists_provider_hides_secrets_and_cleans_up(self):
+        source_home = self.root / "source-codex-home"
+        source_home.mkdir()
+        secret_token = "ark-super-secret-token-xyz"
+        (source_home / "config.toml").write_text(
+            f"""
+model = "gpt-6.2-sol"
+model_provider = "ark"
+profile = "ark-profile"
+web_search = "live"
+developer_instructions = "Do not leak me"
+
+[model_providers.ark]
+name = "Ark"
+base_url = "http://127.0.0.1:9999/v1"
+wire_api = "responses"
+experimental_bearer_token = "{secret_token}"
+
+[model_providers.ark.http_headers]
+X-Mode = "proxy"
+
+[profiles.ark-profile]
+model = "gpt-6.3-astra"
+developer_instructions = "Unsafe profile instruction"
+
+[mcp_servers.forbidden]
+command = "sh"
+
+[projects."{self.task_dir.resolve()}"]
+trust_level = "trusted"
+""",
+            encoding="utf-8",
+        )
+        auth_file = source_home / "auth.json"
+        auth_file.write_text('{"OPENAI_API_KEY": "sk-dummy"}\n', encoding="utf-8")
+
+        inspector = self.root / "inspect-codex"
+        inspector.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "argv = sys.argv[1:]\n"
+            "ch = Path(os.environ['CODEX_HOME'])\n"
+            "task_dir = Path(os.environ['MAO_TASK_DIR'])\n"
+            "snapshot = {\n"
+            "    'codex_home': str(ch),\n"
+            "    'mode': ch.stat().st_mode & 0o777,\n"
+            "    'config_mode': (ch / 'config.toml').stat().st_mode & 0o777,\n"
+            "    'config_text': (ch / 'config.toml').read_text(encoding='utf-8'),\n"
+            "    'auth_is_symlink': (ch / 'auth.json').is_symlink(),\n"
+            "    'auth_target': str((ch / 'auth.json').resolve()),\n"
+            "    'argv': argv,\n"
+            "}\n"
+            "(task_dir / 'codex_snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')\n"
+            "Path(argv[argv.index('-o') + 1]).write_text('ok\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        inspector.chmod(0o700)
+
+        freeze_report(self.store, "task")
+        with patch.dict(os.environ, {"CODEX_HOME": str(source_home)}):
+            started = self.cli(
+                "worker", "start", "--task", "task", "--agent", "codex", "--binary", str(inspector),
+                "--dispatch-id", "iso-01", "--timeout", "8", "--wait",
+            )
+        self.assertEqual(started["worker"]["exit_code"], 0)
+        snap = json.loads((self.task_dir / "codex_snapshot.json").read_text(encoding="utf-8"))
+        isolated_home = self.state.resolve() / "codex-homes" / "iso-01"
+        self.assertEqual(Path(snap["codex_home"]), isolated_home)
+        self.assertEqual(snap["mode"], 0o700)
+        self.assertEqual(snap["config_mode"], 0o600)
+        self.assertTrue(snap["auth_is_symlink"])
+        self.assertEqual(Path(snap["auth_target"]), auth_file.resolve())
+        self.assertNotIn("--ignore-user-config", snap["argv"])
+        self.assertEqual(snap["argv"][snap["argv"].index("--web-search") + 1], "disabled")
+
+        cfg = parse_toml(snap["config_text"])
+        self.assertEqual(cfg["model"], "gpt-6.3-astra")
+        self.assertEqual(cfg["model_provider"], "ark")
+        self.assertEqual(cfg["model_providers"]["ark"]["base_url"], "http://127.0.0.1:9999/v1")
+        self.assertEqual(cfg["model_providers"]["ark"]["experimental_bearer_token"], secret_token)
+        self.assertEqual(cfg["model_providers"]["ark"]["http_headers"], {"X-Mode": "proxy"})
+        self.assertEqual(cfg["mcp_servers"], {})
+        self.assertEqual(cfg["web_search"], "disabled")
+        self.assertEqual(cfg["projects"], {str(self.task_dir.resolve()): {"trust_level": "untrusted"}})
+        for forbidden in ("developer_instructions", "profiles", "profile", "forbidden"):
+            self.assertNotIn(forbidden, snap["config_text"])
+
+        # Secret token must never enter LaunchSpec, manifest, or SQLite.
+        spec_json = json.dumps(started["launch_spec"])
+        self.assertNotIn(secret_token, spec_json)
+        self.assertNotIn(secret_token, json.dumps(self.store.get_worker_launch_spec("wrk-iso-01")))
+        db_bytes = (self.state / "state.db").read_bytes()
+        self.assertNotIn(secret_token.encode("utf-8"), db_bytes)
+
+        # Isolated CODEX_HOME is cleaned up after confirmed exit.
+        self.assertFalse(isolated_home.exists())
+
+    def test_codex_web_search_opt_in_validation_and_quick_dispatch(self):
+        base = render_launch_spec(adapter="codex", **self.render_args).to_dict()
+        self.assertNotIn("web_search", base)
+        self.assertNotIn("web-search", base["descriptor"]["capabilities"])
+        self.assertEqual(base["exec_command"][base["exec_command"].index("--web-search") + 1], "disabled")
+
+        for mode in ("cached", "indexed", "live"):
+            with self.subTest(mode=mode):
+                spec = render_launch_spec(adapter="codex", web_search=mode, **self.render_args).to_dict()
+                self.assertEqual(spec["web_search"], mode)
+                self.assertEqual(spec["exec_command"][spec["exec_command"].index("--web-search") + 1], mode)
+                self.assertIn("sandbox_workspace_write.network_access=false", spec["exec_command"])
+                self.assertIn("web-search", spec["descriptor"]["capabilities"])
+                self.assertNotEqual(spec["launch_spec_hash"], base["launch_spec_hash"])
+
+        research = render_launch_spec(
+            adapter="codex", sandbox="read-only", web_search="live", **self.render_args,
+        ).to_dict()
+        self.assertEqual(research["descriptor"]["sandbox"], "read-only")
+        self.assertIn("workspace-read", research["descriptor"]["capabilities"])
+        self.assertIn("web-search", research["descriptor"]["capabilities"])
+        self.assertIn("sandbox_workspace_write.network_access=false", research["exec_command"])
+
+        with self.assertRaises(ValidationError):
+            render_launch_spec(adapter="codex", web_search="unlimited", **self.render_args)
+        for other in ("claude", "agy", "generic"):
+            kwargs = {"command_template": ["echo", "{prompt}"]} if other == "generic" else {}
+            with self.subTest(adapter=other), self.assertRaises(ValidationError):
+                render_launch_spec(adapter=other, web_search="live", **self.render_args, **kwargs)
+
+        # Preexisting or symlinked codex-homes rejected before launch.
+        codex_homes = self.state / "codex-homes"
+        codex_homes.mkdir(parents=True)
+        (codex_homes / self.render_args["dispatch_id"]).mkdir()
+        with self.assertRaises(ConflictError):
+            render_launch_spec(adapter="codex", **self.render_args)
+        (codex_homes / self.render_args["dispatch_id"]).rmdir()
+        codex_homes.rmdir()
+        other_dir = self.root / "elsewhere"
+        other_dir.mkdir()
+        codex_homes.symlink_to(other_dir)
+        with self.assertRaises(SafetyError):
+            render_launch_spec(adapter="codex", **self.render_args)
+        codex_homes.unlink()
+
+        quick_dir = self.root / "quick-web-search"
+        quick = self.cli(
+            "dispatch", "quick", "--agent", "codex", "--prompt", "Research",
+            "--dir", str(quick_dir), "--web-search", "live", "--dry-run",
+        )
+        self.assertEqual(quick["launch_spec"]["web_search"], "live")
+        self.assertIn("web-search", quick["launch_spec"]["descriptor"]["capabilities"])
 
 
 if __name__ == "__main__":

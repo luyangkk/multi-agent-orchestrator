@@ -17,7 +17,8 @@ import time
 from typing import Any
 
 from mao import outcome_git
-from mao.adapters import assert_distinct_launch_paths, launch_paths
+from mao.adapters import DEFAULT_CODEX_WEB_SEARCH, assert_distinct_launch_paths, launch_paths
+from mao.codex_config import cleanup_codex_home, materialize_codex_home, resolve_source_codex_home
 from mao.db import MaoStore
 from mao.errors import ConflictError, MaoError, SafetyError, ValidationError
 from mao.models import (
@@ -677,6 +678,14 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
 
     log_path = Path(log_file)
 
+    source_codex_home = resolve_source_codex_home(os.environ)
+    codex_home_target = (
+        Path(spec_env["CODEX_HOME"])
+        if raw_spec.get("adapter") == "codex" and spec_env.get("CODEX_HOME")
+        else None
+    )
+    codex_web_search = str(raw_spec.get("web_search") or DEFAULT_CODEX_WEB_SEARCH)
+
     merged_env = os.environ.copy()
     merged_env.update(spec_env)
 
@@ -872,6 +881,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         err_w: int | None = None
         cwd_fd: int | None = None
         created_last_message_file: Path | None = None
+        created_codex_home: Path | None = None
         try:
             with store._connect() as conn:
                 dispatch_row, workspace = store._active_outcome_dispatch(conn, dispatch_id)
@@ -903,6 +913,13 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     msg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
                 ))
                 created_last_message_file = msg_path
+            if codex_home_target is not None:
+                created_codex_home = materialize_codex_home(
+                    codex_home_target,
+                    source_home=source_codex_home,
+                    workdir=workdir,
+                    web_search=codex_web_search,
+                )
             ack_r, ack_w = os.pipe()
             err_r, err_w = os.pipe()
             helper_cmd = [
@@ -935,6 +952,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     created_last_message_file.unlink()
                 except OSError:
                     pass
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             rc_sf = 127 if isinstance(exc, FileNotFoundError) else 126
             _settle_spawn_failure(str(exc), rc_sf, allowed_from=("starting",))
             return 1
@@ -966,6 +984,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     created_last_message_file.unlink()
                 except OSError:
                     pass
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             _write_log_line(
                 log_fh,
                 (
@@ -988,6 +1007,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     created_last_message_file.unlink()
                 except OSError:
                     pass
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             current_before = store.get_worker(worker_id)
             rc = terminate_process_group(
                 child_pid, child_pgid, grace_sec=_TERMINATE_GRACE_SEC, proc=proc
@@ -1022,6 +1042,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     created_last_message_file.unlink()
                 except OSError:
                     pass
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             store.settle_worker_and_dispatch(
                 worker_id,
                 "stopped",
@@ -1069,6 +1090,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     created_last_message_file.unlink()
                 except OSError:
                     pass
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             err_detail = err_bytes.decode("utf-8", errors="replace").strip() if err_bytes else str(ack_exc)
             _settle_spawn_failure(
                 f"Pre-exec ACK failed: {err_detail}",
@@ -1088,6 +1110,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     created_last_message_file.unlink()
                 except OSError:
                     pass
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             err_decoded = exec_err_bytes.decode("utf-8", errors="replace").strip()
             parts = err_decoded.split(":", 2)
             exc_type = parts[1] if len(parts) >= 2 else "OSError"
@@ -1253,6 +1276,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
     if timed_out or stopped_by_signal:
         _backfill_worker_meta(rc)
         if not child_group_alive:
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             store.confirm_worker_exit(
                 worker_id,
                 confirmed_at=end_now,
@@ -1276,6 +1300,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                 )
                 child_group_alive = is_pid_alive(child_pid) or is_pgid_alive(child_pgid)
             if not child_group_alive:
+                cleanup_codex_home(created_codex_home, state_dir=state_dir)
                 store.confirm_worker_exit(
                     worker_id,
                     confirmed_at=end_now,
@@ -1283,6 +1308,7 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
                     mark_exit_confirmed=True,
                 )
         elif current_worker["status"] == "abandoned" and not child_group_alive:
+            cleanup_codex_home(created_codex_home, state_dir=state_dir)
             store.confirm_worker_exit(
                 worker_id,
                 confirmed_at=end_now,
@@ -1293,6 +1319,8 @@ def run_supervisor(state_dir: Path, worker_id: str, spec_file: Path) -> int:
         return 0
 
     # Normal child exit before timeout: atomically claim 'exited' + ingest receipt or settle unverified.
+    if not child_group_alive:
+        cleanup_codex_home(created_codex_home, state_dir=state_dir)
     exit_conf = end_now if not child_group_alive else None
     res = settle_exited_worker(
         store,

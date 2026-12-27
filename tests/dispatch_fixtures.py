@@ -20,7 +20,7 @@ def write_workflow_binary(path):
         'case "$*" in\n'
         '  --version) echo "codex 1.0.0" ;;\n'
         '  --help|"exec --help") echo "exec --sandbox --cd --json --output-last-message '
-        'workspace-write read-only --skip-git-repo-check --ignore-user-config --ignore-rules '
+        'workspace-write read-only --skip-git-repo-check --web-search --ignore-rules '
         '--disable --config --model" ;;\n'
         f'  *) exec {shlex.quote(sys.executable)} {shlex.quote(str(AUTONOMOUS_WORKFLOW))} "$@" ;;\n'
         "esac\n",

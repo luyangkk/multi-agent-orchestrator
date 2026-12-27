@@ -97,7 +97,7 @@ class PreflightTest(RoutingTest):
             if name == "codex":
                 outputs[("exec", "--help")] = (
                     "--sandbox read-only workspace-write -C --json -o "
-                    "--skip-git-repo-check --ignore-user-config --ignore-rules --disable -c -m PRIVATE_HELP"
+                    "--skip-git-repo-check --web-search --ignore-rules --disable -c -m PRIVATE_HELP"
                 )
             return subprocess.CompletedProcess(argv, 0, outputs[tuple(argv[1:])])
 

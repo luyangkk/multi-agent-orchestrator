@@ -13,7 +13,7 @@ from typing import Any
 
 from mao import outcome, ssh_dispatch, task_profiles
 from mao._supervisor import is_pid_alive
-from mao.adapters import CODEX_SANDBOX_MODES, PROTOCOL_MODES, render_launch_spec
+from mao.adapters import CODEX_SANDBOX_MODES, CODEX_WEB_SEARCH_MODES, PROTOCOL_MODES, render_launch_spec
 from mao.cli.common import (
     _format_table, _parse_csv_list, _print_output, _read_text_or_file, _resolve_env_arg,
     _validate_wait_params, open_cli_store,
@@ -136,6 +136,8 @@ def add_parsers(
         p_disp_ssh.add_argument("--spec-version", type=int)
         p_disp_ssh.add_argument("--model")
         p_disp_ssh.add_argument("--effort")
+        p_disp_ssh.add_argument("--web-search", choices=CODEX_WEB_SEARCH_MODES, default=None,
+                                help="Codex built-in web search mode (default: disabled).")
         p_disp_ssh.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
 
         p_disp_report = disp_sub.add_parser("report", parents=[common], allow_abbrev=False,
@@ -181,6 +183,7 @@ def add_parsers(
         p_disp_quick.add_argument("--effort", default=None, help="Reasoning effort level for adapter.")
         p_disp_quick.add_argument("--permission-mode", default=None, help="Adapter permission/execution mode.")
         p_disp_quick.add_argument("--sandbox", choices=CODEX_SANDBOX_MODES, default=None, help="Codex sandbox mode.")
+        p_disp_quick.add_argument("--web-search", choices=CODEX_WEB_SEARCH_MODES, default=None, help="Codex built-in web search mode (default: disabled).")
         p_disp_quick.add_argument("--binary", default=None, help="Executable name or path for the adapter.")
         p_disp_quick.add_argument("--prompt-prefix", default=None, help="Optional prefix prepended to the worker prompt.")
         p_disp_quick.add_argument("--timeout", dest="timeout_sec", type=int, default=DEFAULT_TIMEOUT_SEC)
@@ -214,6 +217,7 @@ def add_parsers(
         p_wrk_start.add_argument("--effort", default=None, help="Reasoning effort level for adapter.")
         p_wrk_start.add_argument("--permission-mode", default=None, help="Adapter permission/execution mode.")
         p_wrk_start.add_argument("--sandbox", choices=CODEX_SANDBOX_MODES, help="Codex sandbox mode.")
+        p_wrk_start.add_argument("--web-search", choices=CODEX_WEB_SEARCH_MODES, default=None, help="Codex built-in web search mode (default: disabled).")
         p_wrk_start.add_argument(
             "--allowed-tools",
             action="append",
@@ -461,6 +465,7 @@ def _dispatch_quick(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             details={"result_file": str(result_path), "task_dir": str(task_dir)},
         )
 
+    web_search = getattr(args, "web_search", None)
     if args.dry_run:
         preview_spec = render_launch_spec(
             adapter=args.agent,
@@ -477,6 +482,7 @@ def _dispatch_quick(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             effort=args.effort,
             permission_mode=args.permission_mode,
             sandbox=args.sandbox,
+            web_search=web_search,
             timeout_sec=args.timeout_sec,
             stall_timeout_sec=args.stall_timeout_sec,
             binary=args.binary,
@@ -513,6 +519,8 @@ def _dispatch_quick(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
         "timeout_sec": args.timeout_sec,
         "stall_timeout_sec": args.stall_timeout_sec,
     }
+    if web_search is not None:
+        req_payload["web_search"] = web_search
 
     replayed = False
     if args.request_id is not None:
@@ -600,6 +608,7 @@ def _dispatch_quick(args: argparse.Namespace, store: MaoStore, wm: WorkerManager
             effort=args.effort,
             permission_mode=args.permission_mode,
             sandbox=args.sandbox,
+            web_search=web_search,
             timeout_sec=args.timeout_sec,
             stall_timeout_sec=args.stall_timeout_sec,
             result_file=str(result_path),
@@ -751,7 +760,8 @@ def handle(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, *, as_j
             _print_output(ssh_dispatch.start_ssh_dispatch(
                 store, task_id=args.task_id, host=args.host, remote_root=args.remote_root,
                 remote_mao=args.remote_mao, request_id=args.request_id, agent=args.agent,
-                spec_version=args.spec_version, model=args.model, effort=args.effort, timeout=args.timeout,
+                spec_version=args.spec_version, model=args.model, effort=args.effort,
+                web_search=args.web_search, timeout=args.timeout,
             ), as_json=as_json)
             return 0
         if action == "report":
@@ -937,7 +947,7 @@ def handle(args: argparse.Namespace, store: MaoStore, wm: WorkerManager, *, as_j
                 "protocol_mode": args.protocol_mode,
                 "override_prior_worker": False,
             }
-            for key in ("sandbox", "spec_version", "workspace_id"):
+            for key in ("sandbox", "web_search", "spec_version", "workspace_id"):
                 if getattr(args, key) is not None:
                     req_payload[key] = getattr(args, key)
             if args.dry_run:

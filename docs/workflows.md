@@ -86,6 +86,10 @@ This path supports ordinary run/task DAGs and the managed Claude, agy, and Codex
 
 For a read-access TaskSpec launched with Codex `--sandbox read-only`, the coordinator records the declared outcome using the worker's final report and verifies it independently. A confirmed normal zero exit, the token-bound declaration, and independent outcome evidence allow `finish` without a receipt. Write-access launches use the token-bound JSON receipt.
 
+### Codex Web Search Opt-In and Split-Role Workflows
+
+Codex launches default to `--web-search disabled` with `sandbox_workspace_write.network_access=false`, while loading only whitelisted connection/provider settings from the caller's `CODEX_HOME/config.toml` into an ephemeral per-dispatch `CODEX_HOME`. When a task needs built-in web search, opt in explicitly with `--web-search cached|indexed|live` on `worker start`, `dispatch quick`, or `dispatch ssh` (`network_access=false` remains enforced for shell commands). For stronger isolation, split research and editing across two tasks: run the research step with `--sandbox read-only --web-search live`, then run the implementation step with `--sandbox workspace-write --web-search disabled`.
+
 ### Controlled Effects and Independent Readback
 
 For a TaskSpec effect, a live worker with authorized state access can propose an `effect intent` using its launch token. A sandboxed worker can send the proposed effect ID and idempotency key to the coordinator to record. The coordinator resolves the approval gate and calls `effect execute` with the same idempotency key. `effect readback` gathers independent evidence and `effect reconcile` records the disposition when conclusive. Partial completion and unknown or in-flight effects block `finish`. The built-ins cover local mock, numeric-loopback HTTP, and a sandboxed fixture command. A Python caller can configure its own broker. See the [outcome lifecycle](architecture.md#310-outcome-settlement).

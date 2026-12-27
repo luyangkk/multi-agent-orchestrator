@@ -14,7 +14,7 @@ import tempfile
 from typing import Any
 
 from mao import outcome
-from mao.adapters import validate_ssh_host
+from mao.adapters import CODEX_WEB_SEARCH_MODES, validate_ssh_host
 from mao.db import MaoStore, open_store
 from mao.errors import BlockedError, ConflictError, NotFoundError, ValidationError
 from mao.models import (
@@ -89,7 +89,7 @@ def _check_spec(spec: dict[str, Any]) -> str:
 
 
 def _check_launch(options: dict[str, Any]) -> None:
-    outcome._object(options, "SSH launch", "agent model effort timeout")
+    outcome._object(options, "SSH launch", "agent model effort timeout", "web_search")
     if options["agent"] not in _AGENTS:
         raise ValidationError("Managed SSH requires a MAO-owned adapter")
     if type(options["timeout"]) is not int or options["timeout"] <= 0:
@@ -97,6 +97,13 @@ def _check_launch(options: dict[str, Any]) -> None:
     for key in ("model", "effort"):
         if options[key] is not None:
             outcome._text(options[key], key)
+    if options.get("web_search") is not None:
+        if options["agent"] != "codex":
+            raise ValidationError("--web-search is supported by the Codex adapter")
+        if options["web_search"] not in CODEX_WEB_SEARCH_MODES:
+            raise ValidationError(
+                f"Invalid Codex web_search {options['web_search']!r}; expected one of {', '.join(CODEX_WEB_SEARCH_MODES)}"
+            )
 
 
 def _check_origin(store: MaoStore, conn: sqlite3.Connection, dispatch_id: str, *, accepting: bool) -> sqlite3.Row:
@@ -117,7 +124,7 @@ def _check_origin(store: MaoStore, conn: sqlite3.Connection, dispatch_id: str, *
 def start_ssh_dispatch(
     store: MaoStore, *, task_id: str, host: str, remote_root: str, request_id: str, agent: str,
     remote_mao: str = "mao", spec_version: int | None = None, model: str | None = None,
-    effort: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC,
+    effort: str | None = None, web_search: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     store._outcome_coordinator()
     host = validate_ssh_host(host)
@@ -125,7 +132,9 @@ def start_ssh_dispatch(
     remote_root = _absolute_remote_path(remote_root, "Remote state root")
     if remote_mao != "mao":
         remote_mao = _absolute_remote_path(remote_mao, "Remote MAO executable")
-    options = dict(agent=agent, model=model, effort=effort, timeout=timeout)
+    options: dict[str, Any] = dict(agent=agent, model=model, effort=effort, timeout=timeout)
+    if web_search is not None:
+        options["web_search"] = web_search
     _check_launch(options)
     destination = dict(host=host, remote_root=remote_root, remote_mao=remote_mao)
     payload = dict(task_id=task_id, spec_version=spec_version, launch=options, **destination)
@@ -364,7 +373,8 @@ def _start_executor(store: MaoStore, prepared: dict[str, Any]) -> None:
         try:
             WorkerManager(store).start_worker(
                 task_id=dispatch["task_id"], adapter=options["agent"], model=options["model"],
-                effort=options["effort"], timeout_sec=options["timeout"], stall_timeout_sec=DEFAULT_STALL_TIMEOUT_SEC,
+                effort=options["effort"], web_search=options.get("web_search"),
+                timeout_sec=options["timeout"], stall_timeout_sec=DEFAULT_STALL_TIMEOUT_SEC,
                 dispatch_id=dispatch_id, workspace_id=dispatch["workspace_id"],
             )
         except ConflictError:

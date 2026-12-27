@@ -162,3 +162,21 @@ class ManagedSSHTest(RoutingTest):
         self.assertEqual({path.name for path in (self.remote_root / "attempts").iterdir()}, {dispatch_id, next_id})
         self._wait_for_executor_exit(next_id)
         self.cli("dispatch", "reject", next_id, "--reason", "Fixture cleanup")
+
+    def test_ssh_web_search_forwarding_and_non_codex_rejection(self):
+        task_id, _ = self._dag()
+        self.cli("dispatch", "ssh", "--task", task_id, "--host", "fixture",
+                 "--remote-root", str(self.remote_root), "--remote-mao", str(self.cli_path),
+                 "--agent", "claude", "--web-search", "live", "--request-id", "ws-claude", code=2)
+        started = self.cli("dispatch", "ssh", "--task", task_id, "--host", "fixture",
+                           "--remote-root", str(self.remote_root), "--remote-mao", str(self.cli_path),
+                           "--agent", "codex", "--web-search", "live", "--timeout", "30",
+                           "--request-id", "ws-codex")
+        dispatch_id = started["dispatch_id"]
+        executor = MaoStore(self.remote_root / "attempts" / dispatch_id)
+        launch = executor.get_worker_launch_spec(f"wrk-{dispatch_id}")
+        self.assertEqual(launch["web_search"], "live")
+        self.assertEqual(launch["exec_command"][launch["exec_command"].index("--web-search") + 1], "live")
+        self.gate.touch()
+        self._wait_for_executor_exit(dispatch_id)
+        self.cli("dispatch", "reject", dispatch_id, "--reason", "Fixture cleanup")

@@ -34,16 +34,18 @@ AGY_MODES = ("plan", "accept-edits", "auto")
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 CODEX_SANDBOX_MODES = ("workspace-write", "read-only")
+CODEX_WEB_SEARCH_MODES = ("disabled", "cached", "indexed", "live")
+DEFAULT_CODEX_WEB_SEARCH = "disabled"
 PROTOCOL_MODES = ("standard", "combined", "minimal")
 CODEX_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 CODEX_FIXED_OPTIONS = (
-    "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
+    "--skip-git-repo-check", "--ignore-rules",
     "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
     "-c", "project_root_markers=[]",
 )
 CODEX_EXEC_FLAGS = (
     ("--sandbox", "-s"), ("--cd", "-C"), ("--json",), ("--output-last-message", "-o"),
-    ("--skip-git-repo-check",), ("--ignore-user-config",), ("--ignore-rules",),
+    ("--skip-git-repo-check",), ("--web-search",), ("--ignore-rules",),
     ("--disable",), ("--config", "-c"), ("--model", "-m"),
 )
 
@@ -84,7 +86,7 @@ class AdapterOps:
     probe_mode: tuple[str, ...] | None
     extra_cache_keys: tuple[str, ...]
     describe_sandbox: Callable[[str, str | None, bool], str]
-    describe_capabilities: Callable[[str, str | None, bool, bool], tuple[str, ...]]
+    describe_capabilities: Callable[[str, str | None, bool, bool, str], tuple[str, ...]]
     build_command: Callable[[dict[str, Any]], tuple[list[str], str | None, list[str], list[str], bool]]
     probe_extra: Callable[
         [str, str, str, Callable[[str, tuple[str, ...], str], str]],
@@ -97,6 +99,7 @@ def describe_adapter(
     adapter: str, *, host: str = "local", codex_sandbox: str = "workspace-write",
     permission_mode: str | None = None, skip_permissions: bool = False,
     allow_interactive_tools: bool = False,
+    codex_web_search: str = DEFAULT_CODEX_WEB_SEARCH,
 ) -> AdapterDescriptor:
     ops = ADAPTERS.get(adapter)
     if ops is None:
@@ -105,9 +108,14 @@ def describe_adapter(
         raise ValidationError("Use dispatch ssh for managed remote report execution")
     if adapter == "codex" and codex_sandbox not in CODEX_SANDBOX_MODES:
         raise SafetyError(f"Unsupported Codex sandbox {codex_sandbox!r}")
+    if adapter == "codex" and codex_web_search not in CODEX_WEB_SEARCH_MODES:
+        raise ValidationError(
+            f"Invalid Codex web_search {codex_web_search!r}; expected one of {', '.join(CODEX_WEB_SEARCH_MODES)}",
+            details={"web_search": codex_web_search, "allowed": list(CODEX_WEB_SEARCH_MODES)},
+        )
     sandbox = ops.describe_sandbox(codex_sandbox, permission_mode, allow_interactive_tools)
     capabilities = ops.describe_capabilities(
-        codex_sandbox, permission_mode, skip_permissions, allow_interactive_tools
+        codex_sandbox, permission_mode, skip_permissions, allow_interactive_tools, codex_web_search
     )
     return AdapterDescriptor(
         launch_owner=ops.launch_owner,
@@ -202,6 +210,7 @@ class LaunchSpec:
     prompt_prefix: str | None = None
     launch_token: str | None = None
     protocol_mode: str = "standard"
+    web_search: str | None = None
 
     @property
     def inner_command(self) -> list[str]:
@@ -257,6 +266,8 @@ class LaunchSpec:
         }
         if self.protocol_mode != "standard":
             payload["protocol_mode"] = self.protocol_mode
+        if self.web_search is not None:
+            payload["web_search"] = self.web_search
         return payload
 
     def to_dict(self) -> dict[str, Any]:
@@ -848,6 +859,7 @@ def _build_generic_command(
 def _build_codex_command(
     *, binary: str | None, model: str | None, effort: str | None, sandbox: str,
     workdir: str, last_message_file: str, prompt: str, writable_roots: Sequence[str] = (),
+    web_search: str = DEFAULT_CODEX_WEB_SEARCH,
 ) -> list[str]:
     exe = "codex" if binary is None else binary
     if (not isinstance(exe, str) or not exe or exe.startswith("-") or exe != exe.strip()
@@ -861,14 +873,20 @@ def _build_codex_command(
         raise ValidationError("Codex model must be a model identifier")
     if effort is not None and effort not in CODEX_EFFORTS:
         raise ValidationError(f"Codex effort must be one of {', '.join(CODEX_EFFORTS)}")
+    if web_search not in CODEX_WEB_SEARCH_MODES:
+        raise ValidationError(
+            f"Invalid Codex web_search {web_search!r}; expected one of {', '.join(CODEX_WEB_SEARCH_MODES)}",
+            details={"web_search": web_search, "allowed": list(CODEX_WEB_SEARCH_MODES)},
+        )
 
     project = json.dumps(workdir, ensure_ascii=False)
     cmd = [
         exe, "exec", "--sandbox", sandbox, "-C", workdir, "--json", "-o", last_message_file,
+        "--web-search", web_search,
         "-c", 'approval_policy="never"', *CODEX_FIXED_OPTIONS,
         "-c", f"sandbox_workspace_write.writable_roots={json.dumps(list(writable_roots), ensure_ascii=False)}",
         "-c", "sandbox_workspace_write.network_access=false",
-        "-c", f'projects.{project}.trust_level="untrusted"',
+        "-c", f'projects={{{project}={{trust_level="untrusted"}}}}',
     ]
     if writable_roots:
         cmd.extend([
@@ -887,6 +905,7 @@ def _managed_capabilities(
     permission_mode: str | None,
     skip_permissions: bool,
     allow_interactive_tools: bool,
+    _codex_web_search: str,
 ) -> tuple[str, ...]:
     if not skip_permissions and not allow_interactive_tools and permission_mode != "plan":
         return ("workspace-write", "effects")
@@ -898,8 +917,11 @@ def _codex_capabilities(
     _permission_mode: str | None,
     _skip_permissions: bool,
     _allow_interactive_tools: bool,
+    codex_web_search: str,
 ) -> tuple[str, ...]:
     access = "read" if codex_sandbox == "read-only" else "write"
+    if codex_web_search != "disabled":
+        return (f"workspace-{access}", "effects", "web-search")
     return (f"workspace-{access}", "effects")
 
 
@@ -908,6 +930,7 @@ def _generic_capabilities(
     _permission_mode: str | None,
     skip_permissions: bool,
     _allow_interactive_tools: bool,
+    _codex_web_search: str,
 ) -> tuple[str, ...]:
     return ("unowned-launch",) if not skip_permissions else ()
 
@@ -957,6 +980,7 @@ def _build_codex_from_ctx(
         last_message_file=last_message_file,
         prompt=ctx["prompt"],
         writable_roots=ctx["writable_roots"],
+        web_search=ctx["web_search"],
     )
     return cmd, None, [], [], False
 
@@ -1094,6 +1118,8 @@ def launch_paths(spec: Mapping[str, Any]) -> list[tuple[str, str, str]]:
             paths.append((role, path_host, path))
     if host == "local":
         paths.append(("outcome", host, str(declaration_path(workdir, spec["dispatch_id"]))))
+    if spec["adapter"] == "codex" and spec["env"].get("CODEX_HOME"):
+        paths.append(("codex_home", host, spec["env"]["CODEX_HOME"]))
     if spec["adapter"] == "generic":
         for flag, value in _generic_outputs(spec["inner_command"]):
             if host == "local":
@@ -1154,6 +1180,7 @@ def render_launch_spec(
     effort: str | None = None,
     permission_mode: str | None = None,
     sandbox: str | None = None,
+    web_search: str | None = None,
     allowed_tools: list[str] | None = None,
     disallowed_tools: list[str] | None = None,
     allow_interactive_tools: bool = False,
@@ -1218,18 +1245,27 @@ def render_launch_spec(
     manifest_file = str(control_dir / f"wrk-{dispatch_str}.json")
     last_message_file = str(control_dir / f"{dispatch_str}.last-message.md") if adapter == "codex" else None
     codex_sandbox = "workspace-write" if sandbox is None else sandbox
+    codex_web_search = DEFAULT_CODEX_WEB_SEARCH if web_search is None else web_search
     if adapter == "codex":
         if codex_sandbox not in CODEX_SANDBOX_MODES:
             raise SafetyError(f"Unsupported Codex sandbox {codex_sandbox!r}")
+        if codex_web_search not in CODEX_WEB_SEARCH_MODES:
+            raise ValidationError(
+                f"Invalid Codex web_search {codex_web_search!r}; expected one of {', '.join(CODEX_WEB_SEARCH_MODES)}",
+                details={"web_search": codex_web_search, "allowed": list(CODEX_WEB_SEARCH_MODES)},
+            )
         if any(value is not None for value in (
             command_template, permission_mode, allowed_tools, disallowed_tools, env_path,
         )) or allow_interactive_tools or dangerously_skip_permissions:
             raise SafetyError("Codex accepts only typed launch options; command, tool and permission overrides are forbidden")
         workdir_str = os.path.realpath(workdir_str)
-    elif sandbox is not None:
-        raise ValidationError("--sandbox is supported by the Codex adapter")
-    elif adapter != "generic" and command_template is not None:
-        raise ValidationError("Command passthrough requires the generic adapter")
+    else:
+        if sandbox is not None:
+            raise ValidationError("--sandbox is supported by the Codex adapter")
+        if web_search is not None:
+            raise ValidationError("--web-search is supported by the Codex adapter")
+        if adapter != "generic" and command_template is not None:
+            raise ValidationError("Command passthrough requires the generic adapter")
     if protocol_mode == "minimal":
         if adapter not in MANAGED_ADAPTERS:
             raise ValidationError("Minimal protocol requires a managed adapter (claude, agy, or codex)")
@@ -1242,21 +1278,30 @@ def render_launch_spec(
         or (adapter == "codex" and codex_sandbox == "workspace-write")
     )
     additional_dir = task_dir_str
-    if private_protocol:
+    codex_home_dir: Path | None = None
+    if private_protocol or adapter == "codex":
         state_root = Path(state_dir_str).resolve()
-        protocol_parent = state_root / "protocols"
         workspace_root = Path(workdir_str).resolve()
-        control_roots = ("protocols", "specs", "logs", "effect-locks", "effect-mock", "effect-command")
+        control_roots = ("protocols", "codex-homes", "specs", "logs", "effect-locks", "effect-mock", "effect-command")
         if (state_root.is_relative_to(workspace_root)
                 or workspace_root == Path("/tmp").resolve()
                 or any(workspace_root.is_relative_to(state_root / name) for name in control_roots)):
             raise SafetyError("Choose a workspace outside shared control and temporary directories")
-        if protocol_parent.is_symlink():
-            raise SafetyError(f"Refused symlinked protocol directory: {protocol_parent}")
-        protocol_dir = protocol_parent / dispatch_str
-        if os.path.lexists(protocol_dir):
-            raise ConflictError(f"Refused pre-existing protocol directory: {protocol_dir}")
-        additional_dir = str(protocol_dir)
+        if private_protocol:
+            protocol_parent = state_root / "protocols"
+            if protocol_parent.is_symlink():
+                raise SafetyError(f"Refused symlinked protocol directory: {protocol_parent}")
+            protocol_dir = protocol_parent / dispatch_str
+            if os.path.lexists(protocol_dir):
+                raise ConflictError(f"Refused pre-existing protocol directory: {protocol_dir}")
+            additional_dir = str(protocol_dir)
+        if adapter == "codex":
+            codex_homes_parent = state_root / "codex-homes"
+            if codex_homes_parent.is_symlink():
+                raise SafetyError(f"Refused symlinked Codex home parent directory: {codex_homes_parent}")
+            codex_home_dir = codex_homes_parent / dispatch_str
+            if os.path.lexists(codex_home_dir):
+                raise ConflictError(f"Refused pre-existing Codex home directory: {codex_home_dir}")
 
     receipt_file = str(Path(additional_dir) / f"{dispatch_str}.receipt.json")
     logs_dir = Path(task_dir_str) if not private_protocol else Path(state_dir_str) / "logs"
@@ -1305,6 +1350,7 @@ def render_launch_spec(
         "allow_interactive_tools": allow_interactive_tools,
         "timeout_sec": timeout_sec,
         "sandbox": codex_sandbox,
+        "web_search": codex_web_search,
         "last_message_file": last_message_file,
         "writable_roots": (additional_dir,) if private_protocol else (),
         "command_template": command_template,
@@ -1333,6 +1379,8 @@ def render_launch_spec(
         env["MAO_RESULT_FILE"] = str(result_file)
     if retry_of:
         env["MAO_RETRY_OF"] = str(retry_of)
+    if codex_home_dir is not None:
+        env["CODEX_HOME"] = str(codex_home_dir)
 
     spec = LaunchSpec(
         adapter=adapter,
@@ -1354,6 +1402,7 @@ def render_launch_spec(
         descriptor=describe_adapter(
             adapter, host=host_str, codex_sandbox=codex_sandbox, permission_mode=eff_mode,
             skip_permissions=skip_perms, allow_interactive_tools=allow_interactive_tools,
+            codex_web_search=codex_web_search,
         ),
         approval_policy="never" if adapter == "codex" else None,
         timeout_sec=timeout_sec,
@@ -1363,6 +1412,11 @@ def render_launch_spec(
         prompt_prefix=normalized_prefix,
         launch_token=token_clean,
         protocol_mode=protocol_mode,
+        web_search=(
+            codex_web_search
+            if adapter == "codex" and codex_web_search != DEFAULT_CODEX_WEB_SEARCH
+            else None
+        ),
     )
     assert_distinct_launch_paths(launch_paths(spec.to_dict()))
     if "workspace-write" in spec.descriptor.capabilities and result_file:
