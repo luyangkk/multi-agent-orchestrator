@@ -17,8 +17,8 @@ Use this deterministic routing table to match governance overhead to task risk:
 | Tier | When to Use | Path | Required Overhead |
 | :--- | :--- | :--- | :--- |
 | **Tier 0: Skip `mao`** | Tiny, interactive, single-step work finishable in the main session with no need for isolation or durable audit trail. | Execute directly in the main session. | None. Do not initialize `.mao` or read reference docs. |
-| **Tier 1: Fast Path** | Isolated/async/headless execution needed **AND ALL hold**: low risk (`low`), no external `effects`, no widened/interactive tools, single deliverable (`report`), clear brief, no shared repo edits. | 2 commands: `mao dispatch quick --wait` → `mao dispatch accept`. | Capability check + 1-line sync note (agent, dir, result path). **Skip** `registry`, `plan`, `shadow`, `workflow intake`, and full 6-field Decision Card. |
-| **Tier 2: Full Governance** | **ANY holds**: Git repo code edits (`git_worktree`), external `effects` (`spending`/`sending`/`deleting`), widened permissions (`Bash`), multi-task DAG, SSH, `restricted` data, `medium`/`high` risk, or ambiguous multi-agent collaboration. | Standard `outcome` lifecycle + applicable reference guide below. | Full TaskSpec, independent checks, Decision Card, and gates as required. |
+| **Tier 1: Fast Path** | Isolated/async/headless execution needed **AND ALL hold**: low risk (`low`), no external `effects`, no widened/interactive tools, single deliverable (`report`), clear brief, no shared repo edits. | 2 commands: `mao dispatch quick --wait` → `mao dispatch accept`. | Capability check (on the target host) + 1-line sync note (host if remote, agent, dir, result path). **Skip** `registry`, `plan`, `shadow`, `workflow intake`, and full 6-field Decision Card. |
+| **Tier 2: Full Governance** | **ANY holds**: Git repo code edits (`git_worktree`), external `effects` (`spending`/`sending`/`deleting`), widened permissions (`Bash`), multi-task DAG, managed SSH (`dispatch ssh`), `restricted` data, `medium`/`high` risk, or ambiguous multi-agent collaboration. | Standard `outcome` lifecycle + applicable reference guide below. | Full TaskSpec, independent checks, Decision Card, and gates as required. |
 
 If a Tier 1 assumption breaks (e.g., task fails verification, needs shell/effects, or touches shared source files), **escalate immediately to Tier 2** — never downgrade a Tier 2 task to Tier 1. The CLI enforces hard gates and rejects ineligible `minimal` launches.
 
@@ -53,6 +53,8 @@ Useful flags: `--brief <TASK.md>` (instead of `--prompt`), `--dir <task_dir>`, `
 
 3. If verification fails or scope expands, **do not force accept**: run `mao dispatch reject "$DISPATCH_ID" --reason "$REASON" --json`, confirm worker exit, and continue on the Tier 2 retry/governance path.
 
+> **Host-local SSH**: Invoking host-local `mao dispatch quick` over an SSH shell (where the state DB, `task_dir`, and worker all reside on the target host) stays Tier 1 when all Tier 1 criteria hold: run `mao --version --json` on the target host via the same SSH channel, always pass `--request-id` (and an explicit `--state-dir` if not using a stable working directory) so replays after an SSH disconnect remain idempotent, and include the target host in the 1-line sync note. If the remote report must link into a local coordinator's multi-task DAG or cross-host settlement, escalate to Tier 2 (`mao dispatch ssh`).
+>
 > **Option A (`--protocol combined`)**: For tasks needing an explicit worker `launch_token` claim without maintaining two files (including `workflow solo` or custom `worker start` launches), use `--protocol combined` so the worker writes one combined receipt+outcome JSON.
 
 ---
@@ -74,5 +76,5 @@ Load the specific reference file matching your Tier 2 task — do not read all o
   [`references/routing-and-registry.md`](references/routing-and-registry.md)
 - **Adaptive, Live & Autonomous Workflows (`workflow-v1` / `solo` / `auto-v1`)** — Contracts, `solo` single-node objective fast-path (`--allow-solo` / `allow_solo: true`), collaborative templates, `workflow register`/`observe`/`reconcile`, and `workflow run --execute`:
   [`references/workflows-and-automation.md`](references/workflows-and-automation.md)
-- **Effects, Contracts, Git Worktrees, Multi-Task DAGs & SSH** — Full 6-step `outcome` settlement, `coding` worktrees, Codex `read-only` exception, `effect` readback/reconcile, `contract` baselines, DAG retries, and managed SSH reports:
+- **Effects, Contracts, Git Worktrees, Multi-Task DAGs & Managed SSH** — Full 6-step `outcome` settlement, `coding` worktrees, Codex `read-only` exception, `effect` readback/reconcile, `contract` baselines, DAG retries, and managed SSH reports:
   [`references/effects-and-contracts.md`](references/effects-and-contracts.md)

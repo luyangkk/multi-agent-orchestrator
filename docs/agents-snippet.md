@@ -30,7 +30,9 @@ Continue only when `capabilities` contains `outcome`. If `mao` is missing, use a
     --notes "<result read and specific checks performed>" --json
   ```
 
-- **Tier 2 (Full governance)**: Git repo edits (`git_worktree`), external `effects`, widened permissions (`Bash`), multi-task DAGs, SSH, `restricted` data, `medium`/`high` risk, or ambiguous multi-agent work. Use the full TaskSpec flow below.
+  Host-local `mao dispatch quick` invoked over an SSH shell remains Tier 1 when all Tier 1 criteria hold: run `mao --version --json` on the target host, pass `--request-id`, and note the host; use Tier 2 `dispatch ssh` for cross-host coordinator DAGs.
+
+- **Tier 2 (Full governance)**: Git repo edits (`git_worktree`), external `effects`, widened permissions (`Bash`), multi-task DAGs, managed SSH (`dispatch ssh`), `restricted` data, `medium`/`high` risk, or ambiguous multi-agent work. Use the full TaskSpec flow below.
 
 ### Run a Tier 2 local task
 
