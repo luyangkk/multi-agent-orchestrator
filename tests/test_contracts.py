@@ -18,7 +18,7 @@ from unittest import mock
 from mao.contract_runner import OUTPUT_LIMIT
 from mao.contracts import _in_window
 from mao.db import MaoStore
-from mao.models import is_pid_alive
+from mao.models import _parse_proc_stat, get_process_start_token, is_pid_alive
 from tests.dispatch_fixtures import claim_receipt, new_dispatch
 from tests.test_general_routing import RoutingTest
 
@@ -284,7 +284,17 @@ class ContractTest(RoutingTest):
         # The background process holds stdout after its parent exits. Use a
         # shell fixture so Python interpreter startup does not consume the deadline.
         command = self.work / "check"
-        command.write_text('#!/bin/sh\ntest -f done || exit 1\nsleep 30 &\necho "$!"\n')
+        command.write_text(
+            "#!/bin/sh\n"
+            "test -f done || exit 1\n"
+            "sleep 30 &\n"
+            'pid="$!"\n'
+            'if [ -r "/proc/$pid/stat" ]; then\n'
+            '  printf \'%s\\n%s\\n\' "$pid" "$(cat "/proc/$pid/stat")"\n'
+            "else\n"
+            '  printf \'%s\\n%s\\n\' "$pid" "$(TZ=UTC LC_ALL=C ps -o lstart= -p "$pid")"\n'
+            "fi\n"
+        )
         command.chmod(0o700)
         self.create(checks=[{"argv": ["./check"], "timeout_sec": 5}])
         self.done.touch()
@@ -292,13 +302,33 @@ class ContractTest(RoutingTest):
         self.assertEqual(result["verdict"], "unverified")
         self.assertEqual(result["checks"][0]["status"], "timeout")
         self.assertIn("check_0_timeout", result["reasons"])
-        output = result["checks"][0]["output"].strip()
-        self.assertRegex(output, r"^[1-9][0-9]*$")
-        child_pid = int(output)
-        deadline = time.monotonic() + 1
-        while is_pid_alive(child_pid) and time.monotonic() < deadline:
+        lines = [line.strip() for line in result["checks"][0]["output"].splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2, result["checks"][0]["output"])
+        self.assertRegex(lines[0], r"^[1-9][0-9]*$")
+        child_pid = int(lines[0])
+        if os.path.isdir("/proc"):
+            parsed = _parse_proc_stat(lines[1])
+            self.assertIsNotNone(parsed)
+            original_token = f"linux:{parsed['starttime']}" if parsed and parsed.get("starttime") else None
+        else:
+            prefix = "darwin" if sys.platform == "darwin" else "posix"
+            lstart_norm = " ".join(lines[1].split())
+            original_token = f"{prefix}:{lstart_norm}" if lstart_norm else None
+        self.assertTrue(original_token)
+
+        def _same_child_alive():
+            if not is_pid_alive(child_pid):
+                return False
+            current_token = get_process_start_token(child_pid)
+            return current_token is not None and current_token == original_token
+
+        deadline = time.monotonic() + 3
+        while _same_child_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertFalse(is_pid_alive(child_pid), "Timed-out check left its child running")
+        self.assertFalse(
+            _same_child_alive(),
+            f"Timed-out check left its child running (pid={child_pid}, token={original_token!r})",
+        )
         self.assertFalse(self.store.list_failures())
 
     def test_check_errors_and_inconclusive_baseline_cannot_establish_quality(self):
