@@ -345,6 +345,19 @@ def _assign(req: dict, path: str, choices: dict, assigned: dict, conflicts: dict
         yield from _assign(req, path, choices, {**assigned, role: candidate}, conflicts)
 
 
+def gate_margin(candidate: dict) -> float:
+    return min(gate["L"] - gate["threshold"] for gate in candidate["gates"].values())
+
+
+def routing_priorities(strategy: str, margin: float, scarce: int, seconds: float | None) -> tuple:
+    duration = seconds if seconds is not None else math.inf
+    if strategy == "quality":
+        return -margin, scarce, duration
+    if strategy == "economy":
+        return scarce, duration, -margin
+    return scarce, -margin, duration
+
+
 def _combination(path: str, assigned: dict, pools: dict, wave_id: str) -> dict:
     roles = dict(sorted(assigned.items()))
     pool_ids = sorted({c["pool_id"] for c in roles.values()})
@@ -353,7 +366,7 @@ def _combination(path: str, assigned: dict, pools: dict, wave_id: str) -> dict:
          "adjudication": all(role == "adjudicator" for role, c in roles.items() if c["pool_id"] == key)}
         for key in pool_ids
     ]
-    margin = min(gate["L"] - gate["threshold"] for c in roles.values() for gate in c["gates"].values())
+    margin = min(gate_margin(candidate) for candidate in roles.values())
     durations = [c["p90_seconds"] for c in roles.values()]
     return {
         "path": path, "roles": roles, "reservations": reservations,
@@ -364,11 +377,10 @@ def _combination(path: str, assigned: dict, pools: dict, wave_id: str) -> dict:
 
 
 def _rank(combination: dict, high: bool) -> tuple:
-    quality, cost = -combination["margin"], combination["scarce_units"]
-    duration = combination["p90_seconds"]
+    priorities = routing_priorities("quality" if high else "balanced", combination["margin"],
+                                    combination["scarce_units"], combination["p90_seconds"])
     stable = tuple((role, c["unit_id"], c["effort"]) for role, c in combination["roles"].items())
-    return (quality if high else cost, cost if high else quality,
-            duration if duration is not None else math.inf, combination["path"], stable)
+    return (*priorities, combination["path"], stable)
 
 
 def _shadow(req: dict, pick: dict, shadows: list, data: dict, pools: dict) -> dict | None:

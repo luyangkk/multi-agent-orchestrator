@@ -12,6 +12,13 @@ from mao.models import validate_safe_id
 
 STATUSES = ("pending", "running", "accepted", "failed", "blocked")
 FAILURES = ("INFRA", "QUOTA", "TRUNCATION", "QUALITY", "CONTRACT_VIOLATION")
+SCOPE_TOOLS = ("files", "shell", "network")
+SIGNAL_CHOICES = {
+    "task_type": ("mechanical", "coding", "research", "design", "diagnosis"),
+    "ambiguity": ("low", "high"),
+    "coupling": ("low", "high"),
+    "verifiability": ("objective", "review"),
+}
 
 
 def require(condition: bool, message: str) -> None:
@@ -95,7 +102,7 @@ def validate_contract(contract: Any) -> dict:
     strings(scope["read_paths"], "read_paths")
     strings(scope["write_paths"], "write_paths")
     strings(scope["tools"], "tools")
-    require(set(scope["tools"]) <= {"files", "shell", "network"}, "Unknown scope tool")
+    require(set(scope["tools"]) <= set(SCOPE_TOOLS), "Unknown scope tool")
     require(scope["sensitivity"] in ("public", "internal", "restricted"), "Invalid sensitivity")
     acceptance = contract["acceptance"]
     require(isinstance(acceptance, list) and 1 <= len(acceptance) <= 32, "Require 1..32 acceptance criteria")
@@ -112,12 +119,9 @@ def validate_contract(contract: Any) -> dict:
     require(covered <= approved, f"Unknown requirement IDs: {sorted(covered - approved)}")
     require(approved <= covered, f"Approved requirements without acceptance criteria: {sorted(approved - covered)}")
     signals = contract["signals"]
-    fields(signals, ("task_type", "ambiguity", "coupling", "verifiability", "parallelizable"))
-    require(signals["task_type"] in ("mechanical", "coding", "research", "design", "diagnosis"),
-            "Invalid task_type")
-    for key in ("ambiguity", "coupling"):
-        require(signals[key] in ("low", "high"), f"Invalid {key}")
-    require(signals["verifiability"] in ("objective", "review"), "Invalid verifiability")
+    fields(signals, (*SIGNAL_CHOICES, "parallelizable"))
+    for key, choices in SIGNAL_CHOICES.items():
+        require(signals[key] in choices, f"Invalid {key}")
     require(type(signals["parallelizable"]) is bool, "parallelizable must be boolean")
     budget = contract["budget"]
     fields(budget, ("max_nodes", "max_agent_calls", "max_replans", "context_chars", "reserved_output_chars"))

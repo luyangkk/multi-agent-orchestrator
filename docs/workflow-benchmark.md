@@ -5,6 +5,9 @@ routing inputs, verifier, and configured limits. Each trial has its own state
 database and output directory. A separate auditor checks the result to distinguish
 workflow completion from independent confirmation.
 
+To compare individual models and effort tiers before they have routing
+history, start with [capability evaluation](capability-evaluation.md).
+
 ## Run a Suite
 
 ```bash
@@ -25,7 +28,7 @@ The suite has these fields:
 | `schema_version` | `1` |
 | `site` | Approved registry export (nodes, units, profiles, and quota pools) |
 | `cases` | 1–8 objects with unique `id`, an existing workflow `contract`, and a contract-bound `policy` |
-| `arms` | 2–5 objects with unique `id` and a `planning` override |
+| `arms` | 2–5 objects with unique `id`, a `planning` override, optional routing `strategy` and optional `unit_id` for fixed solo |
 | `repetitions` | 1–5 repetitions per case and arm |
 | `max_runs` | Exactly `cases × arms × repetitions`, at most 40 |
 | `auditor` | Absolute executable `command` argv, `pool_id` from `site`, distinct `principal_id`, and `timeout_sec` |
@@ -42,11 +45,45 @@ planning:
 ]
 ```
 
-The same case policy is used in every arm except for the `planning` override.
+To isolate assignment quality, hold planning fixed and vary only the strategy.
+
+```json
+[
+  {"id":"baseline","planning":{"mode":"fixed","template":"direct"},"strategy":"first_fit"},
+  {"id":"ranked","planning":{"mode":"fixed","template":"direct"},"strategy":"quality"}
+]
+```
+
+Rows include the requested strategy and per-revision decisions. Both arms
+enforce pool capacity and independent acceptance. All other policy settings
+come from the same case.
 Choose a fixed template that fits the tasks and budget, and keep the same
 [runtime recovery grant](autonomous-workflows.md#runtime-recovery) across arms
 when testing planning rather than recovery. The direct arm is **not** a
 no-context baseline. Arm order rotates by repetition.
+
+### Compare a pinned model with routing
+
+Put the reference arm first. For a low-risk, solo-eligible contract use
+an approved unit with exactly one registered effort. For example,
+`{"id":"single","unit_id":"writer","planning":{"mode":"fixed","template":"solo"}}`.
+All original gates and the independent verifier remain active. For a
+diagnostic audit, the checker must inspect the solo deliverable directly.
+For a local offline rehearsal from the checkout, run
+`python3 -m unittest tests.test_workflow_benchmark.BenchmarkTests.test_priced_pinned_and_routed_arms`.
+
+The `paired` report matches trials by case and repetition. Deltas subtract
+the first arm from each candidate. The primary outcome is a controller pass
+confirmed by the independent auditor. Every assigned trial counts. At five
+or more cases, the descriptive interval resamples case means 500 times with
+a fixed seed. Repetitions stay together. Small suites are exploratory.
+
+With [pricing](autonomous-workflows.md#usage-and-price-estimates) enabled,
+include an auditor command price. The report counts priced trials and pairs.
+Complete coverage is required for `mean_usd_delta`, `estimated_total_usd`
+and `estimated_usd_per_confirmation`. The last metric includes the cost
+of failures and is null with zero confirmations. `p90_elapsed_seconds`
+uses timed controller runs only and excludes independent audit time.
 
 ## Independent Audit
 
@@ -157,7 +194,7 @@ collaborative arms use four dispatches versus one; adaptive also calls the plann
   it. Timing interrupted mid-measurement is unknown. Attention events are not
   a count of human interventions.
 - Equal configured limits do not imply equal spend. Planner token totals cover
-  only reported calls. Trial rows retain Codex worker samples; per-arm
+  only reported calls. Trial rows retain available worker samples. Per-arm
   `worker_usage` sums input and output tokens only when at least one attempt
   reports both counters. Read the totals alongside `worker_usage_reports` and
   `worker_usage_unreported_attempts` (including older measurements without

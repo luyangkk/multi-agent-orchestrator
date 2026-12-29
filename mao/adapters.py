@@ -88,6 +88,8 @@ class AdapterOps:
     describe_sandbox: Callable[[str, str | None, bool], str]
     describe_capabilities: Callable[[str, str | None, bool, bool, str], tuple[str, ...]]
     build_command: Callable[[dict[str, Any]], tuple[list[str], str | None, list[str], list[str], bool]]
+    efforts: tuple[str, ...] = ()
+    usage_format: str | None = None
     probe_extra: Callable[
         [str, str, str, Callable[[str, tuple[str, ...], str], str]],
         tuple[bool | None, dict[str, Any]],
@@ -1036,6 +1038,7 @@ ADAPTERS: MappingProxyType[str, AdapterOps] = MappingProxyType({
         describe_sandbox=lambda _sb, pm, _ai: f"claude:{pm or DEFAULT_CLAUDE_PERMISSION_MODE}",
         describe_capabilities=_managed_capabilities,
         build_command=_build_claude_from_ctx,
+        efforts=CLAUDE_EFFORTS, usage_format="claude_json",
     ),
     "agy": AdapterOps(
         name="agy",
@@ -1050,6 +1053,7 @@ ADAPTERS: MappingProxyType[str, AdapterOps] = MappingProxyType({
         describe_sandbox=lambda _sb, _pm, ai: "agy:sandboxed" if not ai else "agy:unsandboxed",
         describe_capabilities=_managed_capabilities,
         build_command=_build_agy_from_ctx,
+        efforts=AGY_EFFORTS, usage_format="agy_json",
     ),
     "codex": AdapterOps(
         name="codex",
@@ -1064,6 +1068,7 @@ ADAPTERS: MappingProxyType[str, AdapterOps] = MappingProxyType({
         describe_sandbox=lambda sb, _pm, _ai: sb,
         describe_capabilities=_codex_capabilities,
         build_command=_build_codex_from_ctx,
+        efforts=CODEX_EFFORTS, usage_format="codex_jsonl",
         probe_extra=_probe_codex_extra,
         validate_cache_extra=_validate_codex_cache_extra,
     ),
@@ -1197,6 +1202,7 @@ def render_launch_spec(
     outcome_binding_hash: str | None = None,
     worktree: dict[str, Any] | None = None,
     protocol_mode: str = "standard",
+    structured_usage: bool = False,
     include_effects: bool = True,
     required_outcomes: Sequence[Mapping[str, Any]] | None = None,
 ) -> LaunchSpec:
@@ -1361,6 +1367,8 @@ def render_launch_spec(
         "receipt_file": receipt_file,
         "launch_token": token_clean,
     })
+    if structured_usage and ADAPTERS[adapter].usage_format in ("claude_json", "agy_json"):
+        inner_command[1:1] = ["--output-format", "json"]
 
     env: dict[str, str] = {
         "MAO_STATE_DIR": state_dir_str,

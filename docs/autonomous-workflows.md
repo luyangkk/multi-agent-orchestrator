@@ -111,6 +111,128 @@ separately bound task workspaces. The runtime still relies on the selected
 adapter's actual enforcement; declared measurements and a contract digest alone
 do not create an operating-system sandbox.
 
+## Preview and compare workflows
+
+Check for `workflow-optimize-v1` in `mao --version --json`. New automatic
+assignments default to `routing.strategy = "quality"`. Existing registered
+assignments stay frozen on resume. For an offline preview, use the same
+contract and full execution policy as `workflow run`, plus a **registry**
+snapshot containing that policy's measurements and evidence.
+
+```sh
+mao workflow optimize --contract contract.json --policy policy.json \
+  --snapshot registry-snapshot.json --json
+```
+
+This reads local inputs only. For an adaptive case requiring a model proposal,
+pass the saved proposal via `--proposal proposal.json`. The preview assumes
+the resource usage shown in the snapshot. Live execution refreshes availability
+after planning, rechecks eligibility at launch and reserves each slot atomically.
+Only the live controller can launch workers. A workflow progress snapshot from
+`workflow snapshot` has a different schema.
+
+To compare several approved templates, set the policy's `planning` object to
+
+```json
+{"mode":"compare","templates":["direct","parallel","investigation"]}
+```
+
+The controller compiles each listed template against the same contract and
+registry snapshot. It checks graph and call limits, pinned initial context,
+independence, capability gates and available pools. Include `solo` explicitly
+to allow it on eligible tasks. Comparison uses the built-in templates, with
+zero model planning calls. Like fixed planning it supports granted runtime
+recovery and stops for coordinator attention on a quality rejection. Use
+adaptive planning for custom task decomposition and model-proposed repairs.
+
+The following fields are optional additions to the existing `routing` object.
+Replace `coverage` with an acceptance ID from the contract.
+
+```json
+{
+  "strategy": "quality",
+  "criterion_dims": {
+    "coverage": {"worker": {"coupled_implementation": 0.75}}
+  },
+  "record_evidence": true
+}
+```
+
+Each node uses its role requirements plus the dimensions for its assigned
+criteria. The highest threshold for each dimension wins. Missing, stale or
+insufficient evidence still blocks eligibility. An execution unit and its
+effort tier compete together. A node's margin is its smallest difference
+between the evidence lower bound and the required threshold.
+
+| Strategy | Assignment priorities in order |
+| --- | --- |
+| `quality` | Highest minimum margin, highest mean margin, fewest scarce worker calls, shortest estimated worker time |
+| `balanced` | Fewest scarce worker calls, highest minimum and mean margins, shortest time. High-risk contracts use quality priorities |
+| `economy` | Fewest scarce worker calls, shortest time, highest minimum and mean margins |
+| `first_fit` | First feasible combination in stable unit and effort order, for baseline comparisons |
+
+For template comparison, quality prioritizes minimum margin then task fit,
+balanced prioritizes scarce calls then task fit, and economy prioritizes
+scarce calls then worker count. Task fit means the template recommended by the
+contract's signals. The margins measure gate headroom. They do not predict
+verified success probability. Scarcity counts approved high-scarcity pool
+calls and carries no dollar estimate.
+
+Set `routing.different_family` to `true` to require different registered
+model families across contributors, adjudicators and final reviewers.
+Independent proposers also need distinct families. This adds to the mandatory
+principal checks. The solver includes frozen assignments and retired roles
+in the role separation checks. An unavailable family on a retired assignment
+blocks strict planning. At launch the selected family must still match.
+Registry family names are operator assertions. The default remains false.
+
+The search uses forward checking and optimistic bounds on failures, scarcity,
+minimum and mean margin and the worker critical path. It keeps the first
+equal-ranked solution in deterministic traversal order. The search considers
+up to 20,000 candidate placements per template. Inspect
+`decision.truncated` in the preview and `decisions` in run results. A truncated
+search reports its best feasible assignment so far or blocks if none was
+found. Each decision lists the selected units, up to two other individually
+eligible choices per node, and aggregate pool requirements. Alternative units
+may conflict with other nodes. Each worker attempt and verifier call consumes
+one wave unit. A mixed-use pool preserves its reserve floor for the entire
+plan. Single-lane pools can serialize ready nodes. Estimated worker time
+simulates dependencies, lanes and the parallel limit with measured P90s.
+Missing timings yield `null`. Revised plans estimate only unstarted workers.
+Verification, remaining work on bound nodes and external waits add time.
+
+On a decisive independent failure, adaptive repairs prefer a different
+eligible unit or effort for the failed role. Revision approval still binds
+the exact proposal. With `record_evidence` enabled, the controller records
+node-level attribution in the settlement transaction for independent passes
+and explicit failures. Each required dimension receives the node verdict.
+Use this only for checks that assess those dimensions. Unknown verdicts and
+operational failures supply no automatic quality samples. Review
+`mao evidence stats --task-family report --mode workflow --json` and refresh
+the evidence in the next policy using `mao evidence export`. The controller
+keeps each session's input evidence fixed.
+
+For automatic use of recent verified results, see [Workflow learning](workflow-learning.md).
+Set `routing.learning.mode` to `shadow` to compare the original and proposed
+routes before enabling any changes. Optional ML advice stays outside the optimizer.
+
+### Read-only source scouting
+
+For a compact handoff, supply explicit files within the contract's read paths
+and the roles that need the inventory.
+
+```sh
+mao workflow scout --contract contract.json --file src/parser.py \
+  --file tests/test_parser.py --role worker --role reviewer --json
+```
+
+Review the output and include it as `source_evidence` in the policy. The
+command reads up to 16 UTF-8 files of up to 256 KiB each. It reports paths,
+line counts and text digests. For Python it also lists imports, symbols with
+line numbers and a count of test-like definitions using static parsing.
+Source code is never executed. These unverified observations provide navigation
+hints. Workers still need to reproduce failures and check actual behavior.
+
 ## Native Planning Gateways
 
 Replace the planner's `command` with a `gateway` object:
@@ -379,22 +501,54 @@ wrong shape still fails validation; correcting the format does not waive
 independent acceptance. Use a fresh comparison directory when changing the
 prompt instead of mixing old and new benchmark trials.
 
+## Usage and price estimates
+
 `workflow run --json` lists `worker_usage` separately from planner `model_usage`.
-It records each exited Codex dispatch, including rejected attempts. The sample
-contains the requested model and effort, frozen `brief_chars`, and, when the
-JSONL log supplies usable counters, `completed_turns`, `input_tokens`,
-`output_tokens`, and `cached_input_tokens` if all reported turns include it.
-Unreadable, oversized (over 1 MiB), missing, or invalid usage reports are
-marked `reported: false`; missing counters are not zero. `brief_chars` measures
-only the task brief, not the full model input. These are diagnostics, not
-billing evidence or a spend limit. Benchmark summaries aggregate only the
-reported input and output token counts, not worker spend.
+It records exited attempts including rejections. Codex uses completed-turn
+JSONL events. Optional counters must be present across all turns. A pricing
+policy requests JSON output from Claude and agy. Use compatible CLI builds.
+MAO accepts a single `result` envelope with integer input and output counts.
+Missing, unrecognized, mixed, malformed or oversized reports (over 1 MiB)
+stay unknown. `brief_chars` measures only the task brief.
+
+Add a top-level `pricing` object to the automation policy. These illustrative
+rates are USD per million tokens and flat USD per external command call.
+Replace the example date, model IDs and prices with your own.
+
+```json
+{
+  "currency": "USD",
+  "as_of": "2026-01-01",
+  "rates": [
+    {"provider":"codex","model":"example-worker","input":2,"output":5,"cache_read":1},
+    {"provider":"openai","model":"example-planner","input":2,"output":6}
+  ],
+  "commands": {"planner":0,"verifier":0,"auditor":0}
+}
+```
+
+- Worker rate keys use the adapter name. Native planners use `openai` or
+  `anthropic`. Use the reported served model when available, otherwise
+  the requested model. Native planners use token rates. A flat planner
+  rate covers an external command only. Specify zero only for known free calls.
+- For [OpenAI usage](https://developers.openai.com/api/docs/guides/agents-api/observability),
+  cached input and reasoning are already included in the respective totals.
+  For [Anthropic usage](https://platform.claude.com/docs/en/build-with-claude/prompt-caching),
+  MAO includes separate cache reads and writes in `total_input_tokens`.
+  Raw planner `input_tokens` remains available. Worker input totals include cache.
+  Omit `cache_read` or `cache_write` to use the standard input rate for that
+  category. A separate rate requires the matching counter.
+- Inspect `cost.items`, `priced`, `attempts` and `known_subtotal`.
+  `estimated_total` is null for incomplete coverage, including a missing price
+  or a worker reporting multiple models. An estimate does not establish a
+  provider bill, subscription cost, balance or enforceable spend ceiling.
+  Price estimates never change routing or authorize another attempt.
 
 Verify file, environment and egress restrictions in the same target runtime
 before connecting real credentials. A completely offline sandbox demonstrates
 no network access, not an allowlist for a live model endpoint.
 
-## Remaining Goal Work
+## Further validation
 
 - Effectful tasks inside explicit grants and richer merge-conflict recovery.
 - Before a provider/model pilot, verify the effective launch restrictions and
@@ -409,5 +563,4 @@ no network access, not an allowlist for a live model endpoint.
   exact usage accounting, and strategy improvements backed by independent results.
 - Cross-platform execution, including Linux-only isolation checks.
 
-The full end-to-end autonomous-orchestration goal remains active until those
-requirements are implemented and verified at their actual scope.
+See the [routing roadmap](routing-roadmap.md) for planned trials.

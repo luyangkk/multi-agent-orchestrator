@@ -91,6 +91,16 @@ def identifier(value: Any, name: str = "id") -> str:
     return cleaned
 
 
+def validate_model(harness: str, model: Any) -> None:
+    # agy accepts display names such as "Orchestrator (Neon)" as one
+    # --model argument. Registry keys and path components remain slugs.
+    if harness == "agy" and isinstance(model, str) and len(model) <= 128:
+        word = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+        if ".." not in model and re.fullmatch(rf"{word}(?: {word})*(?: \({word}(?: {word})*\))?", model):
+            return
+    identifier(model, "model")
+
+
 def identifiers(values: Any, name: str) -> None:
     require(isinstance(values, list), f"{name} must be a list")
     for key in values:
@@ -183,8 +193,9 @@ def validate_entity(kind: str, item: dict) -> None:
             identifier(item["account_plan"], "account_plan")
     elif kind == "profile":
         fields(item, ("id", "harness", "model", "family", "dims", "priors"))
-        for key in ("harness", "model", "family"):
+        for key in ("harness", "family"):
             identifier(item[key], key)
+        validate_model(item["harness"], item["model"])
         identifiers(item["dims"], "dims")
         require(item["dims"] and set(item["dims"]) <= set(DIMS), f"Expected dimensions from {DIMS}")
         fields(item["priors"], tuple(item["dims"]))
@@ -252,7 +263,7 @@ def validate_site(site: dict) -> dict[str, dict]:
     return index
 
 
-def _valid_version(version: Any) -> bool:
+def valid_cli_version(version: Any) -> bool:
     return (isinstance(version, str) and len(version) <= _MAX_VERSION_LENGTH
             and not _SECRET.search(version) and _VERSION.fullmatch(version) is not None)
 
@@ -265,7 +276,7 @@ def effective_node(node: dict, report: dict, measured: dict) -> dict:
     observed = measured.get("tools", {})
     tools(observed)
     version = report.get("version")
-    require(version is None or _valid_version(version), "Invalid preflight version")
+    require(version is None or valid_cli_version(version), "Invalid preflight version")
     ready = bool(node["headless_ok"] and report.get("binary_found") is True
                  and report.get("headless_supported") is True and version)
     return {

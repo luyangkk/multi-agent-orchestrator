@@ -9,32 +9,36 @@ import time
 from mao import registry
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
+from mao.evidence import record_evidence
 from mao.errors import BlockedError, MaoError, NotFoundError, SafetyError, ValidationError
-from mao.orchestration.automation_io import Journal, atomic_json, atomic_text, codex_log_usage, read_json, read_text, session_lock
+from mao.orchestration.automation_io import Journal, atomic_json, atomic_text, read_json, read_text, session_lock, worker_usage
 from mao.orchestration.context import MAX_CATALOG_ITEMS, SENSITIVITY, build_context, validate_catalog, write_bundle
 from mao.orchestration.feedback import EVIDENCE_EXAMPLE, inspect_feedback
+from mao.orchestration import learning, metering, shadow
 from mao.orchestration.live import (
     advance_workflow, final_failure_id, load_bundle, observe_workflow, reconcile_workflow,
-    register_workflow, stage_revision_approval, validate_assignments,
+    register_workflow, stage_revision_approval,
 )
-from mao.orchestration.planning import create_plan, planner_request, revise_plan, validate_node
-from mao.orchestration.runtime import validate_principals
+from mao.orchestration.planning import planner_request, revise_plan
+from mao.orchestration.optimizer import STRATEGIES
+from mao.orchestration.routing import WorkflowRouter, routing_role
 from mao.orchestration.recovery import operational_failure, reroute_proposal, validate_recovery
 from mao.orchestration.schema import (
     acceptance_check_id, acceptance_checks, clone, digest, fields, identifier, integer, require, strings,
     text, validate_contract,
 )
-from mao.orchestration.templates import ROLES, TEMPLATES, instantiate, select_template, solo_eligible
+from mao.orchestration.templates import ROLES, TEMPLATES, solo_eligible
 from mao.preflight import preflight
-from mao.routing_data import DIRECT, validate_site
-from mao.selector import workflow_candidates
+from mao.routing_data import DIMS, number, validate_site
 from mao.task_profiles import render_profile
 from mao.worker import WorkerManager
 
 
 def validate_policy(policy: dict, contract: dict) -> dict:
     fields(policy, ("schema_version", "contract_digest", "planner", "verifier", "routing", "launch"),
-           ("workspace", "recovery", "planning", "source_evidence"))
+           ("workspace", "recovery", "planning", "source_evidence", "pricing"))
+    if "pricing" in policy:
+        metering.validate_prices(policy["pricing"])
     require(policy["schema_version"] == 1 and type(policy["schema_version"]) is int,
             "Unsupported automation policy version")
     # The grant covers the entire compiled contract, including any requirement links.
@@ -75,7 +79,21 @@ def validate_policy(policy: dict, contract: dict) -> dict:
         integer(config["timeout_sec"], "timeout_sec", 1, 3600)
     identifier(policy["verifier"].get("principal_id"), "verifier principal_id")
     routing = policy["routing"]
-    fields(routing, ("units", "roles", "inputs"))
+    fields(routing, ("units", "roles", "inputs"),
+           ("strategy", "criterion_dims", "record_evidence", "learning", "different_family"))
+    require(type(routing.get("different_family", False)) is bool, "different_family must be boolean")
+    require(routing.get("strategy", "quality") in STRATEGIES, "Unknown routing strategy")
+    require(type(routing.get("record_evidence", False)) is bool, "record_evidence must be boolean")
+    if "learning" in routing:
+        learning.validate_learning(routing)
+    overrides = routing.get("criterion_dims", {})
+    fields(overrides, (), tuple(item["id"] for item in contract["acceptance"]))
+    for roles in overrides.values():
+        fields(roles, (), ROLES)
+        for dimensions in roles.values():
+            fields(dimensions, (), DIMS)
+            for cutoff in dimensions.values():
+                number(cutoff, "criterion threshold")
     strings(routing["units"], "routing units")
     require(bool(routing["units"]), "Approve at least one routing unit")
     for unit in routing["units"]:
@@ -83,6 +101,10 @@ def validate_policy(policy: dict, contract: dict) -> dict:
     fields(routing["roles"], tuple(ROLES))
     for spec in routing["roles"].values():
         fields(spec, ("dims",), ("permission", "tools"))
+        fields(spec["dims"], (), DIMS)
+        require(bool(spec["dims"]), "Each role requires capability dimensions")
+        for cutoff in spec["dims"].values():
+            number(cutoff, "role threshold")
     fields(routing["inputs"], (), ("evidence", "measurements"))
     fields(policy["launch"], ("timeout_sec", "stall_timeout_sec", "max_parallel", "max_steps", "poll_interval"))
     for key in ("timeout_sec", "stall_timeout_sec", "max_parallel", "max_steps"):
@@ -100,6 +122,11 @@ def validate_policy(policy: dict, contract: dict) -> dict:
     if "recovery" in policy:
         validate_recovery(policy["recovery"], contract)
     if "planning" in policy:
+        if isinstance(policy["planning"], dict) and policy["planning"].get("mode") == "compare":
+            fields(policy["planning"], ("mode", "templates"))
+            templates = strings(policy["planning"]["templates"], "templates", minimum=2)
+            require(set(templates) <= TEMPLATES.keys(), "Unknown comparison template")
+            return clone(policy)
         fields(policy["planning"], ("mode",), ("template", "allow_solo"))
         require(policy["planning"]["mode"] in ("adaptive", "fixed"), "Unknown planning mode")
         if policy["planning"]["mode"] == "fixed":
@@ -118,6 +145,46 @@ def validate_policy(policy: dict, contract: dict) -> dict:
     return clone(policy)
 
 
+def preview_workflow(contract, policy, snapshot, proposal=None, *, store=None, compare_ranking=False):
+    contract = validate_contract(contract)
+    policy = validate_policy(policy, contract)
+    require(not any(question["blocking"] for question in contract["questions"]), "Resolve blocking questions first")
+    require(isinstance(snapshot, dict), "Expected a registry snapshot")
+    for key in ("measurements", "evidence"):
+        require(snapshot.get(key) == policy["routing"]["inputs"].get(key, {}),
+                f"Snapshot {key} differs from the approved policy")
+    router = WorkflowRouter(contract, policy, {"commands": {}})
+    if "learning" in policy["routing"]:
+        _coordinator_only("Workflow learning requires the coordinator")
+        require(store is not None, "Learning preview requires a state database")
+        router.learning = learning.history(store, contract, policy)
+    compare = policy.get("planning", {}).get("mode") == "compare"
+    if compare:
+        require(proposal is None, "Template comparison does not take a proposal")
+    initial = None if compare else router.initial_plan(None, proposal)
+
+    def solve(conservative):
+        if compare:
+            return router.compare(snapshot, conservative=conservative)
+        return initial, router.assign(initial, snapshot, conservative=conservative)
+
+    plan, registration = solve(False)
+    if compare_ranking and router.learning is not None:
+        _, selection = solve(True)
+
+        def summarize(selected):
+            info = selected["decision"]["learning"]
+            return {"template": selected["decision"]["template"], "fallback": info.get("fallback"),
+                    "proposed": {k: v["proposed"] for k, v in info["nodes"].items()}}
+
+        before, after = summarize(registration), summarize(selection)
+        registration["ranking_comparison"] = {
+            "current": before, "beta_lower": after,
+            "changed": None if before["fallback"] or after["fallback"] else before != after,
+        }
+    return {"advisory_only": True, "plan": plan, **registration}
+
+
 class Coordinator:
     def __init__(self, store: MaoStore, contract: dict, policy: dict, directory: Path):
         self.store = store
@@ -131,7 +198,8 @@ class Coordinator:
             "wave_id": "auto-" + digest(str(self.directory))[:24],
         })
         source_evidence = self.policy.get("source_evidence")
-        self.source_roles = source_evidence["by_role"] if source_evidence is not None else None
+        self.router = WorkflowRouter(self.contract, self.policy, self.journal.data)
+        self.source_roles = self.router.source_roles
         self.source_catalog = {"items": source_evidence["items"] if source_evidence is not None else []}
         self.source = None
         if "workspace" in policy:
@@ -145,82 +213,6 @@ class Coordinator:
                                      {"local": report}, self.policy["routing"]["inputs"])
         return snapshot, report
 
-    def _candidates(self, plan: dict, node: dict, snapshot: dict) -> list[dict]:
-        specs = self.policy["routing"]["roles"]
-        role = "lead_reviewer" if node["role"] == "reviewer" else (
-            "adjudicator" if node["role"] == "adjudicator" else "author")
-        requirement = {
-            "task_family": "coding" if self.source else "report", "risk": self.contract["risk"],
-            "sensitivity": self.contract["scope"]["sensitivity"], "paths": [DIRECT],
-            "roles": {"author": specs[node["role"]], "lead_reviewer": specs["reviewer"]},
-        }
-        if role == "adjudicator":
-            requirement["roles"]["adjudicator"] = specs["adjudicator"]
-        result = workflow_candidates(requirement, snapshot, role)
-        allowed = set(self.policy["routing"]["units"])
-        candidates = [item for item in result["candidates"] if item["unit_id"] in allowed
-                      and item["principal_id"] != self.policy["verifier"]["principal_id"]]
-        blocked_units = {unit for attempt in self.journal.data.get("runtime_recoveries", {}).values()
-                         for unit in attempt["units"]}
-        blocked_pools = {pool for attempt in self.journal.data.get("runtime_recoveries", {}).values()
-                         for pool in attempt["pools"]}
-        candidates = [item for item in candidates if item["unit_id"] not in blocked_units
-                      and item["pool_id"] not in blocked_pools]
-        if not candidates:
-            raise BlockedError("No independently eligible approved routing unit",
-                               details={"node": node["id"], "skipped": result["skipped"]})
-        return candidates
-
-    def _assign(self, plan: dict, previous: dict | None = None) -> tuple[dict, dict]:
-        snapshot, report = self._routing()
-        index = validate_site(snapshot["site"])
-        selected = {}
-        current_names = {node["id"] for node in plan["nodes"]}
-        if previous:
-            for name, state in previous["snapshot"]["nodes"].items():
-                if state["attempts"] and name in current_names:
-                    selected[name] = self.journal.data["routes"][name]
-        candidates = {node["id"]: self._candidates(plan, node, snapshot)
-                      for node in plan["nodes"] if node["id"] not in selected}
-        names = sorted(candidates, key=lambda name: (len(candidates[name]), name))
-
-        def search(position):
-            if position == len(names):
-                return True
-            name = names[position]
-            if name in selected:
-                return search(position + 1)
-            failed_principals: set[str] = set()
-            for candidate in candidates[name]:
-                pid = candidate["principal_id"]
-                if pid in failed_principals:
-                    continue
-                selected[name] = candidate
-                principals = {node["id"]: selected.get(node["id"], {}).get("principal_id") for node in plan["nodes"]}
-                try:
-                    validate_principals(plan, principals)
-                except ValidationError:
-                    failed_principals.add(pid)
-                    continue
-                if search(position + 1):
-                    return True
-                failed_principals.add(pid)
-            selected.pop(name, None)
-            return False
-
-        if not search(0):
-            raise BlockedError("Approved routing units cannot satisfy role independence")
-        assignments = {}
-        for name, candidate in selected.items():
-            profile = index["profile"][candidate["profile_id"]]
-            runtime = index["node"][candidate["node_id"]]
-            require(runtime["host"] == "local" and profile["harness"] in ("codex", "claude", "agy"),
-                    "Automatic workers require a supported local adapter")
-            assignments[name] = {"principal_id": candidate["principal_id"], "adapter": profile["harness"],
-                                 "model": profile["model"],
-                                 "effort": None if candidate["effort"] == "default" else candidate["effort"]}
-        return {"nodes": validate_assignments(plan, {"nodes": assignments})}, selected
-
     def _planner(self, plan=None, snapshot=None, failures=None):
         request = planner_request(self.contract, plan, snapshot)
         request["failure_evidence"] = failures or []
@@ -231,23 +223,6 @@ class Coordinator:
                 {key: event[key] for key in ("node", "dispatch_id", "failure_class")} for event in failures or []
             ]
         return self.journal.command(self.store, "planner", self.policy["planner"], request)
-
-    def _pin_sources(self, proposal: dict) -> dict:
-        if self.source_roles is None:
-            return proposal
-        fields(proposal, ("template", "rationale", "nodes"))
-        nodes = proposal["nodes"]
-        require(isinstance(nodes, list) and len(nodes) <= self.contract["budget"]["max_nodes"],
-                "Workflow exceeds its node budget")
-        criteria = {item["id"] for item in self.contract["acceptance"]}
-        pinned = []
-        for node in nodes:
-            validate_node(node, criteria)
-            required = self.source_roles.get(node["role"], [])
-            require(set(node["evidence_ids"]) <= set(required),
-                    f"Node {node['id']} requests evidence not approved for its role")
-            pinned.append({**node, "evidence_ids": required})
-        return {**proposal, "nodes": pinned}
 
     def _check_source_ids(self, node: dict) -> None:
         if self.source_roles is not None:
@@ -268,28 +243,25 @@ class Coordinator:
         return bundle
 
     def _initialize(self):
+        if "learning" in self.policy["routing"]:
+            self.router.learning = learning.freeze(self.store, self.journal.data["identity"],
+                                                   self.contract, self.policy)
         if self.journal.data["run_id"]:
             return
         plan = self.journal.data.get("initial_plan")
+        if plan is None and self.policy.get("planning", {}).get("mode") == "compare":
+            snapshot, _ = self._routing()
+            plan, registration = self.router.compare(snapshot)
+            self.journal.data.update(initial_plan=plan, registration=registration)
+            self.journal.save()
         if plan is None:
-            planning = self.policy.get("planning", {"mode": "adaptive"})
-            allow_solo = bool(planning.get("allow_solo", False))
-            template, reason = select_template(self.contract, allow_solo=allow_solo)
-            if planning["mode"] == "fixed":
-                template = planning["template"]
-                reason = "Explicit fixed workflow; independent acceptance remains mandatory."
-                proposal = {"template": template, "rationale": reason, "nodes": instantiate(template, self.contract)}
-            elif template not in ("solo", "direct") or self.contract["signals"]["verifiability"] == "review":
-                proposal = self._planner()
-            else:
-                proposal = {"template": template, "rationale": reason, "nodes": instantiate(template, self.contract)}
-            plan = create_plan(self.contract, self._pin_sources(proposal))
+            plan = self.router.initial_plan(self._planner)
             self.journal.data["initial_plan"] = plan
             self.journal.save()
         registration = self.journal.data.get("registration")
         if registration is None:
-            assignments, routes = self._assign(plan)
-            registration = {"assignments": assignments, "routes": routes}
+            snapshot, _ = self._routing()
+            registration = self.router.assign(plan, snapshot)
             self.journal.data["registration"] = registration
             self.journal.save()
         assignments, routes = registration["assignments"], registration["routes"]
@@ -303,6 +275,8 @@ class Coordinator:
             run_id="auto-" + digest(self.journal.data["identity"])[:24],
         )
         self.journal.data.update(run_id=receipt["run_id"], routes=routes)
+        if "decision" in registration:
+            self.journal.data["decisions"] = [registration["decision"]]
         self.journal.event("registered", plan_digest=plan["plan_digest"], template=plan["template"])
 
     def _catalog(self, observed: dict) -> dict:
@@ -333,12 +307,15 @@ class Coordinator:
         task = self.store.get_task(task_id)
         route = self.journal.data["routes"][name]
         snapshot, report = self._routing()
-        eligible = self._candidates(plan, node, snapshot)
+        index = validate_site(snapshot["site"])
+        eligible = self.router.candidates(node, snapshot, index)
         keys = ("unit_id", "effort", "principal_id", "pool_id", "node_id", "profile_id")
+        if self.policy["routing"].get("different_family"):
+            keys += ("family",)
         require(any(all(item[key] == route[key] for key in keys) for item in eligible),
                 "Frozen assignment is no longer eligible; do not silently reroute it")
         assigned = observed["assignments"][name]
-        profile = validate_site(snapshot["site"])["profile"][route["profile_id"]]
+        profile = index["profile"][route["profile_id"]]
         require(profile["model"] == assigned["model"] and profile["harness"] == assigned["adapter"],
                 "Registry model changed after assignment")
         self._check_source_ids(node)
@@ -387,6 +364,18 @@ class Coordinator:
                 "source_binding": source_binding, "spec_sha": prepared_spec["spec_sha"],
                 "node_id": name, "brief_chars": context["context_chars"],
             }
+            version = snapshot["reports"][route["node_id"]].get("version")
+            if self.policy["routing"].get("record_evidence") and plan["revision"] == 1 and version:
+                self.journal.data["workers"][dispatch_id].update(cli_version=version, workflow_role=node["role"])
+                self.journal.data["workers"][dispatch_id]["learning_group"] = learning.group_id(
+                    route, profile, version, node, self.router.role_spec(node)["dims"])
+            if self.router.learning is not None:
+                analysis = self.journal.data["decisions"][-1]["nodes"][name].get("analysis")
+                if analysis and plan["revision"] == 1 and version:
+                    target = digest([route[k] for k in keys] + [profile["harness"], profile["model"], version])
+                    self.journal.data["workers"][dispatch_id]["analysis"] = {**analysis, "target": target}
+                shadow.record(self.store, dispatch_id, plan, node, route, self.journal.data["decisions"][-1],
+                              self.policy, version)
             self.journal.save()
 
         feedback_format = (
@@ -399,6 +388,7 @@ class Coordinator:
             binary=report["agents"][assigned["adapter"]]["path"],
             workspace_id=task_id, dispatch_id=dispatch_id, spec_version=prepared_spec["version"],
             on_before_worker_commit=reserve_worker_slot,
+            structured_usage="pricing" in self.policy,
             timeout_sec=self.policy["launch"]["timeout_sec"],
             stall_timeout_sec=self.policy["launch"]["stall_timeout_sec"],
             protocol_mode="combined" if plan["template"] == "solo" else "standard",
@@ -464,10 +454,25 @@ class Coordinator:
             text(item["evidence"], "independent verification evidence", 4000)
         return response
 
-    def _reject(self, observed: dict, name: str, reason: str, failure_class: str = "QUALITY"):
+    def _record_sample(self, dispatch_id, sample, *, passed):
+        if not self.policy["routing"].get("record_evidence"):
+            return
+        for dimension in sample["dimensions"]:
+            record_evidence(
+                self.store, dispatch_id=dispatch_id, unit_id=sample["unit_id"], role=sample["role"],
+                dimension=dimension, task_family="coding" if self.source else "report", effort=sample["effort"],
+                mode="workflow", acceptance_version=digest(self.contract["acceptance"]),
+                deadline_seconds=self.policy["launch"]["timeout_sec"],
+            )
+        learning.record_sample(self.store, dispatch_id, self.contract, self.policy,
+                               self.journal.data["workers"][dispatch_id], passed)
+
+    def _reject(self, observed: dict, name: str, reason: str, failure_class: str = "QUALITY", *, sample=None):
         dispatch_id = observed["details"][name]["dispatch_id"]
         intent = {"node": name, "task_id": observed["details"][name]["task_id"],
                   "reason": reason, "failure_class": failure_class}
+        if sample:
+            intent["sample"] = sample
         pending = self.journal.data.setdefault("rejections", {})
         require(dispatch_id not in pending or pending[dispatch_id]["intent"] == intent,
                 "Rejection changed after it was journaled")
@@ -496,6 +501,12 @@ class Coordinator:
                 if not any(item["source"] == "manual" and item["failure_class"] == intent["failure_class"]
                            and item["reason"] == intent["reason"] for item in failures):
                     self.store.record_failure(intent["failure_class"], intent["reason"], dispatch_id=dispatch_id)
+                if "sample" in intent:
+                    self._record_sample(dispatch_id, intent["sample"], passed=False)
+            if "sample" in intent:
+                sample = intent["sample"]
+                failed = [sample["workflow_role"], sample["unit_id"], sample["effort"]]
+                self.journal.data.setdefault("failed_routes", []).append(failed)
             self.store.release_workspace(dispatch["workspace_id"], dispatch_id, dispatch["generation"])
             record["completed"] = True
             self.journal.event("rejected", node=intent["node"], dispatch_id=dispatch_id,
@@ -522,8 +533,14 @@ class Coordinator:
             self._reject(observed, name, "Invalid or missing worker evidence: " + str(error))
             return
         response = self._verification(request)
-        if any(item["verdict"] != "pass" for item in response["criteria"]):
-            self._reject(observed, name, json.dumps(response, ensure_ascii=False))
+        node = next(node for node in observed["plan"]["nodes"] if node["id"] == name)
+        route = self.journal.data["routes"][name]
+        sample = {"unit_id": route["unit_id"], "effort": route["effort"], "role": routing_role(node),
+                  "workflow_role": node["role"], "dimensions": sorted(self.router.role_spec(node)["dims"])}
+        verdicts = {item["verdict"] for item in response["criteria"]}
+        if verdicts != {"pass"}:
+            self._reject(observed, name, json.dumps(response, ensure_ascii=False),
+                         sample=sample if "fail" in verdicts else None)
             return
         actor = self.policy["verifier"]["principal_id"]
         subject = response["subject_digest"]
@@ -544,10 +561,11 @@ class Coordinator:
                 }
             self.journal.save()
             self.store.finish_outcome_dispatch(dispatch_id, seal=evidence["candidate_seal"], notes=response["summary"])
+            self._record_sample(dispatch_id, sample, passed=True)
         self.journal.event("accepted", node=name, dispatch_id=dispatch_id, seal=evidence["candidate_seal"])
 
     def _replan(self, observed: dict):
-        if self.policy.get("planning", {}).get("mode") == "fixed":
+        if self.policy.get("planning", {}).get("mode") in ("fixed", "compare"):
             raise BlockedError("Fixed workflow failed; no adaptive model replanning is authorized")
         plan = observed["plan"]
         if plan["revision"] > self.contract["budget"]["max_replans"]:
@@ -582,11 +600,13 @@ class Coordinator:
 
     def _apply_revision(self, observed: dict, proposal: dict, reason: str, *, recovery_key=None):
         plan = observed["plan"]
-        revised = revise_plan(plan, self._pin_sources(proposal), observed["snapshot"], reason)
+        revised = revise_plan(plan, self.router.pin_sources(proposal), observed["snapshot"], reason)
         failed = {name for name, state in observed["snapshot"]["nodes"].items() if state["status"] == "failed"}
         require(not failed & {node["id"] for node in revised["nodes"]},
                 "Replanning must replace failed nodes, not repeat a failed strategy")
-        assignments, routes = self._assign(revised, observed)
+        snapshot, _ = self._routing()
+        selection = self.router.assign(revised, snapshot)
+        assignments, routes = selection["assignments"], selection["routes"]
         directory = self.directory / ("revision-" + str(revised["revision"]))
         if not directory.exists():
             artifacts = self._catalog(observed)
@@ -597,7 +617,7 @@ class Coordinator:
         self.journal.data["pending_revision"] = {
             "directory": str(directory), "assignments": assignments, "routes": routes,
             "plan_digest": revised["plan_digest"], "expected_state_digest": observed["state_digest"],
-            "recovery_key": recovery_key,
+            "recovery_key": recovery_key, "decision": selection["decision"],
         }
         if recovery_key is None:
             self.journal.data["pending_revision"]["approval"] = {
@@ -641,6 +661,8 @@ class Coordinator:
             reconcile_workflow(self.store, run_id, bundle, pending["assignments"], request_id,
                                pending["expected_state_digest"])
         self.journal.data["routes"] = pending["routes"]
+        if "decision" in pending:
+            self.journal.data.setdefault("decisions", []).append(pending["decision"])
         if pending.get("recovery_key"):
             self.journal.data["runtime_recoveries"][pending["recovery_key"]]["status"] = "applied"
         del self.journal.data["pending_revision"]
@@ -653,9 +675,7 @@ class Coordinator:
             self.source.check_original()
         sampled = False
         for dispatch_id, reservation in self.journal.data["workers"].items():
-            if reservation.get("pool_released") is True and (
-                "usage" in reservation or reservation.get("adapter") not in (None, "codex")
-            ):
+            if reservation.get("pool_released") is True and "usage" in reservation:
                 continue
             try:
                 dispatch = self.store.get_dispatch(dispatch_id)
@@ -671,16 +691,26 @@ class Coordinator:
                     reservation["pool_released"] = True
                     reservation["adapter"] = worker["adapter"]
                     sampled = True
-                if worker["adapter"] == "codex" and "usage" not in reservation:
+                if "usage" not in reservation:
                     reservation["usage"] = {
                         "dispatch_id": dispatch_id, "node_id": reservation.get("node_id"),
                         "brief_chars": reservation.get("brief_chars"),
                         "requested_model": worker["model"], "requested_effort": worker["effort"],
-                        **codex_log_usage(Path(worker["log_file"])),
+                        "adapter": worker["adapter"],
+                        **worker_usage(worker["adapter"], Path(worker["log_file"]), structured="pricing" in self.policy),
                     }
+                    if self.router.learning is not None and reservation["usage"]["reported"]:
+                        shadow.record_usage(self.store, dispatch_id, reservation["usage"])
                     sampled = True
         if sampled:
             self.journal.save()
+
+    def _waiting_for_lane(self, pool_id):
+        pool = self.store.get_pool(pool_id)
+        return pool["active_units"] >= pool["max_lanes"] and any(
+            worker["pool_id"] == pool_id and not worker.get("pool_released")
+            for worker in self.journal.data["workers"].values()
+        )
 
     def run(self) -> dict:
         if any(question["blocking"] for question in self.contract["questions"]):
@@ -717,6 +747,9 @@ class Coordinator:
                 return self._result(observed["advice"]["status"], actions=observed["advice"]["actions"])
             verifications = [item for item in observed["attention"] if item["action"] == "verify_outcome"]
             if verifications:
+                if self._waiting_for_lane(self.policy["verifier"]["pool_id"]):
+                    time.sleep(self.policy["launch"]["poll_interval"])
+                    continue
                 for action in verifications:
                     self._verify_node(observed, action["node"])
                 continue
@@ -803,6 +836,8 @@ class Coordinator:
             available = self.policy["launch"]["max_parallel"] - running
             for action in observed["advice"]["actions"]:
                 if action["action"] == "prepare_dispatch" and available > 0 and not failures:
+                    if self._waiting_for_lane(self.journal.data["routes"][action["node"]]["pool_id"]):
+                        continue
                     try:
                         self._dispatch(observed, action["node"])
                     except MaoError as error:
@@ -820,9 +855,10 @@ class Coordinator:
     def _result(self, status: str, **details) -> dict:
         run_id = self.journal.data["run_id"]
         run_status = self.store.get_run(run_id)["status"] if run_id else None
-        return {"status": status, "run_id": run_id, "run_status": run_status, "session": str(self.journal.path),
+        result = {"status": status, "run_id": run_id, "run_status": run_status, "session": str(self.journal.path),
                 "final_acceptance": "pass" if status == "completed" else "unverified",
                 "events": self.journal.data["events"],
+                "decisions": self.journal.data.get("decisions", []),
                 "runtime_recoveries": list(self.journal.data.get("runtime_recoveries", {}).values()),
                 "source_delivery": (self.journal.data.get("completion", {}).get("delivery")
                                     if status == "completed" else None),
@@ -833,6 +869,11 @@ class Coordinator:
                 "command_calls": {purpose: sum(record["purpose"] == purpose
                                   for record in self.journal.data["commands"].values())
                                   for purpose in ("planner", "verifier")}, **details}
+        if "pricing" in self.policy:
+            attempts = len(self.store.list_dispatches(run_id=run_id)) if run_id else 0
+            result["cost"] = metering.estimate(self.policy["pricing"], result["worker_usage"],
+                                                result["model_usage"], result["command_calls"], attempts)
+        return result
 
 
 def run_workflow(state_dir: Path, contract: dict, policy: dict, directory: Path, *, execute: bool) -> dict:

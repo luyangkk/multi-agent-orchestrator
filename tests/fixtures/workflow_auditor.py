@@ -29,7 +29,11 @@ observation = request["observation"]
 verdict = "unverified"
 checked = []
 if observation is not None:
-    reviewer = next(node for node in observation["plan"]["nodes"] if node["role"] == "reviewer")
+    plan = observation["plan"]
+    if plan["template"] == "solo":
+        (delivery,) = plan["nodes"]
+    else:
+        delivery = next(node for node in plan["nodes"] if node["role"] == "reviewer")
     ancestors = set()
 
     def visit(name):
@@ -40,7 +44,7 @@ if observation is not None:
         for parent in node["depends_on"]:
             visit(parent)
 
-    visit(reviewer["id"])
+    visit(delivery["id"])
     passed = True
     for name in sorted(ancestors):
         task_id = observation["details"][name]["task_id"]

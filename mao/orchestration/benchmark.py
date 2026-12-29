@@ -11,11 +11,26 @@ from mao import registry
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.errors import MaoError
+from mao.evidence import _p90
+from mao.orchestration import metering
+from mao.orchestration.evaluation import paired_interval
 from mao.orchestration.automation import run_workflow, validate_policy
 from mao.orchestration.automation_io import Journal, atomic_json, read_json, read_text, session_lock
 from mao.orchestration.live import observe_workflow
 from mao.orchestration.schema import clone, digest, fields, identifier, integer, require, strings, text, validate_contract
 from mao.routing_data import validate_site
+
+
+def _arm_policy(policy, arm):
+    routing = policy["routing"]
+    if "unit_id" in arm:
+        require(arm["planning"] == {"mode": "fixed", "template": "solo"},
+                "A pinned baseline requires fixed solo planning")
+        require(arm["unit_id"] in routing["units"], "Pinned baseline unit must be approved")
+        routing = {**routing, "units": [arm["unit_id"]]}
+    if "strategy" in arm:
+        routing = {**routing, "strategy": arm["strategy"]}
+    return {**policy, "planning": arm["planning"], "routing": routing}
 
 
 def validate_suite(suite: dict) -> dict:
@@ -41,7 +56,12 @@ def validate_suite(suite: dict) -> dict:
             "Benchmark auditor must be distinct from every worker principal")
     case_ids, arm_ids = set(), set()
     for arm in suite["arms"]:
-        fields(arm, ("id", "planning"))
+        fields(arm, ("id", "planning"), ("strategy", "unit_id"))
+        if "unit_id" in arm:
+            identifier(arm["unit_id"], "baseline unit")
+            unit = site["unit"].get(arm["unit_id"])
+            require(unit and len(unit.get("effort_tiers", ["default"])) == 1,
+                    "Pinned baseline requires one registered effort")
         identifier(arm["id"], "arm id")
         require(arm["id"] not in arm_ids, "Duplicate benchmark arm")
         arm_ids.add(arm["id"])
@@ -61,7 +81,7 @@ def validate_suite(suite: dict) -> dict:
         require(all(policy[purpose]["pool_id"] in site["pool"] for purpose in ("planner", "verifier")),
                 "Case command pools must exist in the approved site")
         for arm in suite["arms"]:
-            validate_policy({**policy, "planning": arm["planning"]}, contract)
+            validate_policy(_arm_policy(policy, arm), contract)
     return clone(suite)
 
 
@@ -165,6 +185,8 @@ def summarize(rows: list[dict], arms: list[dict]) -> dict:
         reported = [item for item in usage if item.get("reported") is True]
         attempts = sum(row["worker_attempts"] for row in cells)
         worker_reports = [item for row in cells for item in row.get("worker_usage", []) if item.get("reported") is True]
+        costs = [row["cost"]["estimated_total"] for row in cells if row.get("cost", {}).get("estimated_total") is not None]
+        total = sum(costs) if costs and len(costs) == len(cells) else None
         results[arm["id"]] = {
             "trials": len(cells), "controller_completed": len(completed), "controller_accepted": len(accepted),
             "independently_confirmed": len(correct),
@@ -182,9 +204,14 @@ def summarize(rows: list[dict], arms: list[dict]) -> dict:
             "attention_events": sum(row["attention_events"] for row in cells),
             "actual_human_interventions": None,
             "median_elapsed_seconds": statistics.median(elapsed) if elapsed else None,
+            "p90_elapsed_seconds": _p90(elapsed),
+            "unresolved_audits": len(cells) - len(audited), "priced_trials": len(costs),
+            "estimated_total_usd": total,
+            "estimated_usd_per_confirmation": total / len(correct) if total is not None and correct else None,
             "elapsed_known_trials": len(elapsed), "statuses": dict(Counter(row["controller_status"] for row in cells)),
-            "provider_reported_planner_input_tokens": sum(item.get("input_tokens", 0) for item in reported),
-            "provider_reported_planner_output_tokens": sum(item.get("output_tokens", 0) for item in reported),
+            "provider_reported_planner_input_tokens": sum(
+                item.get("total_input_tokens", item["input_tokens"]) for item in reported) if reported else None,
+            "provider_reported_planner_output_tokens": sum(item["output_tokens"] for item in reported) if reported else None,
             "planner_usage_reports": len(reported),
             "worker_usage_reports": len(worker_reports),
             "worker_usage_unreported_attempts": attempts - len(worker_reports),
@@ -193,6 +220,35 @@ def summarize(rows: list[dict], arms: list[dict]) -> dict:
             "billed_cost": None,
         }
     return results
+
+
+def paired_comparisons(rows, arms):
+    """Pair by case and repetition. Repetitions of a case share one bootstrap unit."""
+    def confirmed(row):
+        acceptance = row.get("final_acceptance", "pass" if row["controller_status"] == "completed" else "unverified")
+        return int(acceptance == "pass" and (row["audit"] or {}).get("verdict") == "pass")
+
+    baseline = arms[0]["id"]
+    reference = {(r["case"], r["trial"]): r for r in rows if r["arm"] == baseline}
+    comparisons = []
+    for arm in arms[1:]:
+        gains = {}
+        costs = []
+        for row in rows:
+            if row["arm"] != arm["id"]:
+                continue
+            other = reference[row["case"], row["trial"]]
+            gains.setdefault(row["case"], []).append(confirmed(row) - confirmed(other))
+            a, b = (r.get("cost", {}).get("estimated_total") for r in (row, other))
+            if a is not None and b is not None:
+                costs.append(a - b)
+        means = [statistics.mean(items) for items in gains.values()]
+        comparisons.append({"baseline": baseline, "candidate": arm["id"], "cases": len(gains),
+                            "pairs": len(reference), "confirmation_rate_delta": statistics.mean(means),
+                            "case_bootstrap_interval_95": paired_interval(means, minimum=5),
+                            "priced_pairs": len(costs),
+                            "mean_usd_delta": statistics.mean(costs) if len(costs) == len(reference) else None})
+    return comparisons
 
 
 def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
@@ -228,7 +284,7 @@ def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
                     registry.import_site(store, suite["site"])
                     if cell["status"] == "running":
                         cell["elapsed_seconds"] = None
-                    policy = {**case["policy"], "planning": arm["planning"]}
+                    policy = _arm_policy(case["policy"], arm)
                     if cell["status"] not in ("measuring",):
                         cell["status"] = "running"
                         atomic_json(path, ledger)
@@ -265,12 +321,19 @@ def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
                     row = {
                         "case": case["id"], "arm": arm["id"], "trial": trial,
                         "contract_digest": digest(case["contract"]),
-                        "policy_comparison_digest": digest({name: value for name, value in policy.items() if name != "planning"}),
+                        "strategy": policy["routing"].get("strategy", "quality"),
+                        "decisions": result.get("decisions", []),
+                        "policy_comparison_digest": digest({name: value for name, value in case["policy"].items()
+                                                            if name != "planning"}),
                         "elapsed_seconds": cell["elapsed_seconds"], "run_id": result.get("run_id"),
                         "result_path": str(cell_dir / "result.json"),
                         **_measure(store, result, suite["auditor"], audit_dir,
                                    {"suite": identity, "cell": key, "contract": case["contract"]}),
                     }
+                    if "pricing" in policy and "cost" in result:
+                        calls = {**row["command_calls"], "auditor": row["audit_calls"]}
+                        row["cost"] = metering.estimate(policy["pricing"], row["worker_usage"],
+                                                        row["model_usage"], calls, row["worker_attempts"])
                     atomic_json(cell_dir / "measurement.json", row)
                     cell.update(status="finished", measurement_digest=digest(row))
                     atomic_json(path, ledger)
@@ -279,6 +342,7 @@ def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
             "status": "finished", "suite_digest": identity["suite_digest"], "matched_limits": True,
             "observed_spend_equal": False, "max_runs": suite["max_runs"], "rows": rows,
             "by_arm": summarize(rows, suite["arms"]),
+            "paired": paired_comparisons(rows, suite["arms"]),
             "limits": {
                 "not_a_quality_claim": "Results depend on the tasks, providers and independently trusted auditor.",
                 "budget": "Equal configured call/concurrency/context/time limits, not equal tokens or dollar spending.",

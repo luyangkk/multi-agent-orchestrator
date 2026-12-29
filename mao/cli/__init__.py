@@ -105,8 +105,10 @@ def _build_parser(*, only_group: str | None = None) -> argparse.ArgumentParser:
 
     if only_group is None:
         from mao.orchestration import cli as workflow_cli
-        from mao.cli import core, execution, isolation, messaging, outcomes, routing
+        from mao.cli import capability, core, execution, isolation, learning, messaging, outcomes, routing
 
+        capability.add_parsers(sub, common)
+        learning.add_parsers(sub, common)
         workflow_cli.add_parsers(sub, common)
         routing.add_parsers(sub, common, idempotent, only_group=None)
         isolation.add_parsers(sub, common, idempotent, only_group=None)
@@ -120,7 +122,7 @@ def _build_parser(*, only_group: str | None = None) -> argparse.ArgumentParser:
     if mod_name is None:
         return parser
     mod = importlib.import_module(mod_name)
-    if only_group == "workflow":
+    if only_group in ("workflow", "capability", "learning"):
         mod.add_parsers(sub, common)
     elif only_group == "task":
         from mao.cli import outcomes
@@ -196,6 +198,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValidationError("Managed SSH requests require UTF-8 JSON") from exc
             _print_output(ssh_dispatch.handle_ssh_request(args.remote_root, request), as_json=True)
             return 0
+        if args.group == "capability":
+            from mao.cli import capability
+
+            result = capability.handle(args, _resolve_state_dir(getattr(args, "state_dir", None)))
+            _print_output(result, as_json=as_json)
+            return 0
         if args.group == "workflow":
             from mao.orchestration import cli as workflow_cli
 
@@ -238,6 +246,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
+        if args.group == "learning":
+            from mao.cli import learning
+
+            return learning.handle(args, state_dir, as_json=as_json)
+        if args.group == "shadow" and args.action == "workflow":
+            from contextlib import closing
+            from mao.cli.routing import workflow_shadow_summary
+            from mao.db import MaoStore
+            from mao.orchestration.shadow import report
+
+            with closing(MaoStore.open_readonly(state_dir)) as store:
+                result = report(store, window_days=args.window_days, run_id=args.run, role=args.role,
+                                task_family=args.task_family, details=args.details)
+            _print_output(result, as_json=as_json or args.details,
+                          human_text=None if as_json or args.details else workflow_shadow_summary(result))
+            return 0
         if args.group == "dispatch" and args.action == "finish":
             from mao.cli import execution
 

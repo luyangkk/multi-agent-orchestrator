@@ -12,6 +12,10 @@ Treat capability as versioned data. Keep estimates for a model and task family s
 - Freeze when a required role is unavailable. Review debt is allowed only when the contract permits deferral, risk is low, all checks pass, and the user approves that case (record follow-up reviewer and due date; never for medium/high risk, P0, or shared state).
 - Scarce-pool blind-test budget defaults to zero unless explicitly approved for a single blind pair (one known defect, one clean case).
 
+### Compare local configurations before registration
+
+When `capability-eval-v1` is available, preview a synthetic comparison with `mao capability suite --agent codex --agent claude --case edit-05 --json`. Check `max_calls` against the approved budget before `capability run --execute`. Resume with the same suite and output directory. Use `capability matrix` to inspect passing, failed and unverified attempts separately. Only pinned `--target UNIT ADAPTER MODEL EFFORT` smoke configurations matching the local registry can export first-trial quality counts. Seeded engineering exercises cannot grant routing evidence. Trial pools limit a single suite and do not reserve production quota. Keep synthetic results separate from production history and use `probe` for drift checks. See `docs/capability-evaluation.md`.
+
 ### Register the Site and Plan Offline
 
 1. Prepare a credential-free site file (`docs/general-routing.md#batch-3-registry-and-offline-selection`), validate, and import:

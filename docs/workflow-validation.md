@@ -1,6 +1,14 @@
 # Workflow Validation Record
 
-## Final Local Result
+## Routing and learning in 0.7.0
+
+Follow the [release checks](release-0.7.0.md#reproduce-the-checks) from a
+clean checkout. The [improvement plan](routing-roadmap.md) records the
+pre-change fixtures. Synthetic evidence exercises the implementation and
+cannot establish provider quality, real cost savings or readiness to
+switch routing policies.
+
+## Historical source and gateway checks
 
 - Frozen source-workspace/native-gateway suite: **544 tests; 542 passed and
   2 Linux-specific tests skipped**.
@@ -12,16 +20,6 @@
 - Runtime dependencies remain empty. No production provider/model call was made.
 - Conditions remain macOS, Python 3.9.6, outside the execution sandbox, with
   user/system Git configuration disabled for the full regression process.
-- Evidence:
-  `/private/tmp/mao-source-native-full.log`,
-  `/private/tmp/mao-source-gateway-tests.log`,
-  `/private/tmp/mao-source-final-focus.log`,
-  `/private/tmp/mao-source-native-package/package-report.json`.
-
-The full goal remains active. Source workflows and native request construction
-are implemented and validated offline. Actual provider/task pilots, richer
-infrastructure/quota recovery, effectful workflows, matched-budget evaluation,
-and cross-platform execution still need evidence at their actual scope.
 
 ## Source and Native Gateway Coverage
 

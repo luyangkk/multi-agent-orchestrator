@@ -148,6 +148,14 @@ def add_parsers(
                                   help="Record and report shadow plan recommendation comparisons.")
         shadow_sub = p_shadow.add_subparsers(dest="action", required=True)
 
+        workflow = shadow_sub.add_parser("workflow", parents=[common], allow_abbrev=False,
+                                         help="Compare recorded workflow routes and verified outcomes read-only.")
+        workflow.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
+        workflow.add_argument("--run")
+        workflow.add_argument("--role")
+        workflow.add_argument("--task-family", choices=("report", "coding"))
+        workflow.add_argument("--details", action="store_true", help="Include one row per registered worker.")
+
         p_sh_rec = shadow_sub.add_parser("record", parents=[common], allow_abbrev=False,
                                          help="Record a plan recommendation vs actual chosen assignment.")
         p_sh_rec.add_argument("--plan-file", required=True, help="JSON output from 'mao plan'.")
@@ -510,6 +518,38 @@ def _handle_evidence(args: argparse.Namespace, store: MaoStore, as_json: bool) -
         _print_output(data, as_json=as_json)
         return 0
     raise ValidationError(f"Unsupported evidence action: {action!r}")
+
+
+def workflow_shadow_summary(report):
+    def rate(value):
+        return "-" if value is None else f"{value:.1%}"
+
+    actual = report["actual"]
+    header = (f"Workflow shadow   runs={report['runs']}   dispatches={actual['dispatches']}   "
+              f"graded={actual['graded']}   pass among graded={rate(actual['graded_pass_rate'])}")
+    if not actual["dispatches"]:
+        return header + "\nNo matching observations. Enable routing.learning in a workflow policy to collect them."
+    choices = _format_table(
+        ["STRATEGY", "COVERAGE", "AGREEMENT", "DISAGREED", "ABSTAINED"],
+        [[name, rate(rec["coverage"]), rate(rec["agreement"]),
+          str(rec["actual_outcomes"]["disagreed"]["dispatches"]),
+          str(rec["actual_outcomes"]["abstained"]["dispatches"])]
+         for name, rec in report["strategies"].items()],
+    )
+    workers = _format_table(
+        ["EXECUTED UNIT", "MODEL", "EFFORT", "GRADED/TOTAL", "PASS", "P90(s)", "INPUT", "OUTPUT", "USAGE N"],
+        [[r["unit_id"], r["model"], r["effort"], f"{r['graded']}/{r['dispatches']}",
+          rate(r["graded_pass_rate"]), *[str(r[k]) if r[k] is not None else "-"
+                                       for k in ("p90_seconds", "input_tokens", "output_tokens", "usage_reported")]]
+         for r in report["by_target"]],
+    )
+    readiness = _format_table(
+        ["COHORT", "ROLE", "STRATEGY", "GRADED", "DIFFERENT", "COVERAGE", "CONTROLLED TRIAL"],
+        [[group["cohort"][:12], group["role"], name, str(check["graded_pairs"]), str(check["disagreements"]),
+          rate(check["coverage"]), "ready" if check["ready_for_controlled_trial"] else "hold"]
+         for group in report["cohorts"] for name, check in group["readiness"].items()],
+    )
+    return "\n\n".join([header, choices, workers, readiness, report["interpretation"]])
 
 
 def _handle_shadow(args: argparse.Namespace, store: MaoStore, as_json: bool) -> int:

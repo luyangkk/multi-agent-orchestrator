@@ -4,7 +4,7 @@
 
 A zero-dependency Python 3.9+ CLI and coordinator skill for running headless coding and research agents (`claude`, `agy`, `codex`, `generic`) as tracked tasks with least-privilege permissions, durable receipts, and independent acceptance.
 
-[Why mao](#why-mao) · [Installation](#installation) · [Quickstart](#quickstart-5-minutes) · [Core Concepts](#core-concepts) · [Key Capabilities](#key-capabilities) · [Commands](#essential-commands) · [Documentation](#documentation)
+[Why mao](#why-mao) · [Installation](#installation) · [Quickstart](#quickstart-2-step-tier-1-fast-path) · [Core Concepts](#core-concepts) · [Key Capabilities](#key-capabilities) · [Commands](#essential-commands) · [Documentation](#documentation)
 
 ## Why mao
 
@@ -24,7 +24,7 @@ A worker's completion receipt is only a claim—never acceptance. Workers cannot
 
 ## Installation
 
-**PyPI (recommended, v0.6.2):**
+**PyPI (recommended, v0.7.0):**
 
 ```bash
 uv tool install mao-orchestrator
@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.6.2`. Verify that `capabilities` includes `outcome` (and `quick-dispatch-v1` / `workflow-solo-v1` for the fast paths). `--version --json` works before any state database exists.
+To pin this release, use `mao-orchestrator==0.7.0`. Check `mao --version --json` before using new commands (look for `workflow-evaluation-v1` for offline evaluation and `workflow-pricing-v1` for cost estimates). See the [release notes](docs/release-0.7.0.md) for compatibility and limitations.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -49,7 +49,8 @@ For an optional `mao` command on `PATH` from source, create a virtualenv (`pytho
 **Coordinator skill (optional, Node.js >=22.20):**
 
 ```bash
-npx skills add luyangkk/multi-agent-orchestrator@v0.6.2 --skill mao
+# For a tagged release, match the tag to the installed CLI.
+npx skills add luyangkk/multi-agent-orchestrator@v0.7.0 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
@@ -60,6 +61,11 @@ npx skills add luyangkk/multi-agent-orchestrator@v0.6.2 --skill mao
 All dispatches use frozen TaskSpec and outcome settlement. Existing schema v12–v15 outcome state directories upgrade in place to v16 (dropping the legacy `protocol` column). Legacy pre-v12 or `one-v1` state directories are refused on open and require a new `--state-dir`.
 
 ## Quickstart (2-Step Tier 1 Fast Path)
+
+To try routing from a checkout without credentials or paid calls, run
+`python3 scripts/shadow_pilot.py demo`. Expect a blocked assignment. The
+disposable unit has no measured file access or quality evidence. See
+[diagnosing cold starts](docs/workflow-learning.md#diagnose-a-cold-start).
 
 For a low-risk, single-deliverable report task with no external effects or widened permissions, run the whole dispatch and settlement lifecycle in two commands:
 
@@ -168,12 +174,17 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 
 | Command | Purpose |
 | :--- | :--- |
-| `mao --version --json` | Report version and capabilities (`outcome`, `quick-dispatch-v1`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`, `workflow-solo-v1`) without opening state DB |
+| `mao --version --json` | Report version and capabilities (`outcome`, `quick-dispatch-v1`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`, `workflow-solo-v1`, `workflow-optimize-v1`, `capability-eval-v1`, `workflow-learning-v1`, `workflow-shadow-v1`, `learning-dataset-v1`, `workflow-evaluation-v1`, `workflow-pricing-v1`) without opening state DB |
 | `mao dispatch quick` / `mao dispatch accept` | Tier 1 fast path: 2-step launch and sealed acceptance for low-risk single `report` tasks (`--protocol minimal\|combined\|standard`, optional `--contract` bridge) |
 | `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows (including opt-in `solo` via `--allow-solo`) and context packages without launching workers |
 | `mao workflow register\|observe\|advance\|reconcile\|watch` | Opt-in atomic registration/replanning, database-derived status, and bounded monitoring; no automatic launch |
 | `mao workflow run --execute` | Explicit contract-bound automatic planning, routed workers, independent checks and bounded repairs; see [authorized automatic workflows](docs/autonomous-workflows.md) |
+| `mao workflow scout` / `mao workflow optimize` | Prepare a role-scoped file inventory and [preview evidence-ranked assignments](docs/autonomous-workflows.md#preview-and-compare-workflows) against a frozen registry snapshot (`workflow-optimize-v1`) |
+| `routing.learning` in `workflow optimize` and `workflow run` | [Learn from previous workflows](docs/workflow-learning.md) in shadow or apply mode. Optional local ML predictions are advisory only. |
+| `mao shadow workflow` | [Compare workflow recommendations](docs/workflow-learning.md#evaluate-shadow-routes) with real dispatches, independent outcomes, worker P90s and reported usage |
+| `mao learning status [--preview DIR]`, `mao learning evaluate`, `mao learning export --output FILE [--anonymize]` | [Inspect learning data and export eligible labels](docs/workflow-learning.md#inspect-and-export-training-data) as local JSONL. Identifiers are included by default. |
 | `mao workflow benchmark --execute` | Run an explicitly approved comparison matrix with equal configured limits and an independent auditor; see [workflow benchmark](docs/workflow-benchmark.md) |
+| `mao capability suite` / `run` / `matrix` / `export` | [Compare local models and effort tiers](docs/capability-evaluation.md) on the same synthetic tasks with independent JSON grading, even before registration |
 | `mao preflight --json` | Check local CLI paths, versions, login hints, and headless modes |
 | `mao run create` / `mao task create` / `mao task ready` | Create a run and task DAG and list dependency-ready tasks |
 | `mao task profile list\|render` / `mao task spec set\|show` | Render portable TaskSpec templates and freeze task contracts |
@@ -185,18 +196,20 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 | `mao gate create` / `mao gate resolve` | Pause a task on a decision gate and unblock it after explicit approval |
 | `mao check --run <run_id> --wait --json` | Refresh worker liveness/stalls and read unacked inbox events |
 
-See [`docs/cli-reference.md`](docs/cli-reference.md) for all 24 top-level commands (including `workflow`, `outcome`, `workspace`, `effect`, `worktree`, `contract`, `registry`, `plan`, `evidence`, `shadow`, `probe`, `request`, and `db`).
+See [`docs/cli-reference.md`](docs/cli-reference.md) for all 26 top-level commands.
 
 ## Documentation
 
 - **Workflows & CLI**
   - [Workflows (`docs/workflows.md`)](docs/workflows.md) — outcome 6-step settlement, `coding` worktrees, Codex `read-only` exception, effects, and multi-task DAG coordination and managed SSH recovery.
-  - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 24 top-level commands, global options, idempotency, and environment fallbacks.
+  - [CLI Command Reference (`docs/cli-reference.md`)](docs/cli-reference.md) — Complete reference for all 26 top-level commands, global options, idempotency, and environment fallbacks.
   - [Adaptive Workflows (`docs/adaptive-workflows.md`)](docs/adaptive-workflows.md) — Model-proposed plans, bounded replanning, context packages, and existing-DAG integration.
   - [Live Workflows (`docs/live-workflows.md`)](docs/live-workflows.md) — Database-derived snapshots, transactional revisions, and bounded foreground monitoring.
   - [Workflow Validation (`docs/workflow-validation.md`)](docs/workflow-validation.md) — Reproducible checks, fixed defects, and verification limitations.
   - [Cookbook Review (`docs/cookbook-review.md`)](docs/cookbook-review.md) — Applied orchestration/evaluation patterns and remaining improvement opportunities.
 - **Architecture & Routing**
+  - [Workflow learning](docs/workflow-learning.md) covers shadow comparisons, label export and offline validation.
+  - [Capability evaluation](docs/capability-evaluation.md) and [workflow benchmarks](docs/workflow-benchmark.md) cover synthetic exercises, independent auditing and cost comparisons.
   - [Architecture (`docs/architecture.md`)](docs/architecture.md) — outcome lifecycle (including [outcome settlement](docs/architecture.md#310-outcome-settlement)), SQLite schema v16, provider registry, and adapter safety boundaries.
   - [General Routing (`docs/general-routing.md`)](docs/general-routing.md) — Capability/quota/node model, failure ledger, quota pools, acceptance contracts, and selector design; see example [scarce-senior profile](profiles/scarce-senior.json) and [site config](profiles/site-config.example.json).
 - **Agent Integration**

@@ -25,6 +25,13 @@ For simple, low-risk, objective tasks that still run through `workflow`, pass `-
 
 ## Authorized Automatic Workflows (`workflow-auto-v1`)
 
+- With `workflow-optimize-v1`, preview the policy using `workflow optimize --contract contract.json --policy policy.json --snapshot registry-snapshot.json --json`. Check the selected effort, gate margins, pool calls and search truncation. Use a registry snapshot with matching measurements and evidence. Supply `--proposal` when adaptive planning needs a model proposal.
+- Default routing favors quality. Use `planning.mode=compare` and an approved `templates` list to compare built-in workflows. For a bounded source inventory, `workflow scout --contract contract.json --file <path> --role worker --json` produces reviewable `source_evidence` for that role.
+- With `workflow-learning-v1`, set `routing.record_evidence=true` to collect verified samples. Preview `routing.learning={"mode":"shadow","ml_advice":true}` with the matching state directory. Compare `decision.learning.nodes` before using `apply` in a new session. ML preferences are advisory only. See `docs/workflow-learning.md`.
+- With `workflow-shadow-v1`, inspect `mao shadow workflow --json` for recommendations, disagreements and observed outcomes. Use `--run ID --details` to audit individual decisions. Trial readiness grants no permission to execute an experiment or switch policy.
+- With `learning-dataset-v1`, use `mao learning status --json` for verified labels, exclusions and per-group validation. Use `mao learning export --output FILE` for local JSONL. Identifiers are included by default. Add `--anonymize` for file-local aliases and coarser measurements. Review before sharing.
+- With `workflow-evaluation-v1`, diagnose saved inputs with `mao learning status --preview DIR --json`. Check the preview status and the actual count of graded comparisons. An approved `routing.learning.analysis_project` records context for `mao learning evaluate --json`. Keep recommendations advisory and experiments separately authorized.
+- With `workflow-pricing-v1`, a dated `pricing` policy estimates costs and requests structured worker logs. Confirm CLI compatibility first. Missing prices or counters leave total cost unknown. Never use estimates to extend a budget. Set `routing.different_family` only when approved family separation is required.
 - `workflow run --execute` requires an explicitly approved, contract-digest-bound policy. It can spend quota and launch workers; never substitute it for `advance` or `watch` without approval.
 - **`solo` fast template eligibility** (all required; deterministically enforced by `select_template` and `validate_nodes`):
   - `contract.risk == "low"`

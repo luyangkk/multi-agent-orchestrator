@@ -174,6 +174,13 @@ else:
     if "tamper-brief" in context["brief"] and result["node_id"] == "execute":
         Path(os.environ["MAO_BRIEF_PATH"]).write_text("An unauthorized replacement task.")
     result["summary"] = hashlib.sha256(Path(os.environ["MAO_BRIEF_PATH"]).read_bytes()).hexdigest()
+    if any(item["id"] == "command-index" for item in result["criteria"]):
+        contract, _ = json.JSONDecoder().raw_decode(context["brief"].split("## Original contract\n\n")[1])
+        groups = json.loads(contract["request"].splitlines()[-1])
+        result["summary"] = ",".join(sorted(
+            group + "/" + name for group, rows in groups.items()
+            for name in rows["parser"] if name not in rows["index"]
+        )) or "NONE"
     if pilot:
         argv = sys.argv[1:]
         assert argv[:3] == ["exec", "--sandbox", "workspace-write"]
@@ -196,6 +203,9 @@ else:
     for item in result["criteria"]:
         item.update(verdict="pass", notes="Fixture claim; must be independently reproduced.",
                     evidence=[{"source": "TASK.md", "observation": "Computed the brief digest."}])
+        if item["id"] == "command-index":
+            item["evidence"] = [{"source": key, "observation": str(sum(len(g[key]) for g in groups.values()))}
+                                for key in ("index", "parser")]
     path.write_text(json.dumps(result))
     dispatch = os.environ["MAO_DISPATCH_ID"]
     token = os.environ["MAO_LAUNCH_TOKEN"]

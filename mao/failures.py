@@ -23,7 +23,8 @@ _QUOTA = re.compile(
 _INFRA = re.compile(
     r"\b(?:permission(?:s)? (?:denied|error|required)|permissionerror|access denied|"
     r"operation not permitted|eacces|eperm|failed to (?:launch|spawn|start)|spawn_failed|"
-    r"command not found|supervisor crashed)\b|权限不足|权限被拒", re.I
+    r"command not found|supervisor crashed|permission that headless mode cannot prompt for)\b"
+    r"|权限不足|权限被拒", re.I
 )
 _TRUNCATION = re.compile(
     r"\b(?:timeout|timed out|truncated|(?:missing|without|no) (?:completion )?receipt)\b"

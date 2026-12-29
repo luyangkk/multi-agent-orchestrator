@@ -45,9 +45,12 @@ jobs:
       - name: Verify packaging (Ubuntu Python 3.12 only)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
-          python -m pip install "setuptools>=61" wheel
+          python -m pip install "setuptools>=77.0.3" "packaging>=24.2" wheel
           python -m pip install -e .
           mao --version
           python scripts/validate-workflow-package.py --output-dir "$RUNNER_TEMP/mao-package-validation"
+          version=$(python -c 'from mao import __version__; print(__version__)')
+          scripts/release-assets.sh "$version" "$RUNNER_TEMP/mao-package-validation"
+          (cd "$RUNNER_TEMP/mao-package-validation" && sha256sum --check --strict SHA256SUMS)
       - name: Run tests
         run: python scripts/run-tests.py --jobs 4

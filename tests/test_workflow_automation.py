@@ -89,7 +89,7 @@ class AutomaticWorkflowTests(unittest.TestCase):
         self.assertFalse(usage["review"]["reported"])
         self.assertNotIn("input_tokens", usage["review"])
         before = copy.deepcopy(self.store.list_dispatches())
-        with patch("mao.orchestration.automation.codex_log_usage", side_effect=AssertionError("Must not resample")):
+        with patch("mao.orchestration.automation.worker_usage", side_effect=AssertionError("Must not resample")):
             resumed = self.run_auto()
         self.assertEqual(resumed["status"], "completed", resumed)
         self.assertEqual(self.store.list_dispatches(), before)

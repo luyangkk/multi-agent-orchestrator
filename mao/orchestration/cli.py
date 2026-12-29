@@ -16,8 +16,17 @@ def add_parsers(subparsers, common) -> None:
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("example", "templates", "intake", "request", "plan", "validate", "snapshot", "context",
                  "revise", "tick", "bundle", "feedback", "register", "observe", "advance", "reconcile", "watch", "run",
-                 "benchmark"):
+                 "benchmark", "scout", "optimize"):
         command = actions.add_parser(name, parents=[common], allow_abbrev=False)
+        if name == "scout":
+            command.add_argument("--contract", required=True)
+            command.add_argument("--file", action="append", required=True)
+            command.add_argument("--role", action="append", required=True)
+        if name == "optimize":
+            command.add_argument("--contract", required=True)
+            command.add_argument("--policy", required=True)
+            command.add_argument("--snapshot", required=True)
+            command.add_argument("--proposal")
         if name == "run":
             command.add_argument("--contract", required=True)
             command.add_argument("--policy", required=True)
@@ -64,6 +73,21 @@ def add_parsers(subparsers, common) -> None:
 
 
 def handle(args, read_json, state_dir=None) -> dict:
+    if args.action == "scout":
+        from mao.orchestration.scouting import scout
+
+        return scout(read_json(args.contract), args.file, args.role)
+    if args.action == "optimize":
+        from contextlib import closing, nullcontext
+        from mao.db import MaoStore
+        from mao.orchestration.automation import preview_workflow
+
+        policy = read_json(args.policy)
+        routing = policy.get("routing")
+        learning = isinstance(routing, dict) and "learning" in routing
+        with closing(MaoStore.open_readonly(state_dir)) if learning else nullcontext() as store:
+            return preview_workflow(read_json(args.contract), policy, read_json(args.snapshot),
+                                    read_json(args.proposal) if args.proposal else None, store=store)
     if args.action == "benchmark":
         from pathlib import Path
         from mao.orchestration.benchmark import run_benchmark

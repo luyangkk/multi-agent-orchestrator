@@ -22,10 +22,12 @@ CLI_GROUPS: frozenset[str] = frozenset({
     "workflow", "plan", "registry", "evidence", "shadow", "probe", "worktree",
     "preflight", "ledger", "contract", "pool", "run", "task", "dispatch",
     "worker", "msg", "check", "gate", "receipt", "request", "db",
-    "workspace", "outcome", "effect",
+    "workspace", "outcome", "effect", "capability", "learning",
 })
 
 GROUP_MODULES: dict[str, str] = {
+    "capability": "mao.cli.capability",
+    "learning": "mao.cli.learning",
     "workflow": "mao.orchestration.cli",
     "plan": "mao.cli.routing",
     "registry": "mao.cli.routing",

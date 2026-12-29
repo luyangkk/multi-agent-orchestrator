@@ -17,6 +17,7 @@ if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mao import outcome
+from mao.orchestration.metering import token_counts
 from mao.errors import BlockedError, MaoError
 from mao.orchestration.schema import canonical, clone, fields, integer, require, text
 from mao.orchestration.templates import ROLES, TEMPLATES
@@ -31,6 +32,7 @@ class GatewayProviderOps:
     build_payload: Callable[[dict, str, str], dict]
     build_headers: Callable[[dict, str], dict[str, str]]
     extract_text: Callable[[dict], str]
+    separate_cache: bool = False
 
 
 def _openai_validate(config: dict) -> None:
@@ -112,6 +114,7 @@ PROVIDERS: MappingProxyType[str, GatewayProviderOps] = MappingProxyType({
         build_payload=_anthropic_payload,
         build_headers=_anthropic_headers,
         extract_text=_anthropic_extract_text,
+        separate_cache=True,
     ),
 })
 ENDPOINTS = {name: ops.endpoint for name, ops in PROVIDERS.items()}
@@ -196,10 +199,7 @@ def usage_record(config: dict, response: dict) -> dict:
             result["response_id" if key == "id" else "served_model"] = value
     if not isinstance(usage, dict):
         return result
-    for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
-        if key in usage:
-            integer(usage[key], key, 0, 10**12)
-            result[key] = usage[key]
+    result.update(token_counts(usage, separate_cache=PROVIDERS[config["provider"]].separate_cache))
     result["reported"] = "input_tokens" in result and "output_tokens" in result
     return result
 

@@ -18,9 +18,9 @@ import setuptools
 from setuptools import build_meta
 
 
-def run(command, cwd, environment):
+def run(command, cwd, environment, *, timeout=120):
     result = subprocess.run(command, cwd=cwd, env=environment, capture_output=True,
-                            text=True, timeout=120)
+                            text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{command!r}\n{result.stdout}\n{result.stderr}")
     return result.stdout
@@ -64,9 +64,17 @@ def main():
                 raise RuntimeError("Expected one source distribution root")
             os.chdir(projects[0])
             if not all(Path("docs", name).is_file() for name in
-                       ("adaptive-workflows.md", "autonomous-workflows.md", "workflow-benchmark.md")):
+                       ("adaptive-workflows.md", "autonomous-workflows.md", "workflow-benchmark.md",
+                        "workflow-learning.md", "capability-evaluation.md", "routing-roadmap.md",
+                        "release-0.7.0.md")):
                 raise RuntimeError("Workflow documentation is missing from the source distribution")
+            if not Path("scripts/shadow_pilot.py").is_file():
+                raise RuntimeError("Workflow learning pilot missing from source distribution")
             shutil.copytree("tests", smoke / "tests")
+            for name in ("scripts/shadow_pilot.py", "docs/cli-reference.md"):
+                target = smoke / name
+                target.parent.mkdir(exist_ok=True)
+                shutil.copy2(name, target)
             wheel = output / build_meta.build_wheel(str(output))
     finally:
         os.chdir(original_cwd)
@@ -75,6 +83,10 @@ def main():
         expected = {f"mao/orchestration/{name}.py" for name in
                     ("__init__", "automation", "automation_io", "benchmark", "cli", "context", "feedback",
                      "live", "model_gateway", "planning", "recovery", "runtime", "schema", "source_workspaces", "templates")}
+        expected.update({"mao/cli/learning.py", "mao/cli/capability.py", "mao/capability.py", "mao/capability_cases.py"})
+        expected.update(f"mao/orchestration/{name}.py" for name in
+                        ("dataset", "advisor", "evaluation", "learning", "metering", "optimizer", "routing",
+                         "scouting", "shadow"))
         if not expected <= set(members) or "mao/data/outcome-profiles.json" not in members:
             raise RuntimeError("Wheel omits workflow modules or portable profiles")
     installation = output / "installation"
@@ -87,7 +99,12 @@ def main():
         return json.loads(run([str(executable), *arguments, "--json"], smoke, environment))
 
     version = cli("--version")
-    if not {"outcome", "quick-dispatch-v1", "workflow-v1", "workflow-live-v1", "workflow-auto-v1", "workflow-solo-v1"} <= set(version["capabilities"]):
+    if not wheel.name.startswith(f"mao_orchestrator-{version['version']}-"):
+        raise RuntimeError("Wheel and installed CLI versions disagree")
+    required = {"outcome", "quick-dispatch-v1", "workflow-v1", "workflow-live-v1", "workflow-auto-v1",
+                "workflow-solo-v1", "workflow-learning-v1", "workflow-shadow-v1", "learning-dataset-v1",
+                "workflow-evaluation-v1", "workflow-pricing-v1"}
+    if not required <= set(version["capabilities"]):
         raise RuntimeError("Installed CLI lacks required capabilities")
     run([str(executable), "workflow", "run", "--help"], smoke, environment)
     run([str(executable), "workflow", "benchmark", "--help"], smoke, environment)
@@ -127,6 +144,15 @@ def main():
     if not observation["from_state_db"] or observation["snapshot"]["nodes"]["execute"]["status"] != "pending":
         raise RuntimeError("Installed live-state projection failed")
     cli("workflow", "advance", "--run", registration["run_id"], "--state-dir", "state")
+    if cli("learning", "status", "--state-dir", "state")["eligible"]:
+        raise RuntimeError("Unverified workflow counted as learning data")
+    if cli("learning", "evaluate", "--state-dir", "state")["scored"]:
+        raise RuntimeError("Unverified workflow included in offline validation")
+    if cli("capability", "suite", "--agent", "codex", "--engineering-seed", "42")["max_calls"] != 3:
+        raise RuntimeError("Unexpected engineering trial count")
+    exported = cli("learning", "export", "--state-dir", "state", "--anonymize", "--output", "samples.jsonl")
+    if not exported["anonymized"] or (smoke / "samples.jsonl").read_bytes():
+        raise RuntimeError("Unexpected learning export for an unverified workflow")
     installed = json.loads(run([str(python), "-c",
         "import json, mao; from importlib.metadata import requires; "
         "print(json.dumps({'module': mao.__file__, 'dependencies': requires('mao-orchestrator')}))"],
@@ -135,7 +161,11 @@ def main():
         raise RuntimeError("Package is not an isolated, zero-runtime-dependency install")
     run([str(python), "-m", "unittest",
          "tests.test_workflow_benchmark.BenchmarkTests.test_cli_runs_and_replays_offline_quota_recovery",
-         "-v"], smoke, environment)
+         "tests.test_workflow_benchmark.BenchmarkTests.test_priced_pinned_and_routed_arms",
+         "tests.test_routing_improvements",
+         "tests.test_learning_dataset.DatasetTests.test_analysis_context_is_opt_in_and_pseudonymized",
+         "tests.test_capability.CapabilityTests.test_seeded_parallel_suite_and_resume",
+         "-v"], smoke, environment, timeout=300)
     templates = json.loads(run([str(python), "-c",
         "import json; from mao.orchestration.schema import example_contract; "
         "from mao.orchestration.templates import TEMPLATES, instantiate; "
@@ -145,7 +175,8 @@ def main():
         "'nodes': instantiate(name, contract)})['template'] for name in TEMPLATES]))"],
         smoke, environment))
     report = {
-        "status": "passed", "python": sys.version.split()[0], "setuptools": setuptools.__version__,
+        "status": "passed", "version": version["version"], "python": sys.version.split()[0],
+        "setuptools": setuptools.__version__,
         "sdist": str(sdist), "wheel": str(wheel), "installed_module": installed["module"],
         "runtime_dependencies": installed["dependencies"], "templates": templates,
         "capabilities": version["capabilities"], "source_checkout_imported": False,

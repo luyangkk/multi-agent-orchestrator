@@ -345,6 +345,7 @@ class WorkerManager:
         on_worker_registered: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], None] | None = None,
         on_before_worker_commit: Callable[[], None] | None = None,
         protocol_mode: str = "standard",
+        structured_usage: bool = False,
     ) -> dict[str, Any]:
         """Validate safety rules, create a dispatch, and launch a supervised headless worker."""
         if protocol_mode not in PROTOCOL_MODES:
@@ -434,6 +435,7 @@ class WorkerManager:
                 prompt_prefix=prompt_prefix, launch_token=disp.get("launch_token"),
                 outcome_binding_hash=disp.get("launch_spec_hash"),
                 protocol_mode=protocol_mode,
+                structured_usage=structured_usage,
                 include_effects=bool(task_spec["effects"]),
                 required_outcomes=task_spec["required_outcomes"],
             )

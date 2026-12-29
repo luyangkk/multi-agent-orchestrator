@@ -81,6 +81,38 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "Benchmark suite or location changed"):
                 self.run_suite()
 
+    def test_route_comparison_keeps_other_limits_matched(self):
+        record = self.policy["routing"]["inputs"]["evidence"]["worker-a"]["default"]
+        record["stats"][fixtures.BUILD]["s"] = 16
+        self.suite["arms"] = [{"id": strategy, "strategy": strategy,
+                               "planning": {"mode": "fixed", "template": "direct"}}
+                              for strategy in ("first_fit", "quality")]
+        rows = self.run_suite()["rows"]
+        self.assertEqual(len({row["policy_comparison_digest"] for row in rows}), 1)
+        self.assertEqual({row["strategy"]: row["decisions"][0]["nodes"]["execute"]["unit_id"]
+                          for row in rows}, {"first_fit": "worker-a", "quality": "worker-b"})
+
+    def test_priced_pinned_and_routed_arms(self):
+        self.contract["request"] += " codex-usage-fixture"
+        self.policy["pricing"] = {
+            "currency": "USD", "as_of": "2026-01-01", "commands": {"verifier": 0, "auditor": 0.01},
+            "rates": [{"provider": "codex", "model": "worker-a", "input": 2, "output": 5}],
+        }
+        self.suite["arms"] = [
+            {"id": "single", "planning": {"mode": "fixed", "template": "solo"}, "unit_id": "worker-a"},
+            {"id": "static", "strategy": "first_fit", "planning": {"mode": "fixed", "template": "direct"}},
+            {"id": "quality", "strategy": "quality", "planning": {"mode": "fixed", "template": "direct"}},
+        ]
+        self.suite["max_runs"] = 3
+        report = self.run_suite()
+        self.assertEqual(len(report["paired"]), 2)
+        self.assertEqual(report["paired"][0]["baseline"], "single")
+        self.assertIsNone(report["paired"][0]["case_bootstrap_interval_95"])
+        self.assertIsNone(report["paired"][0]["mean_usd_delta"])
+        self.assertAlmostEqual(report["by_arm"]["single"]["estimated_usd_per_confirmation"], 0.010075)
+        self.assertIsNone(report["by_arm"]["quality"]["estimated_total_usd"])
+        self.assertEqual(self.run_suite(), report)
+
     def test_blind_report_pilot_matrix(self):
         cases = {
             "pilot-simple": "Report the total of 2, 3, and 5 as a JSON object with key total.",

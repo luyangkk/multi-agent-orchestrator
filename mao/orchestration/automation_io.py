@@ -13,9 +13,12 @@ import tempfile
 import time
 
 from mao import outcome
+from mao.adapters import ADAPTERS
 from mao.errors import BlockedError, ConflictError, MaoError, ValidationError
 from mao.models import open_regular_nofollow, read_bounded_utf8_fd
+from mao.orchestration.metering import token_counts
 from mao.orchestration.schema import canonical, digest, require
+from mao.routing_data import validate_model
 
 
 MAX_JSON_BYTES = 1024 * 1024
@@ -35,7 +38,7 @@ def codex_log_usage(path: Path) -> dict:
     required = ("input_tokens", "output_tokens")
     cached = "cached_input_tokens"
     turns = 0
-    totals = dict.fromkeys((*required, cached), 0)
+    totals = dict.fromkeys((*required, cached, "reasoning_tokens"), 0)
     for line in log.splitlines():
         try:
             event = outcome.parse_json(line)
@@ -53,15 +56,48 @@ def codex_log_usage(path: Path) -> dict:
         usage = event.get("usage")
         if not isinstance(usage, dict):
             return unknown
-        keys = (*required, cached) if cached in usage else required
-        if any(type(usage.get(key)) is not int or usage[key] < 0 for key in keys):
+        try:
+            usage = token_counts(usage)
+        except ValidationError:
             return unknown
-        if cached not in usage:
-            totals.pop(cached, None)
+        if not all(key in usage for key in required):
+            return unknown
+        for key in (cached, "reasoning_tokens"):
+            if key not in usage:
+                totals.pop(key, None)
         for key in totals:
             totals[key] += usage[key]
         turns += 1
     return {**unknown, "reported": True, "completed_turns": turns, **totals} if turns else unknown
+
+
+def worker_usage(adapter, path, *, structured=False):
+    source = ADAPTERS[adapter].usage_format
+    if source == "codex_jsonl":
+        return codex_log_usage(path)
+    unknown = {"source": source, "reported": False}
+    # A free-form answer that resembles a usage envelope is still model output.
+    if not structured or source not in ("claude_json", "agy_json"):
+        return unknown
+    try:
+        envelope = read_json(path)
+        if not isinstance(envelope, dict) or envelope.get("type") != "result":
+            return unknown
+        counts = token_counts(envelope.get("usage"), separate_cache=source == "claude_json")
+        if "total_input_tokens" not in counts or "output_tokens" not in counts:
+            return unknown
+        counts["input_tokens"] = counts["total_input_tokens"]
+        models = envelope.get("modelUsage")
+        if models is not None and not isinstance(models, dict):
+            return unknown
+        if models and len(models) > 1:
+            counts["multiple_models"] = True
+        elif models:
+            counts["served_model"] = next(iter(models))
+            validate_model(adapter, counts["served_model"])
+        return {**unknown, "reported": True, **counts}
+    except (MaoError, OSError, ValueError, RecursionError):
+        return unknown
 
 
 def read_json(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> dict:

@@ -1,4 +1,5 @@
 include .gitignore README.md LICENSE bin/mao scripts/release-assets.sh scripts/validate-workflow-package.py
+include scripts/shadow_pilot.py scripts/run-tests.py
 recursive-include docs *.md
 recursive-include skills *.md *.yaml
 recursive-include probes *.json
