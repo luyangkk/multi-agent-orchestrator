@@ -215,6 +215,8 @@ class ContractTest(RoutingTest):
     def test_protected_tamper_during_dispatch_is_a_violation(self):
         self.create()
         new_dispatch(self.store, self.task, dispatch_id="author")
+        # Linux filesystem mtime_ns uses CLOCK_REALTIME_COARSE (~4ms tick) and can lag CLOCK_REALTIME.
+        time.sleep(0.02)
         self.protected.write_text("changed")
         claim_receipt(self.store, "author", "succeeded", "work")
         evidence = self.verify("--dispatch", "author")
@@ -228,6 +230,8 @@ class ContractTest(RoutingTest):
     def test_protected_deletion_in_open_window(self):
         new_dispatch(self.store, self.task, dispatch_id="bound")
         self.create("--dispatch", "bound")
+        # Ensure parent directory mtime_ns advances past the dispatch start coarse tick.
+        time.sleep(0.02)
         self.protected.unlink()
         result = self.verify()
         self.assertEqual(result["verdict"], "refuted")
