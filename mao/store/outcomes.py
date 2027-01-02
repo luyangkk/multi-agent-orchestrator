@@ -1906,9 +1906,12 @@ class OutcomesMixin:
         notes = _require_non_empty_str(notes, "notes")
         outcome.require_digest(seal, "seal")
         input_sha = outcome.digest({"seal": seal, "notes": notes})
-        # Read-snapshot phase: run OS liveness, workspace identity, and collector drift checks
-        # outside SQLite's BEGIN IMMEDIATE write lock when called standalone.
         with self._connect(write=False) as conn:
+            # A concurrent finish can release the worker after a replay miss.
+            # Pin one snapshot until _connect exits, then recheck under the
+            # write lock after the OS and collector checks. Reuse a caller's transaction.
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
             dispatch = self._get_dispatch_row(conn, dispatch_id)
             replay = self._settlement_replay_conn(conn, dispatch, "accepted", input_sha)
             if replay is not None:

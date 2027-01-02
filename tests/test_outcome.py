@@ -900,6 +900,43 @@ class OutcomeTests(OutcomeFixture):
             self.store.reject_dispatch(dispatch["dispatch_id"], reason="too late")
         self.assertEqual(self.snapshot(), after)
 
+    def test_finish_replays_when_peer_commits_before_worker_read(self):
+        dispatch = self.attempt()
+        self.settled_evidence(dispatch)
+        seal = self.seal(dispatch)
+        before = self.snapshot()
+        read_worker = self.store._outcome_worker_row
+        committed = []
+
+        # Force the peer to release the worker after the replay lookup missed.
+        with closing(MaoStore(self.store.state_dir)) as peer:
+            def interleave(conn, dispatch_id):
+                if not committed:
+                    committed.append(peer.finish_outcome_dispatch(
+                        dispatch_id, seal=seal, notes="independently checked",
+                    ))
+                return read_worker(conn, dispatch_id)
+
+            with patch.object(self.store, "_outcome_worker_row", side_effect=interleave):
+                result = self.finish(dispatch, seal=seal)
+
+        self.assertEqual(committed, [result])
+        after = self.snapshot()
+        for table in ("outcome_settlements", "messages"):
+            self.assertEqual(len(after[table]), len(before[table]) + 1)
+
+    def test_finish_respects_caller_transaction_rollback(self):
+        dispatch = self.attempt()
+        self.settled_evidence(dispatch)
+        before = self.snapshot()
+        with self.assertRaisesRegex(RuntimeError, "abort caller"):
+            with self.store._connect(write=True):
+                result = self.finish(dispatch)
+                self.assertEqual(self.finish(dispatch), result)
+                raise RuntimeError("abort caller")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.finish(dispatch)["decision"], "accepted")
+
     def test_h02_d01_n14_gates_and_upstream_snapshot_still_apply(self):
         dispatch = self.attempt()
         self.settled_evidence(dispatch)

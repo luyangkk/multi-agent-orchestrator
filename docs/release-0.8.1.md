@@ -1,11 +1,15 @@
 # MAO 0.8.1 release notes
 
-This patch improves headless agy reports and token accounting for Claude Code
-and agy. It keeps the [0.8.0](release-0.8.0.md) CLI, Python 3.9+ support and
-zero runtime dependencies.
+This patch fixes concurrent dispatch settlement and improves headless agy
+reports and token accounting for Claude Code and agy. It keeps the
+[0.8.0](release-0.8.0.md) CLI, Python 3.9+ support and zero runtime dependencies.
 
 ## What changes
 
+- **Concurrent finish.** Two identical `dispatch finish` requests can now
+  share the same result even if one releases the worker while the other is
+  checking it. The initial checks use one SQLite snapshot. The final write
+  still checks for a prior settlement and rejects conflicting inputs.
 - **First tool choice.** An agy worker can request a shell just to read its
   task brief. File-only workflows without a source workspace now give the
   same file-tool guidance as capability trials before that first read.
