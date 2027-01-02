@@ -24,7 +24,7 @@ A worker's completion receipt is only a claim—never acceptance. Workers cannot
 
 ## Installation
 
-**PyPI (recommended, v0.7.0):**
+**PyPI (recommended, v0.8.0):**
 
 ```bash
 uv tool install mao-orchestrator
@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.7.0`. Check `mao --version --json` before using new commands (look for `workflow-evaluation-v1` for offline evaluation and `workflow-pricing-v1` for cost estimates). See the [release notes](docs/release-0.7.0.md) for compatibility and limitations.
+To pin this release, use `mao-orchestrator==0.8.0`. Check `mao --version --json` before using new commands (look for `workflow-fallback-v1` for offline fallback replay, `workflow-evaluation-v1` for offline evaluation, and `workflow-pricing-v1` for cost estimates). See the [release notes](docs/release-0.8.0.md) for compatibility and limitations.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -50,7 +50,7 @@ For an optional `mao` command on `PATH` from source, create a virtualenv (`pytho
 
 ```bash
 # For a tagged release, match the tag to the installed CLI.
-npx skills add luyangkk/multi-agent-orchestrator@v0.7.0 --skill mao
+npx skills add luyangkk/multi-agent-orchestrator@v0.8.0 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 
@@ -174,7 +174,7 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 
 | Command | Purpose |
 | :--- | :--- |
-| `mao --version --json` | Report version and capabilities (`outcome`, `quick-dispatch-v1`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`, `workflow-solo-v1`, `workflow-optimize-v1`, `capability-eval-v1`, `workflow-learning-v1`, `workflow-shadow-v1`, `learning-dataset-v1`, `workflow-evaluation-v1`, `workflow-pricing-v1`) without opening state DB |
+| `mao --version --json` | Report version and capabilities (`outcome`, `quick-dispatch-v1`, `workflow-v1`, `workflow-live-v1`, `workflow-auto-v1`, `workflow-solo-v1`, `workflow-optimize-v1`, `capability-eval-v1`, `workflow-learning-v1`, `workflow-shadow-v1`, `learning-dataset-v1`, `workflow-evaluation-v1`, `workflow-pricing-v1`, `workflow-fallback-v1`) without opening state DB |
 | `mao dispatch quick` / `mao dispatch accept` | Tier 1 fast path: 2-step launch and sealed acceptance for low-risk single `report` tasks (`--protocol minimal\|combined\|standard`, optional `--contract` bridge) |
 | `mao workflow example\|intake\|request\|plan\|context\|revise\|tick\|bundle` | Compile advisory adaptive workflows (including opt-in `solo` via `--allow-solo`) and context packages without launching workers |
 | `mao workflow register\|observe\|advance\|reconcile\|watch` | Opt-in atomic registration/replanning, database-derived status, and bounded monitoring; no automatic launch |
@@ -184,6 +184,7 @@ Global options `--json` and `--state-dir <path>` (default `$MAO_STATE_DIR` or `.
 | `mao shadow workflow` | [Compare workflow recommendations](docs/workflow-learning.md#evaluate-shadow-routes) with real dispatches, independent outcomes, worker P90s and reported usage |
 | `mao learning status [--preview DIR]`, `mao learning evaluate`, `mao learning export --output FILE [--anonymize]` | [Inspect learning data and export eligible labels](docs/workflow-learning.md#inspect-and-export-training-data) as local JSONL. Identifiers are included by default. |
 | `mao workflow benchmark --execute` | Run an explicitly approved comparison matrix with equal configured limits and an independent auditor; see [workflow benchmark](docs/workflow-benchmark.md) |
+| `mao workflow benchmark --replay-fallback A B` | [Replay two measured solo arms offline](docs/workflow-benchmark.md#replay-a-fallback-offline) to count how often B solved tasks that A failed and estimate the cost. Requires `workflow-fallback-v1` in the checkout or installed CLI. |
 | `mao capability suite` / `run` / `matrix` / `export` | [Compare local models and effort tiers](docs/capability-evaluation.md) on the same synthetic tasks with independent JSON grading, even before registration |
 | `mao preflight --json` | Check local CLI paths, versions, login hints, and headless modes |
 | `mao run create` / `mao task create` / `mao task ready` | Create a run and task DAG and list dependency-ready tasks |

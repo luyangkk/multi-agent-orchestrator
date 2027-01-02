@@ -85,6 +85,92 @@ and `estimated_usd_per_confirmation`. The last metric includes the cost
 of failures and is null with zero confirmations. `p90_elapsed_seconds`
 uses timed controller runs only and excludes independent audit time.
 
+## Replay a fallback offline
+
+How often did B solve the same tasks that A failed? Check for
+`workflow-fallback-v1` in `mao --version --json`. To rehearse from the checkout
+with fake workers in a temporary directory, run
+
+```sh
+python3 -m unittest -v tests.test_workflow_benchmark.BenchmarkTests.test_cli_replays_verified_fallback_without_side_effects
+```
+
+For real measurements, select tasks and both arms **before** looking at
+outcomes. Give each distinct task one case ID and use repetitions for repeated
+attempts. Include easy tasks as well as likely failures. Use the same frozen
+inputs, acceptance criteria, verifier and auditor for both arms. Keep answers
+in the checkers. Start with low-risk, objectively verifiable, solo-eligible
+reports such as checking a command index against a parser snapshot.
+
+In each case policy, add `"record_evidence": true` to `routing`. Omit
+`workspace` and `recovery`. Fixed planning disables adaptive replanning.
+Set `contract.budget.max_replans` to zero when preparing a new suite and bind
+the policy to the resulting contract digest. Use two approved units with
+distinct adapter/model/effort combinations and one effort each. If the provider
+reports a served model, it must match the pin. Replay rejects ambiguous
+multi-model usage and different served names, including aliases. For example,
+the following `arms` array with eight cases and one repetition requires
+`max_runs` of 16. Each trial has its own verifier and an additional audit.
+
+```json
+[
+  {"id":"A","unit_id":"worker-a","planning":{"mode":"fixed","template":"solo"}},
+  {"id":"B","unit_id":"worker-b","planning":{"mode":"fixed","template":"solo"}}
+]
+```
+
+Collect measurements with the separately authorized [suite run](#run-a-suite).
+On the completed matrix, pass the two **arm IDs** in primary, fallback order.
+Swapping them answers a different question.
+
+```sh
+mao workflow benchmark --suite /approved/suite.json \
+  --output-dir /approved/benchmark --replay-fallback A B --json
+```
+
+Omit `--json` for a compact terminal table with confirmed counts, unknowns,
+false acceptances, estimates and pricing coverage.
+
+This read-only command excludes `--execute`. It checks the original suite and
+directory against `benchmark.json`, verifies each recorded measurement digest
+and matches by case and repetition. It reads no state databases, launches no
+commands and writes no files. Keep the ledger and trial directories private.
+The digests detect changes relative to the trusted ledger. The aggregate
+`report.json` is unnecessary for replay. Incomplete matrices, mismatched
+targets and older measurements without `first_attempt` cannot supply a
+comparison. Existing suites still resume under their original grants.
+
+### Reading the results
+
+Each eligible measurement freezes `first_attempt` before the separate audit.
+Only an independently verified rejection with an eligible first-attempt
+negative label triggers B. A generic `QUALITY` event, missing evidence, a
+quota failure, a timeout or a later audit failure cannot trigger it.
+Confirmation requires a sealed, accepted positive label, final controller
+acceptance and an audit pass. An audit failure on an accepted answer is a
+false acceptance. An unavailable audit on an accepted answer remains unknown.
+
+| Fields | Interpretation |
+| --- | --- |
+| `cases`, `pairs`, `trigger_cases`, `triggers` | Distinct cases and all repetitions, then the same counts for verified failures of A |
+| `rescued`, `rescue_rate`, `trigger_unknown` | B confirmations divided by all triggers, including unknown B results. Zero triggers yield `no_verified_failures` and a null rate. |
+| `confirmed_*`, `unknown_*`, `false_acceptances_*`, `confirmation_rate_*` | Suffixes `a`, `b` and `replay` compare A alone, B alone and A with conditional B. All assigned pairs count in each rate. |
+| `unknown_reasons_*` | Counts by cause, including unstarted work, quota failures, incomplete verification and unavailable audits |
+| `confirmation_rate_delta_vs_b`, `case_bootstrap_interval_95` | Replay minus B in rate units. With at least five cases, a seeded bootstrap resamples case means, keeping repetitions together. |
+| `usd_a`, `usd_b`, `usd_replay`, `usd_delta_vs_b` | Workflow estimates include failures and verification. Replay sums every A and only triggered B attempts. The delta subtracts the B total. |
+| `usd_experiment` | Estimated cost of both selected arms on every task, including additional benchmark audits. |
+| `pricing_coverage_*`, `priced_workflows_*`, `required_workflows_*` | Fraction of required workflows with complete pricing and the corresponding counts. A missing price or counter makes the affected total and associated delta null. |
+
+For example, if A has two confirmations and two verified failures, and B confirms one of those
+failures, the rescue rate is 1/2 and replay confirms 3/4 tasks. At hypothetical
+workflow prices of $0.10 for A and $1 for B, replay costs $2.40, versus $4 for
+B on every task. The experiment itself costs $4.40 plus audits.
+
+B answered independently without A's feedback. This comparison estimates
+complementarity on the sampled tasks. A live revision after a quality failure
+must leave solo mode and would incur additional review and scheduling costs.
+Replay cannot change a route, train a production policy or authorize escalation.
+
 ## Independent Audit
 
 The auditor must be independent of the workers and the trial's verifier. Its

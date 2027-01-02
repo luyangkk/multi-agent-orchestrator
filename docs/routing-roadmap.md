@@ -1,8 +1,9 @@
 # Routing and learning improvement plan
 
-**Status** · The 0.7.0 candidate implements steps 1–6 with offline verification.
-See [release notes](release-0.7.0.md) for the delivered scope. The experiments in
-steps 7–8 are deferred. Production gains still require an approved comparison.
+**Status** · [0.7.0](release-0.7.0.md) implements steps 1–6 with offline verification.
+[0.8.0](release-0.8.0.md) adds [offline paired fallback replay](workflow-benchmark.md#replay-a-fallback-offline)
+to measure how often a second worker independently solves a first worker's failures.
+The live experiments in steps 7–8 remain deferred. Production gains still require an approved comparison.
 
 ## Decision
 

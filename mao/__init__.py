@@ -1,3 +1,3 @@
 """Multi-Agent Orchestrator (mao): Orca-aligned headless orchestration layer."""
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"

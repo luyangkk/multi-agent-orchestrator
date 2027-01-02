@@ -699,6 +699,8 @@ class Coordinator:
                         "adapter": worker["adapter"],
                         **worker_usage(worker["adapter"], Path(worker["log_file"]), structured="pricing" in self.policy),
                     }
+                    if "cli_version" in reservation:
+                        reservation["usage"]["cli_version"] = reservation["cli_version"]
                     if self.router.learning is not None and reservation["usage"]["reported"]:
                         shadow.record_usage(self.store, dispatch_id, reservation["usage"])
                     sampled = True

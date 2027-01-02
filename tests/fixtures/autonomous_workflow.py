@@ -198,7 +198,8 @@ else:
             report["total"] = -1
         result["summary"] = json.dumps(report, sort_keys=True)
         print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 3}}))
-    if "reject-initial" in context["brief"] and result["node_id"] == "execute":
+    if result["node_id"] == "execute" and ("reject-initial" in context["brief"] or
+            ("reject-worker-a" in context["brief"] and "worker-a" in sys.argv)):
         result["summary"] = "incorrect claim"
     for item in result["criteria"]:
         item.update(verdict="pass", notes="Fixture claim; must be independently reproduced.",

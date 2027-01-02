@@ -35,7 +35,10 @@ def add_parsers(subparsers, common) -> None:
         if name == "benchmark":
             command.add_argument("--suite", required=True)
             command.add_argument("--output-dir", required=True)
-            command.add_argument("--execute", action="store_true")
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--execute", action="store_true", help="Authorize the full matrix and independent audits.")
+            mode.add_argument("--replay-fallback", nargs=2, metavar=("PRIMARY", "FALLBACK"),
+                              help="Compare two recorded pinned solo arms offline, without launching any commands.")
         if name in ("register", "reconcile"):
             command.add_argument("--bundle", required=True)
             command.add_argument("--assignments", required=True)
@@ -72,6 +75,30 @@ def add_parsers(subparsers, common) -> None:
             command.add_argument("--output-dir", required=True)
 
 
+def fallback_summary(result):
+    from mao.cli.common import _format_table
+
+    def money(value):
+        return "unknown" if value is None else f"{value:.8g}"
+
+    primary, fallback = result["primary"], result["fallback"]
+    rows = []
+    for key, label in (("a", primary), ("b", fallback), ("replay", "Replay")):
+        rows.append([label, f"{result['confirmed_' + key]}/{result['pairs']}",
+                     f"{result['confirmation_rate_' + key]:.1%}", str(result["unknown_" + key]),
+                     str(result["false_acceptances_" + key]), money(result["usd_" + key]),
+                     f"{result['priced_workflows_' + key]}/{result['required_workflows_' + key]}"])
+    rescue = (f"{result['rescued']}/{result['triggers']} ({result['rescue_rate']:.1%})"
+              if result["triggers"] else "n/a (no verified failures)")
+    return "\n".join([
+        f"Offline fallback   {primary} -> {fallback}   cases={result['cases']}   pairs={result['pairs']}",
+        _format_table(["Arm", "Confirmed", "Rate", "Unknown", "False accepts", "Est. USD", "Priced"], rows),
+        f"Rescued {rescue}   unknown after trigger={result['trigger_unknown']}",
+        f"Both arms including audits   est. USD {money(result['usd_experiment'])}",
+        "Independent trials only. Replay does not authorize a live escalation.",
+    ])
+
+
 def handle(args, read_json, state_dir=None) -> dict:
     if args.action == "scout":
         from mao.orchestration.scouting import scout
@@ -90,8 +117,10 @@ def handle(args, read_json, state_dir=None) -> dict:
                                     read_json(args.proposal) if args.proposal else None, store=store)
     if args.action == "benchmark":
         from pathlib import Path
-        from mao.orchestration.benchmark import run_benchmark
+        from mao.orchestration.benchmark import replay_fallback, run_benchmark
 
+        if args.replay_fallback:
+            return replay_fallback(read_json(args.suite), Path(args.output_dir), *args.replay_fallback)
         return run_benchmark(read_json(args.suite), Path(args.output_dir), execute=args.execute)
     if args.action == "run":
         from pathlib import Path

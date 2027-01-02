@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 import statistics
 import time
@@ -10,15 +11,16 @@ import time
 from mao import registry
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
-from mao.errors import MaoError
+from mao.errors import MaoError, ValidationError
 from mao.evidence import _p90
-from mao.orchestration import metering
-from mao.orchestration.evaluation import paired_interval
+from mao.orchestration import learning, metering
 from mao.orchestration.automation import run_workflow, validate_policy
 from mao.orchestration.automation_io import Journal, atomic_json, read_json, read_text, session_lock
+from mao.orchestration.evaluation import paired_interval
+from mao.orchestration.fallback import project_trial, summarize_fallback
 from mao.orchestration.live import observe_workflow
 from mao.orchestration.schema import clone, digest, fields, identifier, integer, require, strings, text, validate_contract
-from mao.routing_data import validate_site
+from mao.routing_data import timestamp, validate_site
 
 
 def _arm_policy(policy, arm):
@@ -134,8 +136,59 @@ def _validate_audit(response: dict, request: dict) -> None:
     text(response["evidence"], "independent audit evidence", 16000)
 
 
-def _measure(store: MaoStore, result: dict, auditor: dict, directory: Path, identity: dict) -> dict:
+def _first_attempt(store, observed, dispatches, result):
+    """Freeze the controller's evidence before running the held-out audit."""
+    record = {"version": 1, "dispatch_id": None, "target": None, "cli_version": None,
+              "outcome": "unknown", "reason": "not_dispatched"}
+    if not dispatches:
+        return record
+    dispatch = dispatches[0]
+    if len(dispatches) != 1 or dispatch["attempt"] != 1 or dispatch["retry_of"] is not None:
+        return {**record, "reason": "multiple_attempts"}
+    dispatch_id = dispatch["dispatch_id"]
+    record["dispatch_id"] = dispatch_id
+    worker = dispatch["worker"]
+    if not worker:
+        return {**record, "reason": "no_worker"}
+    record["target"] = {"adapter": worker["adapter"], "model": worker["model"],
+                        "effort": worker["effort"] or "default"}
+    usage = next((item for item in result["worker_usage"] if item["dispatch_id"] == dispatch_id), {})
+    record["cli_version"] = usage.get("cli_version")
+    plan = observed["plan"]
+    if plan["revision"] != 1 or plan["template"] != "solo" or result.get("runtime_recoveries"):
+        return {**record, "reason": "revised"}
+    node = plan["nodes"][0]["id"]
+    require(observed["details"][node].get("dispatch_id") == dispatch_id, "Solo dispatch changed")
+    state = observed["snapshot"]["nodes"][node]
+    failure = state.get("failure_class")
+    if failure in ("QUOTA", "INFRA", "TRUNCATION", "CONTRACT_VIOLATION"):
+        return {**record, "reason": failure.lower()}
+    # A trial has its own database. Include the entire attempt even after a
+    # delayed resume. The later replay never consults a moving history window.
+    start = timestamp(dispatch["created_at"]).replace(microsecond=0)
+    with store._connect() as conn:
+        for row, sample in learning.eligible_samples(conn, start, datetime.now(timezone.utc), Counter()):
+            if row["run_id"] != result["run_id"] or row["dispatch_id"] != dispatch_id:
+                continue
+            record["cli_version"] = sample.get("cli_version", record["cli_version"])
+            if (sample["passed"] and state["status"] == "accepted"
+                    and observed["final_acceptance"] == result["final_acceptance"] == "pass"):
+                return {**record, "outcome": "accepted", "reason": "verified_pass"}
+            if not sample["passed"] and state["status"] == "failed" and failure == "QUALITY":
+                return {**record, "outcome": "verified_fail", "reason": "verified_fail"}
+    return {**record, "reason": "unverified"}
+
+
+def _measure(store: MaoStore, result: dict, auditor: dict, directory: Path, identity: dict,
+             *, capture_first=False) -> dict:
     subject = _audit_subject(store, identity["contract"], result)
+    observation = subject["observation"]
+    dispatches = store.list_dispatches(run_id=result["run_id"]) if result.get("run_id") else []
+    extra = {}
+    if capture_first:
+        extra = {"suite_digest": identity["suite"]["suite_digest"],
+                 "first_attempt": _first_attempt(store, observation, dispatches, result),
+                 "workflow_usd": result.get("cost", {}).get("estimated_total")}
     acceptance = result.get("final_acceptance", "pass" if result["status"] == "completed" else "unverified")
     journal = Journal(directory, {"trial_identity": digest(identity), "wave_id": "audit-" + digest(identity)[:24]})
     audit, audit_error = None, None
@@ -152,9 +205,8 @@ def _measure(store: MaoStore, result: dict, auditor: dict, directory: Path, iden
     except (MaoError, OSError) as error:
         audit = None
         audit_error = {"code": getattr(error, "code", "os_error"), "message": str(error)}
-    dispatches = store.list_dispatches(run_id=result["run_id"]) if result.get("run_id") else []
-    observation = subject["observation"]
     return {
+        **extra,
         "controller_status": result["status"], "run_status": result.get("run_status"),
         "final_acceptance": acceptance, "audit": audit, "audit_error": audit_error,
         "worker_attempts": len(dispatches), "command_calls": result.get("command_calls", {"planner": 0, "verifier": 0}),
@@ -251,17 +303,118 @@ def paired_comparisons(rows, arms):
     return comparisons
 
 
+def _cell_key(case, arm, trial):
+    return digest({"case": case["id"], "arm": arm["id"], "trial": trial})[:24]
+
+
+def _comparison_digest(policy):
+    return digest({name: value for name, value in policy.items() if name != "planning"})
+
+
+def _read_ledger(path, identity):
+    try:
+        ledger = read_json(path, max_bytes=16 * 1024 * 1024)
+    except OSError as error:
+        raise ValidationError("Cannot read the original benchmark.json ledger") from error
+    require(isinstance(ledger, dict) and ledger.get("identity") == identity,
+            "Benchmark suite or location changed; do not mix runs")
+    require(isinstance(ledger.get("cells"), dict), "Invalid benchmark ledger")
+    return ledger
+
+
+def _read_measurement(directory, cell):
+    require(not directory.is_symlink(), "Benchmark trial directory cannot be a symlink")
+    try:
+        row = read_json(directory / "measurement.json")
+    except OSError as error:
+        raise ValidationError("Missing or unreadable benchmark measurement.json") from error
+    require(isinstance(row, dict) and digest(row) == cell.get("measurement_digest"),
+            "Benchmark measurement changed")
+    return row
+
+
+def _replay_targets(suite, primary, fallback):
+    arms = {arm["id"]: arm for arm in suite["arms"]}
+    require(primary != fallback and primary in arms and fallback in arms, "Select two distinct benchmark arms")
+    site = validate_site(suite["site"])
+    targets = {}
+    for name in (primary, fallback):
+        # validate_suite already limits pinned arms to fixed solo with one effort.
+        require("unit_id" in arms[name], "Fallback replay requires two pinned fixed solo arms")
+        unit = site["unit"][arms[name]["unit_id"]]
+        profile = site["profile"][unit["profile_id"]]
+        targets[name] = {"adapter": profile["harness"], "model": profile["model"],
+                         "effort": unit.get("effort_tiers", ["default"])[0]}
+    require(targets[primary] != targets[fallback], "Fallback replay requires distinct model or effort targets")
+    for case in suite["cases"]:
+        policy = case["policy"]
+        require("workspace" not in policy and "recovery" not in policy,
+                "Fallback replay requires report workflows without recovery")
+        require(policy["routing"].get("record_evidence") is True, "Fallback replay requires routing.record_evidence")
+    return targets
+
+
+def replay_fallback(suite: dict, directory: Path, primary: str, fallback: str) -> dict:
+    """Read the sealed matrix directly. Never enter the execution or resume path."""
+    _coordinator_only("Benchmark replay requires the coordinator")
+    suite = validate_suite(suite)
+    targets = _replay_targets(suite, primary, fallback)
+    directory = directory.expanduser().absolute()
+    require(directory.is_dir() and not directory.is_symlink(), "Expected an existing benchmark directory")
+    identity = {"suite_digest": digest(suite), "output_dir": str(directory)}
+    cells = _read_ledger(directory / "benchmark.json", identity)["cells"]
+    require(len(cells) == suite["max_runs"], "Expected the complete benchmark matrix")
+    pairs = []
+    runs, dispatches = set(), set()
+    for case in suite["cases"]:
+        contract_digest = digest(case["contract"])
+        policy_digest = _comparison_digest(case["policy"])
+        for trial in range(suite["repetitions"]):
+            sides, plans = {}, set()
+            for arm in suite["arms"]:
+                name = arm["id"]
+                key = _cell_key(case, arm, trial)
+                cell = cells.get(key)
+                require(isinstance(cell, dict) and cell.get("status") == "finished",
+                        "Fallback replay requires a finished benchmark matrix")
+                row = _read_measurement(directory / key, cell)
+                strategy = arm.get("strategy", case["policy"]["routing"].get("strategy", "quality"))
+                require(row.get("case") == case["id"] and row.get("arm") == name and row.get("strategy") == strategy
+                        and type(row.get("trial")) is int and row["trial"] == trial
+                        and row.get("contract_digest") == contract_digest
+                        and row.get("policy_comparison_digest") == policy_digest,
+                        "Benchmark measurement belongs to a different trial or policy")
+                if name not in targets:
+                    continue
+                require("first_attempt" in row and "workflow_usd" in row,
+                        "Measurement lacks first-attempt evidence. Legacy trials cannot be replayed")
+                require(row.get("suite_digest") == identity["suite_digest"], "Benchmark measurement suite changed")
+                sides[name] = project_trial(row, arm["unit_id"], targets[name])
+                if row["run_id"] is not None:
+                    require(row["run_id"] not in runs, "Repeated benchmark run")
+                    runs.add(row["run_id"])
+                    plans.add(row["decisions"][0]["plan_digest"])
+                dispatch = row["first_attempt"]["dispatch_id"]
+                if dispatch is not None:
+                    require(dispatch not in dispatches, "Repeated benchmark dispatch")
+                    dispatches.add(dispatch)
+            require(len(plans) <= 1, "Paired trials used different plans")
+            pairs.append({"case": case["id"], "trial": trial, "A": sides[primary], "B": sides[fallback]})
+    return {"suite_digest": identity["suite_digest"], "primary": primary, "fallback": fallback,
+            **summarize_fallback(pairs)}
+
+
 def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
     _coordinator_only("Benchmarks require the coordinator")
     suite = validate_suite(suite)
-    require(execute is True, "Use --execute to approve every trial and its independent auditor")
+    require(execute is True, "Use --replay-fallback A B to read a finished pair or --execute to approve every trial "
+                             "and its independent auditor")
     directory = directory.expanduser().absolute()
     with session_lock(directory):
         path = directory / "benchmark.json"
         identity = {"suite_digest": digest(suite), "output_dir": str(directory)}
         if path.exists():
-            ledger = read_json(path, max_bytes=16 * 1024 * 1024)
-            require(ledger["identity"] == identity, "Benchmark suite or location changed; do not mix runs")
+            ledger = _read_ledger(path, identity)
         else:
             ledger = {"identity": identity, "cells": {}}
             atomic_json(path, ledger)
@@ -270,15 +423,13 @@ def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
             arms = suite["arms"][trial % len(suite["arms"]):] + suite["arms"][:trial % len(suite["arms"])]
             for case in suite["cases"]:
                 for arm in arms:
-                    key = digest({"case": case["id"], "arm": arm["id"], "trial": trial})[:24]
+                    key = _cell_key(case, arm, trial)
                     cell = ledger["cells"].setdefault(key, {"status": "pending", "elapsed_seconds": 0.0})
                     cell_dir = directory / key
                     cell_dir.mkdir(exist_ok=True)
                     require(not cell_dir.is_symlink(), "Benchmark trial directory cannot be a symlink")
                     if cell["status"] == "finished":
-                        row = read_json(cell_dir / "measurement.json")
-                        require(digest(row) == cell["measurement_digest"], "Benchmark measurement changed")
-                        rows.append(row)
+                        rows.append(_read_measurement(cell_dir, cell))
                         continue
                     store = MaoStore(cell_dir / "state")
                     registry.import_site(store, suite["site"])
@@ -318,17 +469,19 @@ def run_benchmark(suite: dict, directory: Path, *, execute: bool) -> dict:
                     audit_dir = cell_dir / "audit"
                     audit_dir.mkdir(exist_ok=True)
                     require(not audit_dir.is_symlink(), "Auditor journal cannot be a symlink")
+                    capture_first = ("unit_id" in arm and policy["routing"].get("record_evidence")
+                                     and "workspace" not in policy and "recovery" not in policy)
                     row = {
                         "case": case["id"], "arm": arm["id"], "trial": trial,
                         "contract_digest": digest(case["contract"]),
                         "strategy": policy["routing"].get("strategy", "quality"),
                         "decisions": result.get("decisions", []),
-                        "policy_comparison_digest": digest({name: value for name, value in case["policy"].items()
-                                                            if name != "planning"}),
+                        "policy_comparison_digest": _comparison_digest(case["policy"]),
                         "elapsed_seconds": cell["elapsed_seconds"], "run_id": result.get("run_id"),
                         "result_path": str(cell_dir / "result.json"),
                         **_measure(store, result, suite["auditor"], audit_dir,
-                                   {"suite": identity, "cell": key, "contract": case["contract"]}),
+                                   {"suite": identity, "cell": key, "contract": case["contract"]},
+                                   capture_first=capture_first),
                     }
                     if "pricing" in policy and "cost" in result:
                         calls = {**row["command_calls"], "auditor": row["audit_calls"]}

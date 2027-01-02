@@ -11,10 +11,12 @@ from unittest.mock import patch
 
 from mao import registry, task_profiles
 from mao.db import MaoStore
-from mao.errors import BlockedError, ValidationError
+from mao.errors import ValidationError
 from mao.worker import WorkerManager
 from mao.orchestration.automation_io import execute_json, read_json
-from mao.orchestration.benchmark import _blind_report, _validate_audit, run_benchmark, summarize, validate_suite
+from mao.orchestration.benchmark import (
+    _blind_report, _validate_audit, replay_fallback, run_benchmark, summarize, validate_suite,
+)
 from mao.orchestration.context import build_context
 from mao.orchestration.planning import create_plan
 from mao.orchestration.schema import digest
@@ -59,6 +61,146 @@ class BenchmarkTests(unittest.TestCase):
         for case in self.suite["cases"]:
             case["policy"]["contract_digest"] = digest(case["contract"])
         return run_benchmark(self.suite, self.root / "comparison", execute=True)
+
+    def pinned_suite(self, *cases):
+        self.suite.update(
+            arms=[{"id": name, "unit_id": f"worker-{name}", "planning": {"mode": "fixed", "template": "solo"}}
+                  for name in ("a", "b")],
+            cases=[], max_runs=2 * len(cases),
+        )
+        for name in cases:
+            contract, policy = copy.deepcopy((self.contract, self.policy))
+            contract["budget"]["max_replans"] = 0
+            contract["request"] += " " + name
+            if name == "unverified-evidence":
+                contract["acceptance"][0]["id"] = "evidence"
+                policy["verifier"]["command"].append(name)
+            if name == "false-accept":
+                contract["request"] += " reject-worker-a"
+                policy["verifier"]["command"].append("unsafe-verifier")
+            if name == "blocked":
+                policy["routing"]["inputs"]["evidence"].pop("worker-a")
+            policy["routing"]["record_evidence"] = True
+            policy["contract_digest"] = digest(contract)
+            self.suite["cases"].append({"id": name, "contract": contract, "policy": policy})
+
+    def test_cli_replays_verified_fallback_without_side_effects(self):
+        self.contract["request"] += " codex-usage-fixture"
+        self.policy["pricing"] = {
+            "currency": "USD", "as_of": "2026-01-01", "commands": {"verifier": 0.01, "auditor": 0.05},
+            "rates": [{"provider": "codex", "model": "worker-a", "input": 2, "output": 5},
+                      {"provider": "codex", "model": "worker-b", "input": 20, "output": 50}],
+        }
+        self.policy["routing"]["learning"] = {"mode": "shadow", "analysis_project": "test-pair"}
+        self.pinned_suite("pass", "reject-worker-a")
+        report = self.run_suite()
+        output = self.root / "comparison"
+        self.assertEqual(report["status"], "finished")
+        self.assertEqual([r["first_attempt"]["outcome"] for r in report["rows"]],
+                         ["accepted", "accepted", "verified_fail", "accepted"])
+        self.assertTrue(all(r["first_attempt"]["cli_version"] == "1.0.0" for r in report["rows"]))
+        self.assertAlmostEqual(report["rows"][2]["workflow_usd"], 0.010075)
+        self.assertAlmostEqual(report["rows"][2]["cost"]["estimated_total"], 0.060075)
+
+        # Aggregates are expendable. Only the ledger and its frozen measurements authorize replay.
+        (output / "report.json").write_text("{}", encoding="utf-8")
+        suite_path = self.root / "suite.json"
+        suite_path.write_text(json.dumps(self.suite), encoding="utf-8")
+        command = [sys.executable, "-m", "mao", "workflow", "benchmark", "--suite", str(suite_path),
+                   "--output-dir", str(output), "--state-dir", str(self.root / "unused"), "--json",
+                   "--replay-fallback", "a", "b"]
+
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in output.rglob("*")}
+
+        before = snapshot()
+        with patch("mao.orchestration.benchmark.run_workflow", side_effect=AssertionError), \
+             patch("mao.orchestration.benchmark.MaoStore", side_effect=AssertionError), \
+             patch("mao.orchestration.benchmark.Journal", side_effect=AssertionError), \
+             patch("mao.orchestration.benchmark.session_lock", side_effect=AssertionError), \
+             patch("mao.orchestration.learning.eligible_samples", side_effect=AssertionError), \
+             patch("subprocess.Popen", side_effect=AssertionError), patch("socket.socket", side_effect=AssertionError):
+            summary = replay_fallback(self.suite, output, "a", "b")
+            reverse = replay_fallback(self.suite, output, "b", "a")
+        self.assertEqual((summary["primary"], summary["fallback"]), ("a", "b"))
+        self.assertEqual((summary["pairs"], summary["triggers"], summary["rescued"]), (2, 1, 1))
+        self.assertEqual(summary["rescue_rate"], 1)
+        self.assertEqual(summary["confirmation_rate_replay"], 1)
+        self.assertAlmostEqual(summary["usd_replay"], 0.0309)
+        self.assertAlmostEqual(summary["usd_experiment"], 0.24165)
+        self.assertEqual(reverse["status"], "no_verified_failures")
+        self.assertEqual(reverse["usd_replay"], summary["usd_b"])
+        self.assertIsNone(reverse["rescue_rate"])
+        for _ in range(2):
+            cli = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), summary)
+            for private in (str(self.root), "reject-worker-a", "worker-a", "dispatch_id", "audit_error"):
+                self.assertNotIn(private, cli.stdout)
+        human = subprocess.run([arg for arg in command if arg != "--json"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertIn("Offline fallback   a -> b", human.stdout)
+        self.assertIn("Rescued 1/1 (100.0%)", human.stdout)
+        self.assertIn("0.0309", human.stdout)
+        denied = subprocess.run([*command, "--execute"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(denied.returncode, 2)
+        self.assertFalse((self.root / "unused").exists())
+        self.assertEqual(snapshot(), before)
+        with patch("mao.orchestration.benchmark.run_workflow", side_effect=AssertionError):
+            self.assertEqual(self.run_suite(), report)
+
+    def test_fallback_only_triggers_on_eligible_negative_receipts(self):
+        self.pinned_suite("reject-initial", "unverified-evidence", "runtime-quota", "false-accept", "blocked")
+        report = self.run_suite()
+        by_case = {r["case"]: r for r in report["rows"] if r["arm"] == "a"}
+        for case in ("reject-initial", "unverified-evidence"):
+            self.assertEqual(by_case[case]["final_acceptance"], "unverified")
+            self.assertEqual(by_case[case]["rejected_attempts"], 1)
+        self.assertEqual(by_case["reject-initial"]["first_attempt"]["outcome"], "verified_fail")
+        self.assertEqual(by_case["unverified-evidence"]["first_attempt"]["outcome"], "unknown")
+        self.assertEqual(by_case["runtime-quota"]["first_attempt"]["reason"], "quota")
+        self.assertEqual(by_case["false-accept"]["audit"]["verdict"], "fail")
+        self.assertEqual(by_case["blocked"]["first_attempt"]["reason"], "not_dispatched")
+        summary = replay_fallback(self.suite, self.root / "comparison", "a", "b")
+        self.assertEqual((summary["pairs"], summary["triggers"], summary["rescued"]), (5, 1, 0))
+        self.assertEqual(summary["unknown_a"], 3)
+        self.assertEqual(summary["unknown_reasons_a"], {"not_dispatched": 1, "quota": 1, "unverified": 1})
+        self.assertEqual(summary["false_acceptances_a"], 1)
+        self.assertEqual(summary["confirmed_replay"], 0)
+        self.assertEqual(summary["rescue_rate"], 0)
+        self.assertIsNone(summary["usd_replay"])
+        self.assertIsNone(summary["usd_experiment"])
+
+    def test_blind_audit_without_accepted_report_preserves_verified_failure(self):
+        self.pinned_suite("reject-initial")
+        self.suite["auditor"]["mode"] = "blind_report"
+        report = self.run_suite()
+        self.assertTrue(all(r["audit"] is None and not r["audit_calls"] for r in report["rows"]))
+        summary = replay_fallback(self.suite, self.root / "comparison", "a", "b")
+        self.assertEqual(summary["triggers"], 1)
+        self.assertEqual(summary["rescued"], 0)
+        self.assertEqual(summary["trigger_unknown"], 0)
+
+    def test_fallback_pairs_rotated_arms_and_separates_unpriced_audits(self):
+        self.contract["request"] += " codex-usage-fixture"
+        self.policy["pricing"] = {
+            "currency": "USD", "as_of": "2026-01-01", "commands": {"verifier": 0},
+            "rates": [{"provider": "codex", "model": name, "input": 2, "output": 5}
+                      for name in ("worker-a", "worker-b")],
+        }
+        self.pinned_suite("reject-worker-a")
+        self.suite["arms"].append({"id": "routed", "planning": {"mode": "fixed", "template": "solo"}})
+        self.suite.update(repetitions=2, max_runs=6)
+        report = self.run_suite()
+        self.assertEqual([r["arm"] for r in report["rows"]], ["a", "b", "routed", "b", "routed", "a"])
+        summary = replay_fallback(self.suite, self.root / "comparison", "a", "b")
+        self.assertEqual((summary["pairs"], summary["triggers"], summary["rescued"]), (2, 2, 2))
+        self.assertEqual((summary["cases"], summary["trigger_cases"]), (1, 1))
+        self.assertIsNone(summary["case_bootstrap_interval_95"])
+        self.assertAlmostEqual(summary["usd_replay"], 0.0003)
+        self.assertIsNone(summary["usd_experiment"])
+        self.assertEqual(summary["required_workflows_experiment"], 4)
+        self.assertEqual(summary["pricing_coverage_experiment"], 0)
 
     def test_matrix_reuses_measurements_only_for_the_same_suite(self):
         report = self.run_suite()

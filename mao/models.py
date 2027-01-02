@@ -17,7 +17,8 @@ from mao.errors import SafetyError, ValidationError
 SCHEMA_VERSION = 16
 CAPABILITIES = ("outcome", "quick-dispatch-v1", "workflow-v1", "workflow-live-v1", "workflow-auto-v1",
                 "workflow-solo-v1", "workflow-optimize-v1", "capability-eval-v1", "workflow-learning-v1",
-                "workflow-shadow-v1", "learning-dataset-v1", "workflow-evaluation-v1", "workflow-pricing-v1")
+                "workflow-shadow-v1", "learning-dataset-v1", "workflow-evaluation-v1", "workflow-pricing-v1",
+                "workflow-fallback-v1")
 
 SCARCITY = ("low", "medium", "high")
 

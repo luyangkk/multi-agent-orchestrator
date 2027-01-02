@@ -208,7 +208,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             from mao.orchestration import cli as workflow_cli
 
             result = workflow_cli.handle(args, _routing_file, _resolve_state_dir(getattr(args, "state_dir", None)))
-            _print_output(result, as_json=as_json)
+            replay = getattr(args, "replay_fallback", None)
+            _print_output(result, as_json=as_json,
+                          human_text=workflow_cli.fallback_summary(result) if replay and not as_json else None)
             return 0
         if args.group == "plan":
             from mao.selector import plan

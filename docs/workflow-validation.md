@@ -1,5 +1,12 @@
 # Workflow Validation Record
 
+## Offline fallback replay in 0.8.0
+
+Follow the [release checks](release-0.8.0.md#reproduce-the-checks) from a
+clean checkout. Offline fallback replay checks synthetic and recorded paired
+trials without launching models, changing routing or authorizing live
+escalation.
+
 ## Routing and learning in 0.7.0
 
 Follow the [release checks](release-0.7.0.md#reproduce-the-checks) from a
