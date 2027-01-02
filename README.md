@@ -24,7 +24,7 @@ A worker's completion receipt is only a claim—never acceptance. Workers cannot
 
 ## Installation
 
-**PyPI (recommended, v0.8.0):**
+**PyPI (recommended, v0.8.1)**
 
 ```bash
 uv tool install mao-orchestrator
@@ -33,7 +33,7 @@ pipx install mao-orchestrator
 mao --version --json
 ```
 
-To pin this release, use `mao-orchestrator==0.8.0`. Check `mao --version --json` before using new commands (look for `workflow-fallback-v1` for offline fallback replay, `workflow-evaluation-v1` for offline evaluation, and `workflow-pricing-v1` for cost estimates). See the [release notes](docs/release-0.8.0.md) for compatibility and limitations.
+To pin this release, use `mao-orchestrator==0.8.1`. Check `mao --version --json` before using new commands (look for `workflow-fallback-v1` for offline fallback replay, `workflow-evaluation-v1` for offline evaluation, and `workflow-pricing-v1` for cost estimates). The [0.8.1 release notes](docs/release-0.8.1.md) cover headless agy reports and metering for Claude Code and agy.
 
 **Run from source (zero install, Python 3.9+ on macOS/Ubuntu):**
 
@@ -50,7 +50,7 @@ For an optional `mao` command on `PATH` from source, create a virtualenv (`pytho
 
 ```bash
 # For a tagged release, match the tag to the installed CLI.
-npx skills add luyangkk/multi-agent-orchestrator@v0.8.0 --skill mao
+npx skills add luyangkk/multi-agent-orchestrator@v0.8.1 --skill mao
 # Add -g for a global install; omit it for a project-local install.
 ```
 

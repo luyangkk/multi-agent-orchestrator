@@ -9,6 +9,7 @@ import hashlib
 from pathlib import Path
 
 from mao import outcome, registry
+from mao.adapters import ADAPTERS
 from mao.capability_cases import CASES, SUITE_DIGEST, VERSION, brief, engineering_cases
 from mao.db import MaoStore
 from mao.errors import BlockedError, MaoError, NotFoundError, ValidationError
@@ -26,11 +27,6 @@ from mao.worker import WorkerManager
 
 
 REVIEWER = "capability-exact-json-v1"
-# In agy's headless mode a shell invocation can be auto-denied even for a
-# simple file read. Give guidance before the first tool choice, without grants.
-PROMPT_PREFIXES = {
-    "agy": "Use built-in file reading and editing tools only. Do not invoke shell commands.",
-}
 
 
 def _catalog(suite):
@@ -145,7 +141,7 @@ def _launch(store, manager, directory, cell, binary, timeout, task, meter):
             and {path.name for path in root.iterdir()} == {"TASK.md"}, "Trial workspace changed before launch")
     manager.start_worker(key, adapter=cell["adapter"], binary=binary, model=cell.get("model"),
                          effort=None if cell["effort"] == "default" else cell["effort"],
-                         prompt_prefix=PROMPT_PREFIXES.get(cell["adapter"]),
+                         prompt_prefix=ADAPTERS[cell["adapter"]].file_only_hint,
                          dispatch_id=key, workspace_id=key, protocol_mode="minimal", timeout_sec=timeout,
                          stall_timeout_sec=timeout, wait=False, structured_usage=meter)
 
@@ -210,7 +206,8 @@ def _settle(store, cell, worker, task, meter):
     if worker["started_at"] and worker["ended_at"]:
         elapsed = timestamp(worker["ended_at"]) - timestamp(worker["started_at"])
         seconds = max(0.0, elapsed.total_seconds())
-    usage = worker_usage(worker["adapter"], Path(worker["log_file"]), structured=meter)
+    usage = worker_usage(worker["adapter"], Path(worker["log_file"]), structured=meter,
+                         requested_model=worker["model"])
     return {**cell, "dimension": task["dimension"], "verdict": verdict,
             "reason": reason, "result_sha256": checksum, "seconds": seconds, "usage": usage}
 
@@ -321,8 +318,8 @@ def _run_session(store, suite, directory):
         info = agents[adapter]
         require(info["binary_found"] and info["headless_supported"], f"Unavailable headless adapter: {adapter}")
         tools[adapter] = {"path": info["path"], "version": info["version"]}
-        if adapter in PROMPT_PREFIXES:
-            tools[adapter]["prompt_prefix"] = PROMPT_PREFIXES[adapter]
+        if ADAPTERS[adapter].file_only_hint:
+            tools[adapter]["prompt_prefix"] = ADAPTERS[adapter].file_only_hint
     store.execute_idempotent("capability-tools", "capability.tools", tools, lambda: tools)
     manager = WorkerManager(store)
     catalog, _ = _catalog(suite)

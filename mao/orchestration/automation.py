@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from mao import registry
+from mao.adapters import ADAPTERS
 from mao.contracts import _coordinator_only
 from mao.db import MaoStore
 from mao.evidence import record_evidence
@@ -383,6 +384,9 @@ class Coordinator:
             "Use objects, not strings, and replace the example with actual source and observation. "
             "Do not invent evidence; if not verified, report unverified."
         )
+        hint = ADAPTERS[assigned["adapter"]].file_only_hint
+        if hint and not source_binding and self.contract["scope"]["tools"] == ["files"]:
+            feedback_format = f"{hint} {feedback_format}"
         self.manager.start_worker(
             task_id, adapter=assigned["adapter"], model=assigned["model"], effort=assigned["effort"],
             binary=report["agents"][assigned["adapter"]]["path"],
@@ -697,7 +701,8 @@ class Coordinator:
                         "brief_chars": reservation.get("brief_chars"),
                         "requested_model": worker["model"], "requested_effort": worker["effort"],
                         "adapter": worker["adapter"],
-                        **worker_usage(worker["adapter"], Path(worker["log_file"]), structured="pricing" in self.policy),
+                        **worker_usage(worker["adapter"], Path(worker["log_file"]),
+                                       structured="pricing" in self.policy, requested_model=worker["model"]),
                     }
                     if "cli_version" in reservation:
                         reservation["usage"]["cli_version"] = reservation["cli_version"]

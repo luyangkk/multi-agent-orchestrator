@@ -17,7 +17,7 @@ from mao.adapters import ADAPTERS
 from mao.errors import BlockedError, ConflictError, MaoError, ValidationError
 from mao.models import open_regular_nofollow, read_bounded_utf8_fd
 from mao.orchestration.metering import token_counts
-from mao.orchestration.schema import canonical, digest, require
+from mao.orchestration.schema import canonical, digest, fields, integer, require, text
 from mao.routing_data import validate_model
 
 
@@ -71,7 +71,65 @@ def codex_log_usage(path: Path) -> dict:
     return {**unknown, "reported": True, "completed_turns": turns, **totals} if turns else unknown
 
 
-def worker_usage(adapter, path, *, structured=False):
+_CLAUDE_WARNING = "[claude-code:unrecognized_model] "
+_AGY_DENIAL = ('agy: no output produced — a tool required the "command" permission that headless mode '
+               'cannot prompt for, so it was auto-denied.')
+_AGY_DENIAL_HELP = (' Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>)). '
+                    'Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.')
+
+
+def _worker_envelope(source, raw, requested_model):
+    # stderr shares the log with stdout. Only remove a single known diagnostic,
+    # corroborated by the result. Never scan for a JSON-looking line in prose.
+    warning = None
+    denied = False
+    if source == "claude_json" and raw.startswith(_CLAUDE_WARNING):
+        line, _, raw = raw.partition("\n")
+        notice = outcome.parse_json(line[len(_CLAUDE_WARNING):])
+        fields(notice, ("model",), ("query_source",))
+        if "query_source" in notice:
+            text(notice["query_source"], "query_source", 256)
+        warning = notice["model"]
+        validate_model("claude", warning)
+        require(requested_model is None or requested_model == warning, "Unexpected model warning")
+    elif source == "agy_json" and raw.startswith(_AGY_DENIAL):
+        line, _, raw = raw.partition("\n")
+        require(line.rstrip("\r") in (_AGY_DENIAL, _AGY_DENIAL + _AGY_DENIAL_HELP), "Unexpected agy diagnostic")
+        denied = True
+
+    envelope = outcome.parse_json(raw)
+    require(isinstance(envelope, dict), "Expected structured worker output")
+    if warning is not None:
+        models = envelope.get("modelUsage")
+        require(envelope.get("subtype") == "success" and envelope.get("is_error") is False
+                and isinstance(models, dict) and list(models) == [warning]
+                and isinstance(models[warning], dict), "Uncorroborated model warning")
+    if denied:
+        actions = envelope.get("denied_actions")
+        require(envelope.get("response") == "" and isinstance(actions, list)
+                and any(isinstance(a, dict) and a.get("action") == "command" for a in actions)
+                and "status" in envelope, "Uncorroborated agy denial")
+    return envelope
+
+
+def _agy_counts(envelope):
+    require("type" not in envelope and envelope.get("status") == "SUCCESS", "Unexpected agy result")
+    text(envelope.get("conversation_id"), "conversation_id", 256)
+    usage = envelope.get("usage")
+    fields(usage, ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens"), ("thinking_tokens",))
+    # Native agy excludes cache reads from both input and total. Thinking
+    # tokens are already included in output. Validate the wire total first.
+    counts = {"input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
+              "cache_read_input_tokens": usage["cache_read_tokens"]}
+    if "thinking_tokens" in usage:
+        counts["reasoning_tokens"] = usage["thinking_tokens"]
+    counts = token_counts(counts, separate_cache=True)
+    total = integer(usage["total_tokens"], "total_tokens", 0, 2 * 10**12)
+    require(counts["input_tokens"] + counts["output_tokens"] == total, "Conflicting agy token total")
+    return counts
+
+
+def worker_usage(adapter, path, *, structured=False, requested_model=None):
     source = ADAPTERS[adapter].usage_format
     if source == "codex_jsonl":
         return codex_log_usage(path)
@@ -80,10 +138,13 @@ def worker_usage(adapter, path, *, structured=False):
     if not structured or source not in ("claude_json", "agy_json"):
         return unknown
     try:
-        envelope = read_json(path)
-        if not isinstance(envelope, dict) or envelope.get("type") != "result":
-            return unknown
-        counts = token_counts(envelope.get("usage"), separate_cache=source == "claude_json")
+        envelope = _worker_envelope(source, read_text(path), requested_model)
+        if source == "agy_json" and ("status" in envelope or "conversation_id" in envelope):
+            counts = _agy_counts(envelope)
+        else:
+            if envelope.get("type") != "result":
+                return unknown
+            counts = token_counts(envelope.get("usage"), separate_cache=source == "claude_json")
         if "total_input_tokens" not in counts or "output_tokens" not in counts:
             return unknown
         counts["input_tokens"] = counts["total_input_tokens"]

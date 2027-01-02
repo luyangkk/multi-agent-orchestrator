@@ -66,7 +66,7 @@ def main():
             if not all(Path("docs", name).is_file() for name in
                        ("adaptive-workflows.md", "autonomous-workflows.md", "workflow-benchmark.md",
                         "workflow-learning.md", "capability-evaluation.md", "routing-roadmap.md",
-                        "release-0.7.0.md", "release-0.8.0.md")):
+                        "release-0.7.0.md", "release-0.8.0.md", "release-0.8.1.md")):
                 raise RuntimeError("Workflow documentation is missing from the source distribution")
             if not Path("scripts/shadow_pilot.py").is_file():
                 raise RuntimeError("Workflow learning pilot missing from source distribution")
@@ -102,10 +102,12 @@ def main():
     if not wheel.name.startswith(f"mao_orchestrator-{version['version']}-"):
         raise RuntimeError("Wheel and installed CLI versions disagree")
     required = {"outcome", "quick-dispatch-v1", "workflow-v1", "workflow-live-v1", "workflow-auto-v1",
-                "workflow-solo-v1", "workflow-learning-v1", "workflow-shadow-v1", "learning-dataset-v1",
+                "workflow-solo-v1", "workflow-optimize-v1", "capability-eval-v1", "workflow-learning-v1",
+                "workflow-shadow-v1", "learning-dataset-v1",
                 "workflow-evaluation-v1", "workflow-pricing-v1", "workflow-fallback-v1"}
-    if not required <= set(version["capabilities"]):
-        raise RuntimeError("Installed CLI lacks required capabilities")
+    missing = required.difference(version["capabilities"])
+    if missing:
+        raise RuntimeError(f"Installed CLI lacks required capabilities: {sorted(missing)}")
     run([str(executable), "workflow", "run", "--help"], smoke, environment)
     run([str(executable), "workflow", "benchmark", "--help"], smoke, environment)
     run([str(python), "-c", "from mao.orchestration.automation import Coordinator, run_workflow"], smoke, environment)
@@ -164,6 +166,9 @@ def main():
          "tests.test_workflow_benchmark.BenchmarkTests.test_priced_pinned_and_routed_arms",
          "tests.test_workflow_benchmark.BenchmarkTests.test_cli_replays_verified_fallback_without_side_effects",
          "tests.test_workflow_fallback",
+         "tests.test_worker_usage",
+         "tests.test_workflow_automation.AutomaticWorkflowTests.test_agy_file_only_reports_get_guidance_before_the_first_tool",
+         "tests.test_capability.CapabilityTests.test_metering_does_not_promote_denied_or_incorrect_attempts",
          "tests.test_routing_improvements",
          "tests.test_learning_dataset.DatasetTests.test_analysis_context_is_opt_in_and_pseudonymized",
          "tests.test_capability.CapabilityTests.test_seeded_parallel_suite_and_resume",

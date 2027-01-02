@@ -95,6 +95,7 @@ class AdapterOps:
         tuple[bool | None, dict[str, Any]],
     ] | None = None
     validate_cache_extra: Callable[[dict[str, Any]], bool] | None = None
+    file_only_hint: str | None = None
 
 
 def describe_adapter(
@@ -1054,6 +1055,8 @@ ADAPTERS: MappingProxyType[str, AdapterOps] = MappingProxyType({
         describe_capabilities=_managed_capabilities,
         build_command=_build_agy_from_ctx,
         efforts=AGY_EFFORTS, usage_format="agy_json",
+        # Headless agy may ask for a shell just to open the brief. Guide the first tool choice.
+        file_only_hint="Use built-in file reading and editing tools only. Do not invoke shell commands.",
     ),
     "codex": AdapterOps(
         name="codex",

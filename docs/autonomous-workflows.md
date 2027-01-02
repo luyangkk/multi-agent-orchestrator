@@ -45,6 +45,12 @@ Gates, unknown launches, contract violations, missing routing evidence, exhauste
 budgets, and invalid verifier output stop or surface attention. They do not
 silently expand permissions, waive acceptance, or substitute an unqualified model.
 
+For agy reports with `scope.tools` set to `["files"]` and no source workspace
+binding, MAO asks the worker to use built-in file tools before it opens the
+brief. This addresses shell requests that headless mode can deny on the first
+read. The prompt grants no permissions and leaves sandbox enforcement unchanged.
+Tasks with shell access or a source workspace keep their existing prompts.
+
 ## Solo Fast Template
 
 When `mao --version --json` includes `workflow-solo-v1`, simple low-risk objective
@@ -507,9 +513,26 @@ prompt instead of mixing old and new benchmark trials.
 It records exited attempts including rejections. Codex uses completed-turn
 JSONL events. Optional counters must be present across all turns. A pricing
 policy requests JSON output from Claude and agy. Use compatible CLI builds.
-MAO accepts a single `result` envelope with integer input and output counts.
-Missing, unrecognized, mixed, malformed or oversized reports (over 1 MiB)
-stay unknown. `brief_chars` measures only the task brief.
+MAO accepts one JSON result with integer input and output counts. Both CLIs
+can still report `type: "result"`. Version 0.8.1 also recognizes these formats.
+
+- Claude Code can prefix a successful result with a single
+  `[claude-code:unrecognized_model]` warning. Its model must match the sole
+  entry in `modelUsage` and the requested model when pinned. This confirms
+  consistency of the reported name only. It cannot identify the backend.
+- Native agy results require `status: "SUCCESS"`, a conversation ID and
+  `usage` with input, output, total and cache-read counts. MAO checks that
+  `total_tokens` equals the sum of `input_tokens` and `output_tokens` before
+  adding `cache_read_tokens` to the input. A recognized headless command
+  denial can precede an empty response with a matching denied action.
+  An attempt can consume tokens while its outcome remains unverified.
+
+For example, an agy report with 10 input, 30 cache-read, 8 output and 6
+thinking tokens has a wire total of 18. MAO records 40 input (30 cached)
+and 8 output (6 reasoning). It never adds thinking tokens twice.
+Missing required counts, conflicting totals, other mixed output, malformed
+JSON and oversized logs (over 1 MiB) leave usage unknown. `brief_chars`
+measures only the task brief.
 
 Add a top-level `pricing` object to the automation policy. These illustrative
 rates are USD per million tokens and flat USD per external command call.

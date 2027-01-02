@@ -69,8 +69,11 @@ waits for all its workers. Resume drains registered workers first and emits
 scores in original trial order. Keep limits, suite and output path unchanged.
 
 `--meter` requests structured JSON from Claude and agy. Confirm CLI support
-before authorizing a run. Missing counters remain unknown. Codex already
-reports JSONL when available. See [usage accounting](autonomous-workflows.md#usage-and-price-estimates).
+before authorizing a run. Codex already reports JSONL when available.
+MAO 0.8.1 recognizes Claude Code's model warning and agy's native usage
+report under the [same checks as workflow pricing](autonomous-workflows.md#usage-and-price-estimates).
+Input totals include cache reads. Missing counts remain unknown. A report
+of token use cannot turn a denied or incorrect attempt into a pass.
 
 ## Interpret the comparison
 

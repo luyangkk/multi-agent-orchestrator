@@ -17,6 +17,7 @@ def token_counts(usage, *, separate_cache=False):
         if key in usage:
             counts[key] = integer(usage[key], key, 0, 10**12)
     for key, source, dest in (("input_tokens_details", "cached_tokens", "cached_input_tokens"),
+                              ("output_tokens_details", "thinking_tokens", "reasoning_tokens"),
                               ("output_tokens_details", "reasoning_tokens", "reasoning_tokens")):
         if key in usage and usage[key] is not None:
             require(isinstance(usage[key], dict), "Invalid token details")
@@ -30,7 +31,8 @@ def token_counts(usage, *, separate_cache=False):
         if separate_cache:
             total += counts.get("cache_read_input_tokens", 0) + counts.get("cache_creation_input_tokens", 0)
             if "cache_read_input_tokens" in counts:
-                counts["cached_input_tokens"] = counts["cache_read_input_tokens"]
+                read = counts["cache_read_input_tokens"]
+                require(counts.setdefault("cached_input_tokens", read) == read, "Conflicting cache counts")
         require(counts.get("cached_input_tokens", 0) <= total, "Invalid cache count")
         counts["total_input_tokens"] = total
     return counts

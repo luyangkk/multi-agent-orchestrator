@@ -43,7 +43,23 @@ else:
     if Path(sys.argv[0]).name == "agy":
         assert "--sandbox" in sys.argv and "--dangerously-skip-permissions" not in sys.argv
         assert "Do not invoke shell commands" in sys.argv[-1]
-    if "fixture" in sys.argv:
+    if "metered" in sys.argv:
+        import json
+        assert sys.argv[1:3] == ["--output-format", "json"]
+        if Path(sys.argv[0]).name == "agy":
+            print('agy: no output produced — a tool required the "command" permission that '
+                  'headless mode cannot prompt for, so it was auto-denied.', file=sys.stderr, flush=True)
+            print(json.dumps({"status": "SUCCESS", "conversation_id": "example", "response": "",
+                              "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                              "usage": {"input_tokens": 10, "output_tokens": 8, "total_tokens": 18,
+                                        "cache_read_tokens": 0, "thinking_tokens": 5}}))
+        else:
+            result.write_text('{"waves":[]}')
+            print('[claude-code:unrecognized_model] {"model":"metered"}', file=sys.stderr, flush=True)
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                              "modelUsage": {"metered": {}},
+                              "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 8}}))
+    elif "fixture" in sys.argv:
         import json
         answers = json.loads(Path(sys.argv[0]).with_name("answers.json").read_text())
         result.write_text(json.dumps(answers[brief]))
@@ -70,6 +86,20 @@ else:
         self.suite.write_text(json.dumps(suite))
         return self.cli("capability", "run", "--suite", str(self.suite),
                         "--output-dir", str(self.output), "--execute")
+
+    def test_metering_does_not_promote_denied_or_incorrect_attempts(self):
+        suite = capability.make_suite([], ["edit-05"], 1, 15, meter=True, pinned=[
+            ("a", "agy", "metered", "default"), ("b", "claude", "metered", "default"),
+        ])
+        report = self.run_suite(suite)
+        denied, wrong = report["rows"]
+        self.assertEqual((denied["verdict"], denied["reason"]), ("unverified", "INFRA"))
+        self.assertEqual(wrong["verdict"], "fail")
+        self.assertEqual(wrong["usage"]["served_model"], "metered")
+        self.assertEqual([(m["usage_reported"], m["reported_tokens"], m["passed"]) for m in report["matrix"]],
+                         [(1, 18, 0), (1, 23, 0)])
+        with patch.object(capability.WorkerManager, "start_worker", side_effect=AssertionError("duplicate")):
+            self.assertEqual(self.run_suite(suite), report)
 
     def test_agy_display_model_round_trips_without_relaxing_other_ids(self):
         name = "Orchestrator (Neon)"

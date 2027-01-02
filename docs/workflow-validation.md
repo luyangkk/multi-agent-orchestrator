@@ -1,5 +1,13 @@
 # Workflow Validation Record
 
+## Headless reports and metering in 0.8.1
+
+The [0.8.1 checks](release-0.8.1.md#reproduce-the-checks) exercise the
+first agy tool prompt with and without shell access. Local CLI fixtures
+check that a permission denial and a wrong answer retain their independent
+verdicts even when both attempts report tokens. The installed-wheel check
+runs these tests outside the checkout and verifies all 14 capability flags.
+
 ## Offline fallback replay in 0.8.0
 
 Follow the [release checks](release-0.8.0.md#reproduce-the-checks) from a

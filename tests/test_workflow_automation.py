@@ -117,6 +117,54 @@ class AutomaticWorkflowTests(unittest.TestCase):
         self.assertFalse(codex_log_usage(alias)["reported"])
         self.assertFalse(codex_log_usage(self.root / "missing.jsonl")["reported"])
 
+    def test_agy_file_only_reports_get_guidance_before_the_first_tool(self):
+        executable = self.root / "agy"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys, runpy\n"
+            "if '--version' in sys.argv: print('1.0.0')\n"
+            "elif '--help' in sys.argv: print('-p --mode accept-edits --sandbox')\n"
+            "else:\n"
+            "    assert '--sandbox' in sys.argv and '--dangerously-skip-permissions' not in sys.argv\n"
+            f"    runpy.run_path({str(FIXTURE)!r})\n"
+            "    if sys.argv[1:3] == ['--output-format', 'json']:\n"
+            "        print(json.dumps(dict(status='SUCCESS', conversation_id='example', usage=dict(\n"
+            "            input_tokens=10, output_tokens=8, total_tokens=18, cache_read_tokens=30, thinking_tokens=6))))\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o700)
+        site = registry.export_site(self.store)
+        for collection in ("capability_profiles", "runtime_nodes"):
+            for entry in site[collection]:
+                if entry["id"] == "worker-a":
+                    entry["harness"] = "agy"
+        for name, tools in (("file-only", ["files"]), ("with-shell", ["files", "shell"])):
+            with self.subTest(scope=name):
+                store = MaoStore(self.root / name / "state")
+                self.addCleanup(store.close)
+                registry.import_site(store, site)
+                contract, policy = copy.deepcopy((self.contract, self.policy))
+                contract["scope"]["tools"] = tools
+                policy["planning"] = {"mode": "fixed", "template": "solo"}
+                policy["routing"]["units"] = ["worker-a"]
+                if name == "file-only":
+                    policy["pricing"] = {
+                        "currency": "USD", "as_of": "2027-01-01", "commands": {"verifier": 0},
+                        "rates": [{"provider": "agy", "model": "worker-a", "input": 2, "output": 5, "cache_read": 1}],
+                    }
+                policy["contract_digest"] = digest(contract)
+                report = run_workflow(store.state_dir, contract, policy, self.root / name / "session", execute=True)
+                self.assertEqual(report["status"], "completed", report)
+                worker, = store.list_workers()
+                self.assertEqual(worker["adapter"], "agy")
+                prefix = worker["prompt_prefix"]
+                self.assertEqual(prefix.startswith("Use built-in file reading and editing tools only."), name == "file-only")
+                self.assertEqual("Do not invoke shell commands." in prefix, name == "file-only")
+                self.assertIn("each criterion uses", prefix)
+                self.assertEqual(report["worker_usage"][0]["reported"], name == "file-only")
+                if name == "file-only":
+                    self.assertEqual(report["cost"]["estimated_total"], 0.00009)
+
     def test_all_collaborative_templates_complete(self):
         cases = {
             "parallel": {"parallelizable": True},

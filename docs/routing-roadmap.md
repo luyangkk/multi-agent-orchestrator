@@ -3,6 +3,7 @@
 **Status** · [0.7.0](release-0.7.0.md) implements steps 1–6 with offline verification.
 [0.8.0](release-0.8.0.md) adds [offline paired fallback replay](workflow-benchmark.md#replay-a-fallback-offline)
 to measure how often a second worker independently solves a first worker's failures.
+[0.8.1](release-0.8.1.md) improves file-only agy launches and structured usage collection.
 The live experiments in steps 7–8 remain deferred. Production gains still require an approved comparison.
 
 ## Decision
